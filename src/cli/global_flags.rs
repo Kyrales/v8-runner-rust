@@ -12,6 +12,7 @@
 
 use clap::ArgMatches;
 
+use crate::cli::synonyms::dictionary_path;
 use crate::config::model::InfobaseSelector;
 use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
 
@@ -56,6 +57,26 @@ struct Leaf {
 }
 
 const LEAVES: &[Leaf] = &[
+    Leaf {
+        path: "sessions list",
+        preview: Preview::Absent("it queries the selected infobase directly"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "sessions terminate",
+        preview: Preview::Absent("it selects sessions from the current server list"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "sessions deny",
+        preview: Preview::Absent("it acts on the current maintenance lock"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "sessions allow",
+        preview: Preview::Absent("it acts on the current maintenance lock"),
+        base: Base::Resolves,
+    },
     Leaf {
         path: "version",
         preview: Preview::Absent("it prints the version and starts nothing"),
@@ -129,6 +150,121 @@ const LEAVES: &[Leaf] = &[
         base: Base::Resolves,
     },
     Leaf {
+        path: "apply",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "reset",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "dbms start",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "dbms status",
+        preview: Preview::Absent("it starts nothing: the answer is the state itself"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "dbms stop",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "dbms restart",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "standalone start",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "standalone status",
+        preview: Preview::Absent("it starts nothing: the answer is the state itself"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "standalone stop",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "standalone restart",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "cluster start",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "cluster status",
+        preview: Preview::Absent("it starts nothing: the answer is the state itself"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "cluster stop",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "cluster restart",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "web publish",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "web start",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "web status",
+        preview: Preview::Absent("it starts nothing: the answer is the state itself"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "web stop",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "web restart",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "debug-server start",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "debug-server status",
+        preview: Preview::Absent("it starts nothing: the answer is the observed session state"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "debug-server stop",
+        preview: Preview::Runs,
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "diff",
+        preview: Preview::Absent("it reads the selected infobase to obtain the answer"),
+        base: Base::Resolves,
+    },
+    Leaf {
         path: "upload",
         preview: Preview::Runs,
         base: Base::Resolves,
@@ -158,10 +294,25 @@ const LEAVES: &[Leaf] = &[
         base: Base::Resolves,
     },
     Leaf {
+        path: "test yaxunit procedure",
+        preview: Preview::Absent("preview the source-set preparation with push --dry-run"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "test yaxunit rerun",
+        preview: Preview::Absent("preview the source-set preparation with push --dry-run"),
+        base: Base::Resolves,
+    },
+    Leaf {
         path: "test va",
         preview: Preview::Absent(
             "the run prepares its own directory and files, and its preview is not written yet",
         ),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "infobase check",
+        preview: Preview::Absent("it opens the selected infobase"),
         base: Base::Resolves,
     },
     Leaf {
@@ -184,15 +335,19 @@ const LEAVES: &[Leaf] = &[
         preview: Preview::Runs,
         base: Base::Resolves,
     },
+    // `convert` переводит исходники и пакеты без базы проекта: с пакетом — во временной базе
+    // раннера (#236).
     Leaf {
         path: "convert",
         preview: Preview::Runs,
-        base: Base::Resolves,
+        base: Base::Ignores,
     },
+    // `make` собирает пакет из исходников во временной базе раннера: базу проекта он не
+    // выбирает и не открывает (#364).
     Leaf {
         path: "make",
         preview: Preview::Runs,
-        base: Base::Resolves,
+        base: Base::Ignores,
     },
     Leaf {
         path: "check",
@@ -225,6 +380,16 @@ const LEAVES: &[Leaf] = &[
         base: Base::Resolves,
     },
     Leaf {
+        path: "platforms",
+        preview: Preview::Absent("it only reads and changes nothing"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "status",
+        preview: Preview::Absent("it only reads and changes nothing"),
+        base: Base::Resolves,
+    },
+    Leaf {
         path: "mcp serve stdio",
         preview: Preview::Absent("the server starts nothing by itself"),
         base: Base::Resolves,
@@ -233,6 +398,39 @@ const LEAVES: &[Leaf] = &[
         path: "mcp serve http",
         preview: Preview::Absent("the server starts nothing by itself"),
         base: Base::Resolves,
+    },
+    // Живой агент цели проекта: его ключ складывается из базы, поэтому базу выбирают.
+    Leaf {
+        path: "agent hold",
+        preview: Preview::Absent("it holds or starts the live agent: nothing to preview"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "agent release",
+        preview: Preview::Absent("it removes a holder mark and starts nothing"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "agent stop",
+        preview: Preview::Absent("it stops live agents and starts nothing"),
+        base: Base::Resolves,
+    },
+    Leaf {
+        path: "agent status",
+        preview: Preview::Absent("it starts nothing: the answer is the state itself"),
+        base: Base::Resolves,
+    },
+    // Сторожа запускает сам раннер: он держит агента, которого ему назвали, и базы не выбирает.
+    Leaf {
+        path: "agent keeper",
+        preview: Preview::Absent("the keeper of a live agent is started by the runner itself"),
+        base: Base::Ignores,
+    },
+    // Фоновое удаление прежнего дерева запускает сам раннер после ответа команды (#616).
+    Leaf {
+        path: "remove-backup",
+        preview: Preview::Absent("the runner starts it itself after a publication has answered"),
+        base: Base::Ignores,
     },
 ];
 
@@ -247,15 +445,17 @@ fn leaf(path: &str) -> Option<&'static Leaf> {
 /// ложь, против которой написано правило, поэтому отказ здесь закрыт по умолчанию.
 pub fn refusal(path: &str, dry_run: bool, infobase: Option<&str>) -> Option<UseCaseError> {
     let refuse = |message: String| Some(UseCaseError::new(UseCaseErrorKind::Validation, message));
+    // Строку таблицы ищет путь разбора, а отказ называет лист словаря.
+    let name = dictionary_path(path);
     // Ключ без значения — не отсутствие ключа: вызывающий что-то назвал, и раннер обязан
     // сказать, что названного не понял.
     if infobase.is_some_and(|value| value.trim().is_empty()) {
-        return refuse(format!("--infobase names no infobase for `{path}`"));
+        return refuse(format!("--infobase names no infobase for `{name}`"));
     }
     let Some(leaf) = leaf(path) else {
         if dry_run || infobase.is_some() {
             return refuse(format!(
-                "`{path}` declares nothing about the global keys, so --dry-run and --infobase are not accepted there"
+                "`{name}` declares nothing about the global keys, so --dry-run and --infobase are not accepted there"
             ));
         }
         return None;
@@ -263,19 +463,48 @@ pub fn refusal(path: &str, dry_run: bool, infobase: Option<&str>) -> Option<UseC
     if dry_run {
         if let Preview::Absent(reason) = leaf.preview {
             return refuse(format!(
-                "`{path}` has no preview: {reason}. Remove --dry-run"
+                "`{name}` has no preview: {reason}. Remove --dry-run"
             ));
         }
     }
     match (leaf.base, InfobaseSelector::from_flag(infobase)) {
         (Base::Ignores, InfobaseSelector::Name(_) | InfobaseSelector::Connection(_)) => {
-            refuse(format!("`{path}` selects no infobase. Remove --infobase"))
+            refuse(format!("`{name}` selects no infobase. Remove --infobase"))
         }
-        (Base::Declares, InfobaseSelector::Name(name)) => refuse(format!(
-            "`{path}` declares the infobase, so --infobase takes a connection string here, not the name `{name}`"
+        (Base::Declares, InfobaseSelector::Name(declared)) => refuse(format!(
+            "`{name}` declares the infobase, so --infobase takes a connection string here, not the name `{declared}`"
         )),
         _ => None,
     }
+}
+
+/// `--events -` пишет ход команды в stdout перед конвертом JSON (`CTR.WIRE.PROGRESS-EVENTS`).
+/// Где stdout занят другим — протоколом MCP, кадрами `--publication-stdio` или текстом без
+/// `--json-message`, — ключ отвергается до начала работы.
+pub fn events_refusal(
+    path: &str,
+    json_message: bool,
+    publication_stdio: bool,
+) -> Option<UseCaseError> {
+    let refuse = |message: String| Some(UseCaseError::new(UseCaseErrorKind::Validation, message));
+    if path.starts_with("mcp ") {
+        return refuse(format!(
+            "`{}` speaks its protocol on stdout, so --events - has nowhere to write; remove --events",
+            dictionary_path(path)
+        ));
+    }
+    if publication_stdio {
+        return refuse(
+            "--publication-stdio speaks its JSONL protocol on stdout, so --events - has nowhere to write; remove --events".to_owned(),
+        );
+    }
+    if !json_message {
+        return refuse(
+            "--events - streams progress before the JSON envelope and needs --json-message"
+                .to_owned(),
+        );
+    }
+    None
 }
 
 #[cfg(test)]

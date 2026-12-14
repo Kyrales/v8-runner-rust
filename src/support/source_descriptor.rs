@@ -33,16 +33,17 @@ pub struct ParsedExternalDescriptor {
     pub purpose: SourceDescriptorPurpose,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceDescriptorParseError {
+    #[error("{0}")]
     Xml(String),
+    #[error("unexpected end of XML")]
     UnexpectedEof,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalDescriptorParseError {
     Xml(String),
-    DecodeLogicalName(String),
     MissingRootElement,
     UnsupportedRootElement(String),
     MissingLogicalName,
@@ -137,7 +138,7 @@ pub fn parse_external_descriptor(
         },
     };
 
-    let logical_name = extract_logical_name(content)?
+    let logical_name = extract_logical_name(content, purpose)?
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .ok_or(ExternalDescriptorParseError::MissingLogicalName)?;
@@ -156,7 +157,27 @@ pub fn extract_configuration_logical_name(
         return Ok(None);
     }
 
-    extract_configuration_name(content)
+    extract_descriptor_property(content, is_configuration_name_path, None)
+}
+
+/// Version of the main configuration, as exported by Designer.
+pub fn extract_designer_configuration_version(
+    content: &str,
+) -> Result<Option<String>, SourceDescriptorParseError> {
+    extract_descriptor_property(
+        content,
+        |path| {
+            matches!(
+                path,
+                [root, configuration, properties, version]
+                    if root == "MetaDataObject"
+                        && configuration == "Configuration"
+                        && properties == "Properties"
+                        && version == "Version"
+            )
+        },
+        None,
+    )
 }
 
 pub fn scan_designer_external_root(
@@ -329,77 +350,92 @@ fn scan_xml_descriptor(content: &str) -> Result<XmlDescriptorScan, SourceDescrip
     Ok(scan)
 }
 
-fn extract_logical_name(content: &str) -> Result<Option<String>, ExternalDescriptorParseError> {
-    let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut seen_properties = false;
-    let mut seen_name = false;
-    let mut logical_name = None;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(event)) => {
-                let tag = xml_local_name(event.name().as_ref());
-                if tag == "Properties" {
-                    seen_properties = true;
-                } else if seen_properties && tag == "Name" {
-                    seen_name = true;
-                }
-            }
-            Ok(Event::Text(text)) if seen_name && logical_name.is_none() => {
-                logical_name = Some(
-                    text.unescape()
-                        .map_err(|error| {
-                            ExternalDescriptorParseError::DecodeLogicalName(error.to_string())
-                        })?
-                        .into_owned(),
-                );
-            }
-            Ok(Event::End(event)) => {
-                let tag = xml_local_name(event.name().as_ref());
-                if tag == "Name" {
-                    seen_name = false;
-                } else if tag == "Properties" {
-                    seen_properties = false;
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(error) => {
-                return Err(ExternalDescriptorParseError::Xml(error.to_string()));
-            }
-            _ => {}
+fn extract_logical_name(
+    content: &str,
+    purpose: SourceDescriptorPurpose,
+) -> Result<Option<String>, ExternalDescriptorParseError> {
+    extract_descriptor_property(
+        content,
+        |stack| {
+            let path = match stack {
+                [wrapper, rest @ ..] if wrapper == "MetaDataObject" => rest,
+                other => other,
+            };
+            matches!(path, [object, properties, name]
+                if purpose.external_root_tag() == Some(object.as_str())
+                    && properties == "Properties" && name == "Name")
+        },
+        Some("external Name"),
+    )
+    .map_err(|error| match error {
+        SourceDescriptorParseError::Xml(error) => ExternalDescriptorParseError::Xml(error),
+        SourceDescriptorParseError::UnexpectedEof => {
+            ExternalDescriptorParseError::Xml("unexpected EOF".to_owned())
         }
-        buf.clear();
-    }
-
-    Ok(logical_name)
+    })
 }
 
-fn extract_configuration_name(content: &str) -> Result<Option<String>, SourceDescriptorParseError> {
+pub(crate) fn designer_language_code(
+    content: &str,
+) -> Result<Option<String>, SourceDescriptorParseError> {
+    extract_descriptor_property(
+        content,
+        |stack| {
+            matches!(
+                stack,
+                [root, object, properties, code] if root == "MetaDataObject" && object == "Language"
+                    && properties == "Properties" && code == "LanguageCode"
+            )
+        },
+        Some("LanguageCode"),
+    )
+}
+
+fn extract_descriptor_property(
+    content: &str,
+    is_property: impl Fn(&[String]) -> bool,
+    unique_property: Option<&str>,
+) -> Result<Option<String>, SourceDescriptorParseError> {
     let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(unique_property.is_none());
     let mut buf = Vec::new();
     let mut stack = Vec::<String>::new();
-    let mut logical_name = None;
+    let mut value = None;
+    let mut found = false;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(event)) => {
-                stack.push(xml_local_name(event.name().as_ref()));
-            }
-            Ok(Event::Empty(event)) => {
-                stack.push(xml_local_name(event.name().as_ref()));
-                stack.pop();
+        let event = reader.read_event_into(&mut buf);
+        match event {
+            Ok(Event::Start(ref tag) | Event::Empty(ref tag)) => {
+                if let Some(name) = unique_property.filter(|_| is_property(&stack)) {
+                    return Err(SourceDescriptorParseError::Xml(format!(
+                        "unexpected nested element in {name}"
+                    )));
+                }
+                stack.push(xml_local_name(tag.name().as_ref()));
+                if let Some(name) = unique_property.filter(|_| is_property(&stack)) {
+                    if std::mem::replace(&mut found, true) {
+                        return Err(SourceDescriptorParseError::Xml(format!(
+                            "duplicate {name} element"
+                        )));
+                    }
+                }
+                if matches!(event, Ok(Event::Empty(_))) {
+                    stack.pop();
+                }
             }
             Ok(Event::Text(text))
-                if logical_name.is_none() && is_configuration_name_path(&stack) =>
+                if (unique_property.is_some() || value.is_none()) && is_property(&stack) =>
             {
-                logical_name = Some(
-                    text.unescape()
-                        .map_err(|error| SourceDescriptorParseError::Xml(error.to_string()))?
-                        .into_owned(),
-                );
+                let text = text
+                    .unescape()
+                    .map_err(|error| SourceDescriptorParseError::Xml(error.to_string()))?;
+                value.get_or_insert_with(String::new).push_str(&text);
+            }
+            Ok(Event::CData(text)) if unique_property.is_some() && is_property(&stack) => {
+                let text = std::str::from_utf8(text.as_ref())
+                    .map_err(|error| SourceDescriptorParseError::Xml(error.to_string()))?;
+                value.get_or_insert_with(String::new).push_str(text);
             }
             Ok(Event::End(_)) => {
                 stack.pop();
@@ -417,7 +453,10 @@ fn extract_configuration_name(content: &str) -> Result<Option<String>, SourceDes
         return Err(SourceDescriptorParseError::UnexpectedEof);
     }
 
-    Ok(logical_name)
+    if unique_property.is_some() {
+        value = value.map(|text| text.trim().to_owned());
+    }
+    Ok(value)
 }
 
 fn is_configuration_name_path(stack: &[String]) -> bool {
@@ -471,6 +510,92 @@ fn xml_local_name(name: &[u8]) -> String {
     raw.rsplit(':').next().unwrap_or(raw.as_ref()).to_owned()
 }
 
+/// Types and names directly declared by a Designer configuration's ChildObjects.
+pub(crate) fn designer_child_objects(content: &str) -> Option<Vec<(String, String)>> {
+    read_designer_children(content, "Configuration", |_| true)?
+}
+
+/// Files declared by an external object's ChildObjects. Attributes and tabular
+/// sections are described inline in the same XML.
+pub(crate) fn designer_external_file_children(
+    content: &str,
+    purpose: SourceDescriptorPurpose,
+) -> Option<Vec<(String, String)>> {
+    read_designer_children(content, purpose.external_root_tag()?, |tag| {
+        matches!(tag, "Form" | "Template")
+    })
+    .map(Option::unwrap_or_default)
+}
+
+/// The outer option validates the document; the inner one records whether
+/// the object declares ChildObjects at all.
+fn read_designer_children(
+    content: &str,
+    object_tag: &str,
+    keep_child: impl Fn(&str) -> bool,
+) -> Option<Option<Vec<(String, String)>>> {
+    let mut reader = Reader::from_str(content.trim_start_matches('\u{feff}'));
+    reader.config_mut().trim_text(true);
+    let mut stack = Vec::<String>::new();
+    let mut names = None;
+    let mut name = String::new();
+    let mut seen_root = false;
+    let mut seen_object = false;
+
+    loop {
+        let event = reader.read_event().ok()?;
+        let child_is_listed =
+            stack.len() >= 4 && stack[2] == "ChildObjects" && keep_child(&stack[3]);
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let tag = xml_local_name(tag.name().as_ref());
+                let empty = matches!(event, Event::Empty(_));
+                if stack.len() == 2 && tag == "ChildObjects" && names.replace(Vec::new()).is_some()
+                {
+                    return None;
+                }
+                match stack.len() {
+                    0 if !seen_root && !empty && tag == "MetaDataObject" => seen_root = true,
+                    1 if !seen_object && !empty && tag == object_tag => seen_object = true,
+                    0 | 1 => return None,
+                    3 if stack[2] == "ChildObjects" && keep_child(&tag) => {
+                        if empty {
+                            return None;
+                        }
+                        name.clear();
+                    }
+                    _ if child_is_listed => return None,
+                    _ => {}
+                }
+                if !empty {
+                    stack.push(tag);
+                }
+            }
+            Event::Text(text) if child_is_listed => name.push_str(&text.unescape().ok()?),
+            Event::End(_) => {
+                if child_is_listed {
+                    if name.is_empty() {
+                        return None;
+                    }
+                    names
+                        .as_mut()?
+                        .push((stack[3].clone(), std::mem::take(&mut name)));
+                }
+                stack.pop()?;
+            }
+            Event::Eof if seen_object && stack.is_empty() => return Some(names),
+            Event::Eof => return None,
+            Event::CData(_) if child_is_listed => return None,
+            Event::Text(_) | Event::CData(_)
+                if stack.is_empty() || (stack.len() == 3 && stack[2] == "ChildObjects") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -520,6 +645,36 @@ mod tests {
             parsed.purpose,
             SourceDescriptorPurpose::ExternalDataProcessors
         );
+    }
+
+    #[test]
+    fn external_identity_uses_only_direct_properties_of_the_object() {
+        for (open, close) in [("", ""), ("<MetaDataObject>", "</MetaDataObject>")] {
+            let xml = format!(
+                "{open}<ExternalReport><ChildObjects><Attribute><Properties><Name>Child</Name></Properties></Attribute></ChildObjects><Properties><Name>Report &amp; Co</Name></Properties></ExternalReport>{close}"
+            );
+            let parsed = parse_external_descriptor(&xml).expect("external descriptor");
+            assert_eq!(parsed.logical_name, "Report & Co");
+            assert_eq!(parsed.purpose, SourceDescriptorPurpose::ExternalReports);
+        }
+    }
+
+    #[test]
+    fn external_name_reads_all_text_and_refuses_nested_elements() {
+        let descriptor = |value: &str| {
+            format!(
+                "<ExternalReport><Properties><Name>{value}</Name></Properties></ExternalReport>"
+            )
+        };
+        let split = descriptor("Report <!-- comment -->&amp; <![CDATA[Co]]>");
+        assert_eq!(
+            parse_external_descriptor(&split)
+                .expect("external name")
+                .logical_name,
+            "Report & Co"
+        );
+        let mixed = descriptor("Report<Unexpected/>Name");
+        assert!(parse_external_descriptor(&mixed).is_err());
     }
 
     #[test]

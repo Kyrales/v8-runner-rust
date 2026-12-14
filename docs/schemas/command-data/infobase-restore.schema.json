@@ -301,40 +301,12 @@
       ],
       "type": "string"
     },
-    "ExportTargetState": {
-      "description": "Observable state of the final output path after an export attempt.",
-      "enum": [
-        "unchanged",
-        "created",
-        "replaced",
-        "restored",
-        "uncertain"
-      ],
-      "type": "string"
-    },
-    "InfobaseExportArtifactKind": {
-      "description": "Closed file format vocabulary for information-base exports.\n\nThis type is deliberately namespaced: [`crate::domain::artifact::ArtifactKind`]\nclassifies retained execution artifacts and does not distinguish CF, CFE,\nand DT package formats.",
-      "enum": [
-        "cf",
-        "cfe",
-        "dt"
-      ],
-      "type": "string"
-    },
-    "InfobaseExportMode": {
-      "description": "Whether the command only proves its execution plan or applies it.",
-      "enum": [
-        "preview",
-        "apply"
-      ],
-      "type": "string"
-    },
     "InfobaseRestorePlan": {
       "additionalProperties": false,
       "description": "Compact machine-facing plan produced by a non-executing restore preflight.",
       "properties": {
         "artifact_kind": {
-          "$ref": "#/$defs/InfobaseExportArtifactKind"
+          "$ref": "#/$defs/TransferArtifactKind"
         },
         "input": {
           "type": "string"
@@ -369,6 +341,157 @@
             "kind"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "InfobaseTargetState": {
+      "description": "Observable state of the transfer target after an attempt: the output file of an export\nor dump, the information base of a restore.",
+      "enum": [
+        "unchanged",
+        "created",
+        "replaced",
+        "restored",
+        "uncertain"
+      ],
+      "type": "string"
+    },
+    "InfobaseTransferMode": {
+      "description": "Whether the command only proves its execution plan or applies it.",
+      "enum": [
+        "preview",
+        "apply"
+      ],
+      "type": "string"
+    },
+    "LiveAgentHolder": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "Держатель-процесс: номер и время старта (UTC, RFC 3339), если система его назвала.",
+          "properties": {
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Держатель со сроком: до какого мгновения (UTC, RFC 3339).",
+          "properties": {
+            "until": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "until"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Держатель живого агента в квитанции."
+    },
+    "LiveAgentReason": {
+      "description": "Почему управляемый агент не остался жить после команды.",
+      "oneOf": [
+        {
+          "const": "live_agent_off",
+          "description": "`tools.designer_agent.live: false`.",
+          "type": "string"
+        },
+        {
+          "const": "limit",
+          "description": "Живых агентов уже `tools.designer_agent.live-max`, и снять простаивающего некого.",
+          "type": "string"
+        },
+        {
+          "const": "job",
+          "description": "Раннер в Job, из которого сторож не может выйти.",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "Команду прервали, пока агент выполнял её запрос.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "Живой агент этой рабочей копии ещё служит сессии другой команды: команда работала с\nразовым.",
+          "type": "string"
+        },
+        {
+          "const": "keeper_failed",
+          "description": "Сторож живого агента не поднялся или не ответил (путь канала, отказ запуска, срок):\nкоманда работала с разовым агентом.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "Сторож снял агента после команды: его сессия оборвалась, его остановили или ушёл\nпоследний держатель.",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveAgentReceipt": {
+      "additionalProperties": false,
+      "description": "Живой ли был управляемый агент команды и остался ли он жить.",
+      "properties": {
+        "holders": {
+          "description": "Держатели агента на момент ответа; без держателей — пустой список.",
+          "items": {
+            "$ref": "#/$defs/LiveAgentHolder"
+          },
+          "type": "array"
+        },
+        "kept": {
+          "description": "Остался ли агент жить после команды.",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveAgentReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Почему агент не остался жить; у оставшегося поля нет."
+        },
+        "reused": {
+          "description": "Команда взяла уже живого агента (`true`) или подняла его сама (`false`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reused",
+        "holders",
+        "kept"
+      ],
+      "type": "object"
+    },
+    "OperationSize": {
+      "description": "Объём операции, по которому раннер упорядочивает цепочку умолчаний (#559).\n\nИмя идёт в квитанцию полем `reason`: им раннер объясняет, почему первым в цепочке стоит\nтот, кто стоит.",
+      "oneOf": [
+        {
+          "const": "whole",
+          "description": "Каждый набор, который команда загружает или выгружает, идёт целиком.",
+          "type": "string"
+        },
+        {
+          "const": "by_changes",
+          "description": "Хотя бы один набор идёт по изменившемуся или выборкой.",
+          "type": "string"
         }
       ]
     },
@@ -443,8 +566,30 @@
       "additionalProperties": false,
       "description": "Квитанция о выборе исполнителя — одна форма у всех операций.\n\nОбъясняет принятое решение и не предлагает другого: неиспользованные альтернативы\nне перечисляются, потому что выбор вызывающему не принадлежит. `selected: null`\nзначит, что выбор состоялся и никто не подошёл: каждый пропущенный назван с причиной.",
       "properties": {
+        "endpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Точка входа сессии агента, через которую шло исполнение. Нет — сессия не\nоткрывалась: исполнял процесс платформы, это превью или отказ до подключения."
+        },
         "origin": {
           "$ref": "#/$defs/ProviderOrigin"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Почему цепочка умолчаний стоит в этом порядке: объём операции. Есть только у\nумолчания, которое раннер упорядочил по объёму (`push` и `pull` файловой базы);\nу ключа `providers.*` и у остальных цепочек поля нет."
         },
         "selected": {
           "anyOf": [
@@ -483,6 +628,54 @@
         }
       ]
     },
+    "SessionEndpoint": {
+      "additionalProperties": false,
+      "description": "Точка входа открытой сессии: режим и `host:port`, к которому раннер подключился.\n\nАдрес строится из разобранных хоста и порта, а не из записи конфига, поэтому\nучётных данных в нём нет: ни `user:pass@`, ни пароля строки соединения.",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveAgentReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Был ли управляемый агент живым (`INV.WIRE.A-RECEIPT-SAYS-WHETHER-THE-AGENT-WAS-LIVE`).\nЕсть только у управляемого агента."
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        }
+      },
+      "required": [
+        "mode",
+        "address"
+      ],
+      "type": "object"
+    },
+    "SessionMode": {
+      "description": "Как раннер добрался до точки входа агента.",
+      "oneOf": [
+        {
+          "const": "managed",
+          "description": "Агента Конфигуратора поднял сам раннер.",
+          "type": "string"
+        },
+        {
+          "const": "attached",
+          "description": "Агент Конфигуратора поднят не раннером, раннер к нему подключился.",
+          "type": "string"
+        },
+        {
+          "const": "gate",
+          "description": "SSH-шлюз автономного сервера.",
+          "type": "string"
+        }
+      ]
+    },
     "SkippedProvider": {
       "additionalProperties": false,
       "description": "Исполнитель, пропущенный до выбранного, и почему.",
@@ -499,6 +692,15 @@
         "reason"
       ],
       "type": "object"
+    },
+    "TransferArtifactKind": {
+      "description": "Closed file format vocabulary for information-base transfers (export, dump, restore).\n\nThis type is deliberately namespaced: [`crate::domain::artifact::ArtifactKind`]\nclassifies retained execution artifacts and does not distinguish CF, CFE,\nand DT package formats.",
+      "enum": [
+        "cf",
+        "cfe",
+        "dt"
+      ],
+      "type": "string"
     }
   },
   "$id": "https://raw.githubusercontent.com/IngvarConsulting/v8-runner-rust/master/docs/schemas/command-data/infobase-restore.schema.json",
@@ -507,7 +709,7 @@
   "description": "Typed presentation data for an information-base restore.",
   "properties": {
     "artifact_kind": {
-      "$ref": "#/$defs/InfobaseExportArtifactKind"
+      "$ref": "#/$defs/TransferArtifactKind"
     },
     "execution": {
       "$ref": "#/$defs/ExecutionOutcome"
@@ -516,7 +718,7 @@
       "type": "string"
     },
     "mode": {
-      "$ref": "#/$defs/InfobaseExportMode"
+      "$ref": "#/$defs/InfobaseTransferMode"
     },
     "plan": {
       "anyOf": [
@@ -557,7 +759,7 @@
       "$ref": "#/$defs/RestoreTargetMode"
     },
     "target_state": {
-      "$ref": "#/$defs/ExportTargetState"
+      "$ref": "#/$defs/InfobaseTargetState"
     }
   },
   "required": [

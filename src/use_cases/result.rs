@@ -1,20 +1,69 @@
 use std::fmt;
 
+use crate::config::loader::ConfigLoadError;
+use crate::domain::execution::ExecutionStatus;
 use crate::domain::next_step::NextStep;
-use crate::platform::process::WorkGiven;
-use crate::support::error::{AppError, CancelledAt, CapabilityReason};
+use crate::domain::platforms::PlatformReleaseRefusal;
+use crate::domain::sessions::InfobaseSessions;
+use crate::domain::tools_download::DownloadReason;
+use crate::platform::process::{ProcessError, WorkGiven};
+use crate::support::error::{AppError, CancelledAt, CapabilityReason, EnvironmentLayer};
+use crate::use_cases::interruption::CANCELLED_ERROR_CODE;
 
 const VALIDATION_EXIT_CODE: i32 = 2;
 const RUNTIME_EXIT_CODE: i32 = 3;
 const PLATFORM_EXIT_CODE: i32 = 4;
+
+/// Почему окружение не готово: причина различает коды внутри рода `environment`, как у
+/// рода `capability`. Код шага в `data.execution.errors[]` от неё не зависит.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentReason {
+    /// Утилиты нет, не та версия или её версию не прочитать.
+    Unavailable,
+    /// `tools.platform.version: sources`, а выпуска формата исходников среди установок нет
+    /// (`INV.PLATFORM.A-MISSING-RELEASE-OF-THE-SOURCES-FORMAT-IS-REFUSED`).
+    PlatformReleaseMissing,
+    DebugServerExternalUnavailable,
+    DebugServerExternalTargetUnverified,
+}
 
 /// Stable use-case error class used by transport adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UseCaseErrorKind {
     /// Операция здесь не выполняется; причина уточняет, почему именно.
     Capability(CapabilityReason),
-    Environment,
+    /// Окружение не готово; причина уточняет, чего не хватает.
+    Environment(EnvironmentReason),
+    InfobaseNotFound,
+    ConnectionFailed,
+    CredentialsRejected,
     WorkspaceBusy,
+    /// Файловую базу держит другая команда: занято, как `WorkspaceBusy`, можно повторить.
+    InfobaseBusy,
+    /// Применению нужен монопольный доступ, а базу держат чужие сеансы
+    /// (`INV.CLI.APPLY-SESSIONS-GOVERNS-FOREIGN-SESSIONS`).
+    InfobaseSessions,
+    /// Базу держит чужой Конфигуратор; его раннер не закрывает.
+    InfobaseDesignerBusy,
+    /// База ушла вперёд записанного поколения: сперва `pull` или перезапись `push --force`.
+    NonFastForward,
+    /// Памяти о базе у рабочей копии нет: сперва `pull` или перезапись `push --force`.
+    UntrackedBase,
+    /// `agent hold`: живых агентов учётной записи уже `live-max`, и снять простаивающего
+    /// некого (`INV.CLI.AN-AGENT-HOLD-OVER-THE-LIMIT-IS-REFUSED`).
+    AgentLimit,
+    /// `agent hold` при `tools.designer_agent.live: false`.
+    LiveAgentOff,
+    /// `agent hold` в Job, из которого сторож не может выйти.
+    LiveAgentJob,
+    /// Правило игнорирования git прячет файл набора: изменения набора берутся у git, и
+    /// спрятанный файл не загрузился бы (`INV.USE-CASES.A-SET-HIDDEN-BY-A-GIT-IGNORE-RULE-IS-REFUSED`).
+    SourceSetIgnoredByGit,
+    /// Каталог набора и `workPath` на разных томах: промежуточный каталог выгрузки лежит в
+    /// `workPath`, и публикация не была бы переименованием
+    /// (`INV.USE-CASES.THE-DUMP-STAGE-LIES-IN-THE-WORK-PATH-ON-THE-SET-VOLUME`).
+    WorkPathOnAnotherVolume,
+    TargetExists,
     InvalidOutput,
     /// Отмена оператором; место остановки говорит, оборвана ли работа исполнителя.
     Cancelled(CancelledAt),
@@ -22,6 +71,10 @@ pub enum UseCaseErrorKind {
     Validation,
     Runtime,
     Platform,
+    /// Второй сигнал бросил ожидание итога команды чужого агента: агент, возможно, ещё её
+    /// выполняет (`INV.USE-CASES.AN-ATTACHED-AGENT-ANSWERS-CANCELLED-AFTER-ITS-COMMAND-ENDS`).
+    /// Конец не подтверждён, поэтому это сбой платформы, а не отмена.
+    AgentCommandAbandoned,
 }
 
 impl UseCaseErrorKind {
@@ -29,26 +82,171 @@ impl UseCaseErrorKind {
     pub const fn exit_code(self) -> i32 {
         match self {
             Self::Capability(_) => VALIDATION_EXIT_CODE,
-            Self::Environment => VALIDATION_EXIT_CODE,
-            Self::WorkspaceBusy => RUNTIME_EXIT_CODE,
+            Self::Environment(_) | Self::InfobaseNotFound => VALIDATION_EXIT_CODE,
+            Self::LiveAgentOff | Self::LiveAgentJob | Self::AgentLimit => VALIDATION_EXIT_CODE,
+            Self::WorkspaceBusy
+            | Self::InfobaseBusy
+            | Self::InfobaseSessions
+            | Self::InfobaseDesignerBusy => RUNTIME_EXIT_CODE,
+            Self::NonFastForward | Self::UntrackedBase => RUNTIME_EXIT_CODE,
             Self::InvalidOutput | Self::Cancelled(_) | Self::TimedOut => PLATFORM_EXIT_CODE,
-            Self::Validation => VALIDATION_EXIT_CODE,
+            Self::Validation
+            | Self::SourceSetIgnoredByGit
+            | Self::WorkPathOnAnotherVolume
+            | Self::TargetExists => VALIDATION_EXIT_CODE,
             Self::Runtime => RUNTIME_EXIT_CODE,
-            Self::Platform => PLATFORM_EXIT_CODE,
+            Self::Platform
+            | Self::ConnectionFailed
+            | Self::CredentialsRejected
+            | Self::AgentCommandAbandoned => PLATFORM_EXIT_CODE,
+        }
+    }
+
+    /// Род отказа по виду ошибки — единственное отображение [`AppError`] в род. Из рода
+    /// выводятся и пара «код, род» конверта, и код шага в `data.execution.errors[]`.
+    pub(crate) const fn of(error: &AppError) -> Self {
+        match error {
+            AppError::CapabilityUnavailable(refusal) => Self::Capability(refusal.reason),
+            // Утилиты нет или не та версия — дело окружения, а не сбой платформы: поставьте,
+            // и заработает (`INV.WIRE.A-MISSING-TOOL-IS-AN-ENVIRONMENT-FAILURE`). Нет выпуска
+            // формата исходников при `sources` — та же среда, но свой код.
+            AppError::EnvironmentUnavailable(_)
+            | AppError::PlatformLocator(_)
+            | AppError::PlatformLocatorContext { .. } => {
+                Self::Environment(if error.platform_release().is_some() {
+                    EnvironmentReason::PlatformReleaseMissing
+                } else {
+                    EnvironmentReason::Unavailable
+                })
+            }
+            // Стенд базы принадлежит другому проекту общего `localPath`: занято, а не неверно.
+            AppError::WorkspaceBusy(_)
+            | AppError::Config(ConfigLoadError::StandOfAnotherProject(_))
+            | AppError::ConfigContext {
+                source: ConfigLoadError::StandOfAnotherProject(_),
+                ..
+            } => Self::WorkspaceBusy,
+            AppError::InfobaseBusy(_) => Self::InfobaseBusy,
+            AppError::Refused(refusal) => refusal.kind(),
+            AppError::Cancelled { at, .. } => Self::Cancelled(*at),
+            AppError::AgentAbandoned(_) => Self::AgentCommandAbandoned,
+            AppError::TimedOut(_) => Self::TimedOut,
+            AppError::InvalidOutput(_) => Self::InvalidOutput,
+            // Путь, который процессу без приставки `\\?\` не передать, — вход команды, а не сбой
+            // платформы: процесс не запускался.
+            AppError::PlatformProcess(ProcessError::UnexpressiblePath { .. })
+            | AppError::PlatformProcessContext {
+                source: ProcessError::UnexpressiblePath { .. },
+                ..
+            }
+            | AppError::Validation(_)
+            | AppError::ValidationIbcmd(_)
+            | AppError::ValidationIbcmdContext { .. }
+            | AppError::Config(_)
+            | AppError::ConfigContext { .. } => Self::Validation,
+            AppError::Runtime(_) | AppError::SourceLoadNotStarted(_) => Self::Runtime,
+            AppError::Platform(_)
+            | AppError::PlatformDesigner(_)
+            | AppError::PlatformDesignerContext { .. }
+            | AppError::PlatformProcess(_)
+            | AppError::PlatformProcessContext { .. }
+            | AppError::PlatformEdt(_)
+            | AppError::PlatformEdtContext { .. }
+            | AppError::PlatformEdtSession(_)
+            | AppError::PlatformEdtSessionContext { .. } => Self::Platform,
+        }
+    }
+
+    /// Код шага исполнителя: свой словарь, едущий внутри `data.execution.errors[]`.
+    ///
+    /// Имена совпадают с кодами конверта, но поля разные, и различать их должен код, а не
+    /// читатель: конверт стал точнее — у рода `capability` там свой код на каждую причину, —
+    /// а шаг остаётся при прежнем словаре, потому что его читает другой потребитель.
+    pub(crate) const fn execution_step_code(self) -> &'static str {
+        match self {
+            Self::Capability(_) => "capability_unavailable",
+            Self::Environment(_) => "environment_unavailable",
+            Self::InfobaseNotFound => "infobase_not_found",
+            Self::ConnectionFailed => "connection_failed",
+            Self::CredentialsRejected => "credentials_rejected",
+            Self::WorkspaceBusy => "workspace_busy",
+            Self::InfobaseBusy => "infobase_busy",
+            Self::InfobaseSessions => "infobase_sessions",
+            Self::InfobaseDesignerBusy => "infobase_designer_busy",
+            Self::NonFastForward => "non_fast_forward",
+            Self::UntrackedBase => "untracked_base",
+            Self::AgentLimit => "agent_limit",
+            Self::LiveAgentOff => "live_agent_off",
+            Self::LiveAgentJob => "live_agent_job",
+            Self::SourceSetIgnoredByGit => "source_set_ignored_by_git",
+            Self::WorkPathOnAnotherVolume => "work_path_on_another_volume",
+            Self::TargetExists => "target_exists",
+            Self::InvalidOutput => "invalid_output",
+            Self::Cancelled(_) => CANCELLED_ERROR_CODE,
+            Self::TimedOut => "timed_out",
+            Self::Validation => "invalid_argument",
+            Self::Runtime => "runtime_failure",
+            Self::Platform => "platform_failure",
+            Self::AgentCommandAbandoned => "agent_command_abandoned",
+        }
+    }
+
+    /// Статус итога исполнения, который ставит отказ этого рода.
+    pub(crate) const fn execution_status(self) -> ExecutionStatus {
+        match self {
+            Self::InvalidOutput => ExecutionStatus::InvalidOutput,
+            Self::TimedOut => ExecutionStatus::TimedOut,
+            Self::Cancelled(_) => ExecutionStatus::Cancelled,
+            Self::Capability(_)
+            | Self::Environment(_)
+            | Self::InfobaseNotFound
+            | Self::ConnectionFailed
+            | Self::CredentialsRejected
+            | Self::WorkspaceBusy
+            | Self::InfobaseBusy
+            | Self::InfobaseSessions
+            | Self::InfobaseDesignerBusy
+            | Self::NonFastForward
+            | Self::UntrackedBase
+            | Self::AgentLimit
+            | Self::LiveAgentOff
+            | Self::LiveAgentJob
+            | Self::SourceSetIgnoredByGit
+            | Self::WorkPathOnAnotherVolume
+            | Self::TargetExists
+            | Self::Validation
+            | Self::Runtime
+            | Self::Platform
+            | Self::AgentCommandAbandoned => ExecutionStatus::Failed,
         }
     }
 
     const fn label(self) -> &'static str {
         match self {
             Self::Capability(_) => "capability unavailable",
-            Self::Environment => "environment unavailable",
+            Self::Environment(_) => "environment unavailable",
+            Self::InfobaseNotFound => "infobase not found",
+            Self::ConnectionFailed => "connection failed",
+            Self::CredentialsRejected => "credentials rejected",
             Self::WorkspaceBusy => "workspace busy",
+            Self::InfobaseBusy => "infobase busy",
+            Self::InfobaseSessions => "infobase held by other sessions",
+            Self::InfobaseDesignerBusy => "infobase open in the Designer",
+            Self::NonFastForward => "non-fast-forward",
+            Self::UntrackedBase => "the infobase is not tracked by this working copy",
+            Self::AgentLimit => "live agent limit",
+            Self::LiveAgentOff => "live agent off",
+            Self::LiveAgentJob => "live agent impossible in this job",
+            Self::SourceSetIgnoredByGit => "source set ignored by git",
+            Self::WorkPathOnAnotherVolume => "workPath on another volume",
+            Self::TargetExists => "target already exists",
             Self::InvalidOutput => "invalid output",
             Self::Cancelled(_) => "cancelled",
             Self::TimedOut => "timed out",
             Self::Validation => "validation error",
             Self::Runtime => "runtime error",
             Self::Platform => "platform error",
+            Self::AgentCommandAbandoned => "agent command abandoned",
         }
     }
 }
@@ -61,6 +259,31 @@ pub struct UseCaseError {
     /// Шаг, которым вызывающий выходит из отказа. Живёт здесь и только здесь: конверт его
     /// печатает, а транспорт не выдумывает.
     next: Option<Box<NextStep>>,
+    /// Подробность, которую несёт отказ одного рода; у разных родов она своя.
+    detail: Option<Box<RefusalDetail>>,
+}
+
+/// Подробность отказа: у каждого рода своя, и одна на отказ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefusalDetail {
+    /// Поколения у отказа `non_fast_forward`: базы сейчас и записанное после прошлого обмена.
+    Generations(Generations),
+    /// Формат исходников и опись установок у отказа `platform_release_missing`.
+    PlatformRelease(PlatformReleaseRefusal),
+    /// Кто держит базу у отказов `infobase_sessions` и `infobase_designer_busy`.
+    Sessions(InfobaseSessions),
+    /// Слой, который отказал, у отказа `environment_unavailable`, когда он определён.
+    EnvironmentLayer(EnvironmentLayer),
+    Download(DownloadReason),
+}
+
+/// Оба поколения отказа «база ушла вперёд».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generations {
+    /// Поколение базы сейчас.
+    pub base: String,
+    /// Поколение, записанное после прошлого обмена.
+    pub local: String,
 }
 
 impl UseCaseError {
@@ -70,7 +293,112 @@ impl UseCaseError {
             kind,
             message: message.into(),
             next: None,
+            detail: None,
         }
+    }
+
+    /// Кто держит базу у отказов `infobase_sessions` и `infobase_designer_busy`.
+    pub fn sessions(&self) -> Option<&InfobaseSessions> {
+        match self.detail.as_deref()? {
+            RefusalDetail::Sessions(sessions) => Some(sessions),
+            RefusalDetail::Generations(_)
+            | RefusalDetail::PlatformRelease(_)
+            | RefusalDetail::EnvironmentLayer(_)
+            | RefusalDetail::Download(_) => None,
+        }
+    }
+
+    /// Слой окружения, который отказал, у отказа `environment_unavailable`. У отказа другого
+    /// рода — в том числе отмены, ставшей поверх него, — слоя нет, что бы ни лежало в подробности.
+    pub fn environment_layer(&self) -> Option<EnvironmentLayer> {
+        if self.kind != UseCaseErrorKind::Environment(EnvironmentReason::Unavailable) {
+            return None;
+        }
+        match self.detail.as_deref()? {
+            RefusalDetail::EnvironmentLayer(layer) => Some(*layer),
+            RefusalDetail::Generations(_)
+            | RefusalDetail::PlatformRelease(_)
+            | RefusalDetail::Sessions(_)
+            | RefusalDetail::Download(_) => None,
+        }
+    }
+
+    /// Называет, кто держит базу.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: InfobaseSessions) -> Self {
+        self.detail = Some(Box::new(RefusalDetail::Sessions(sessions)));
+        self
+    }
+
+    /// Формат исходников и опись установок отказа `platform_release_missing`.
+    pub fn platform_release(&self) -> Option<&PlatformReleaseRefusal> {
+        match self.detail.as_deref()? {
+            RefusalDetail::PlatformRelease(refusal) => Some(refusal),
+            RefusalDetail::Generations(_)
+            | RefusalDetail::Sessions(_)
+            | RefusalDetail::EnvironmentLayer(_)
+            | RefusalDetail::Download(_) => None,
+        }
+    }
+
+    /// Оба поколения отказа «база ушла вперёд».
+    pub fn generations(&self) -> Option<&Generations> {
+        match self.detail.as_deref()? {
+            RefusalDetail::Generations(generations) => Some(generations),
+            RefusalDetail::PlatformRelease(_)
+            | RefusalDetail::Sessions(_)
+            | RefusalDetail::EnvironmentLayer(_)
+            | RefusalDetail::Download(_) => None,
+        }
+    }
+
+    pub fn download_failure(reason: DownloadReason, message: impl Into<String>) -> Self {
+        Self {
+            detail: Some(Box::new(RefusalDetail::Download(reason))),
+            ..Self::new(UseCaseErrorKind::Runtime, message)
+        }
+    }
+
+    pub fn download_reason(&self) -> Option<DownloadReason> {
+        if self.kind != UseCaseErrorKind::Runtime {
+            return None;
+        }
+        match self.detail.as_deref()? {
+            RefusalDetail::Download(reason) => Some(*reason),
+            RefusalDetail::Generations(_)
+            | RefusalDetail::PlatformRelease(_)
+            | RefusalDetail::Sessions(_)
+            | RefusalDetail::EnvironmentLayer(_) => None,
+        }
+    }
+
+    /// Называет оба поколения отказа «база ушла вперёд».
+    #[must_use]
+    pub fn with_generations(mut self, generations: Generations) -> Self {
+        self.detail = Some(Box::new(RefusalDetail::Generations(generations)));
+        self
+    }
+
+    /// Тот же отказ с другим текстом: род, шаг и подробность — поколения, опись выпуска,
+    /// сеансы, слой окружения — остаются.
+    #[must_use]
+    pub fn with_message(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self
+    }
+
+    /// Уточняет текст отказа тем, что было до него; род, шаг и подробность остаются.
+    #[must_use]
+    pub fn with_context(mut self, context: impl AsRef<str>) -> Self {
+        self.message = format!("{}; {}", context.as_ref(), self.message);
+        self
+    }
+
+    /// Дописывает к тексту отказа то, что из него следует; род, шаг и подробность остаются.
+    #[must_use]
+    pub fn followed_by(mut self, tail: impl AsRef<str>) -> Self {
+        self.message = format!("{}; {}", self.message, tail.as_ref());
+        self
     }
 
     /// Называет шаг, которым вызывающий выходит из отказа.
@@ -121,6 +449,9 @@ impl From<AppError> for UseCaseError {
         // Отмена одна для всех: где бы её ни заметили — на безопасной точке, в снятом
         // процессе, в брошенной команде агента, — род отказа у неё `cancelled`.
         let cancelled_at = value.cancellation();
+        if let AppError::Refused(refusal) = value {
+            return *refusal;
+        }
         let error = Self::classified(value);
         match cancelled_at {
             Some(at) => Self {
@@ -133,65 +464,61 @@ impl From<AppError> for UseCaseError {
 }
 
 impl UseCaseError {
-    /// Род отказа по виду ошибки; отмену поверх него узнаёт `From`.
+    /// Отказ по ошибке: род — от [`UseCaseErrorKind::of`], текст — без метки рода; отмену
+    /// поверх него узнаёт `From`.
     fn classified(value: AppError) -> Self {
-        match value {
-            AppError::CapabilityUnavailable(refusal) => Self::new(
-                UseCaseErrorKind::Capability(refusal.reason),
-                refusal.message,
-            ),
-            AppError::EnvironmentUnavailable(message) => {
-                Self::new(UseCaseErrorKind::Environment, message)
-            }
-            AppError::WorkspaceBusy(message) => Self::new(UseCaseErrorKind::WorkspaceBusy, message),
-            AppError::Cancelled { message, at } => {
-                Self::new(UseCaseErrorKind::Cancelled(at), message)
-            }
-            AppError::TimedOut(message) => Self::new(UseCaseErrorKind::TimedOut, message),
-            AppError::InvalidOutput(message) => Self::new(UseCaseErrorKind::InvalidOutput, message),
-            AppError::Validation(message) => Self::new(UseCaseErrorKind::Validation, message),
-            AppError::ValidationIbcmd(error) => {
-                Self::new(UseCaseErrorKind::Validation, error.to_string())
-            }
-            AppError::ValidationIbcmdContext { context, source } => {
-                Self::new(UseCaseErrorKind::Validation, format!("{context}; {source}"))
-            }
-            AppError::Runtime(message) => Self::new(UseCaseErrorKind::Runtime, message),
-            AppError::Platform(message) => Self::new(UseCaseErrorKind::Platform, message),
-            AppError::PlatformDesigner(error) => {
-                Self::new(UseCaseErrorKind::Platform, error.to_string())
-            }
-            AppError::PlatformDesignerContext { context, source } => {
-                Self::new(UseCaseErrorKind::Platform, format!("{context}; {source}"))
-            }
-            AppError::PlatformLocator(error) => {
-                Self::new(UseCaseErrorKind::Platform, error.to_string())
-            }
-            AppError::PlatformProcess(error) => {
-                Self::new(UseCaseErrorKind::Platform, error.to_string())
-            }
-            AppError::PlatformLocatorContext { context, source } => {
-                Self::new(UseCaseErrorKind::Platform, format!("{context}; {source}"))
-            }
-            AppError::PlatformProcessContext { context, source } => {
-                Self::new(UseCaseErrorKind::Platform, format!("{context}; {source}"))
-            }
-            AppError::PlatformEdt(error) => {
-                Self::new(UseCaseErrorKind::Platform, error.to_string())
-            }
-            AppError::PlatformEdtContext { context, source } => {
-                Self::new(UseCaseErrorKind::Platform, format!("{context}; {source}"))
-            }
-            AppError::PlatformEdtSession(error) => {
-                Self::new(UseCaseErrorKind::Platform, error.to_string())
-            }
+        let kind = UseCaseErrorKind::of(&value);
+        let platform_release = value
+            .platform_release()
+            .map(|missing| RefusalDetail::PlatformRelease(missing.refusal()));
+        debug_assert_eq!(
+            kind == UseCaseErrorKind::Environment(EnvironmentReason::PlatformReleaseMissing),
+            platform_release.is_some(),
+            "the code platform_release_missing and its inventory come together"
+        );
+        let layer = value.environment_layer();
+        debug_assert!(
+            layer.is_none()
+                || kind == UseCaseErrorKind::Environment(EnvironmentReason::Unavailable),
+            "only environment_unavailable names a layer"
+        );
+        let detail = platform_release
+            .or_else(|| layer.map(RefusalDetail::EnvironmentLayer))
+            .map(Box::new);
+        let message = match value {
+            AppError::CapabilityUnavailable(refusal) => refusal.message,
+            AppError::Refused(refusal) => refusal.message,
+            AppError::EnvironmentUnavailable(refusal) => refusal.message,
+            AppError::WorkspaceBusy(message)
+            | AppError::InfobaseBusy(message)
+            | AppError::Cancelled { message, .. }
+            | AppError::TimedOut(message)
+            | AppError::InvalidOutput(message)
+            | AppError::Validation(message)
+            | AppError::Runtime(message)
+            | AppError::SourceLoadNotStarted(message)
+            | AppError::Platform(message)
+            | AppError::AgentAbandoned(message) => message,
+            AppError::ValidationIbcmd(error) => error.to_string(),
+            AppError::PlatformDesigner(error) => error.to_string(),
+            AppError::PlatformLocator(error) => error.to_string(),
+            AppError::PlatformProcess(error) => error.to_string(),
+            AppError::PlatformEdt(error) => error.to_string(),
+            AppError::PlatformEdtSession(error) => error.to_string(),
+            AppError::Config(error) => error.to_string(),
+            AppError::ValidationIbcmdContext { context, source } => format!("{context}; {source}"),
+            AppError::PlatformDesignerContext { context, source } => format!("{context}; {source}"),
+            AppError::PlatformLocatorContext { context, source } => format!("{context}; {source}"),
+            AppError::PlatformProcessContext { context, source } => format!("{context}; {source}"),
+            AppError::PlatformEdtContext { context, source } => format!("{context}; {source}"),
             AppError::PlatformEdtSessionContext { context, source } => {
-                Self::new(UseCaseErrorKind::Platform, format!("{context}; {source}"))
+                format!("{context}; {source}")
             }
-            AppError::Config(error) => Self::new(UseCaseErrorKind::Validation, error.to_string()),
-            AppError::ConfigContext { context, source } => {
-                Self::new(UseCaseErrorKind::Validation, format!("{context}; {source}"))
-            }
+            AppError::ConfigContext { context, source } => format!("{context}; {source}"),
+        };
+        Self {
+            detail,
+            ..Self::new(kind, message)
         }
     }
 }
@@ -272,20 +599,33 @@ carries_dispatch!(
     crate::domain::syntax::SyntaxCheckResult,
     crate::domain::bootstrap::BootstrapResult,
     crate::domain::dump::DumpResult,
+    crate::domain::dump::PullAllResult,
     crate::domain::convert::ConvertResult,
     crate::domain::extensions::ExtensionsResult,
     crate::domain::extensions::ExtensionInventoryResult,
     crate::domain::init::InitResult,
     crate::domain::artifacts::ArtifactsResult,
+    crate::domain::artifacts::MakeAllResult,
+    crate::domain::infobase_export::DownloadAllResult,
     crate::domain::build::BuildResult,
+    crate::domain::apply::ApplyResult,
+    crate::domain::reset::ResetResult,
+    crate::domain::diff::DiffResult,
     crate::domain::load::LoadResult,
     crate::domain::launch::LaunchResult,
     crate::domain::publish::PublishResult,
+    crate::use_cases::full_pull_publication::FullPullReady<'_>,
 );
 
-/// Ставит `provider_dispatched` ответа из отметки работы команды. Это единственное место, где
-/// признак получает значение: сценарии пишут в конструкторах `false`, а вход сценария отдаёт
-/// исход через этот штамп, так что ни CLI, ни MCP не видят признака, решённого по месту.
+/// The publisher inspects this intermediate receipt before the command can finish.
+/// Like the final answer, it takes its dispatch fact only from the platform's mark.
+pub(crate) fn stamp_prepared_dispatch<T: CarriesDispatch>(prepared: &mut T, work: &WorkGiven) {
+    prepared.stamp_work(work);
+}
+
+/// Ставит `provider_dispatched` итогового ответа из отметки работы команды. Сценарии пишут
+/// в конструкторах `false`, а вход отдаёт исход через этот штамп; промежуточную квитанцию
+/// публикации отмечает `stamp_prepared_dispatch` через того же владельца `stamp_work`.
 pub(crate) fn stamp_dispatch<T: CarriesDispatch>(
     mut outcome: UseCaseResult<T>,
     work: &WorkGiven,
@@ -335,13 +675,20 @@ pub(crate) fn stamp_dispatch<T: CarriesDispatch>(
 
 #[cfg(test)]
 mod tests {
-    use super::{stamp_dispatch, CarriesDispatch, UseCaseError, UseCaseErrorKind, UseCaseFailure};
+    use super::{
+        stamp_dispatch, CarriesDispatch, EnvironmentReason, UseCaseError, UseCaseErrorKind,
+        UseCaseFailure,
+    };
     use crate::config::loader::ConfigLoadError;
     use crate::platform::designer::DesignerError;
     use crate::platform::edt_session::EdtSessionError;
     use crate::platform::ibcmd::IbcmdError;
+    use crate::platform::locator::{
+        LocatorError, PlatformVersion, PlatformVersionRequirement, UtilityType,
+    };
     use crate::platform::process::{ProcessError, WorkGiven};
     use crate::support::error::{AppError, CancelledAt, CapabilityReason};
+    use std::path::PathBuf;
 
     /// Форма с признаком в миниатюре.
     #[derive(Debug)]
@@ -357,6 +704,31 @@ mod tests {
 
     fn refusal() -> AppError {
         AppError::Runtime("the executor refused".to_owned())
+    }
+
+    #[test]
+    fn a_prepared_full_pull_receipt_takes_dispatch_only_from_the_actual_work_mark() {
+        use crate::domain::dump::{DumpMode, ReportedDumpMode};
+        let work = WorkGiven::for_command();
+        let mut ready = crate::use_cases::full_pull_publication::FullPullReady {
+            command: crate::use_cases::context::CommandName::Dump,
+            requested_mode: DumpMode::Full,
+            mode: ReportedDumpMode::Full,
+            extension: None,
+            mode_reason: None,
+            provider_dispatched: false,
+            source_set: "main",
+            target: std::path::Path::new("sources"),
+            stage: std::path::Path::new("stage"),
+            snapshot_prepared: true,
+            snapshot_warning: None,
+            merge_baseline: None,
+        };
+        super::stamp_prepared_dispatch(&mut ready, &work);
+        assert!(!ready.provider_dispatched);
+        work.mark_work_given();
+        super::stamp_prepared_dispatch(&mut ready, &work);
+        assert!(ready.provider_dispatched);
     }
 
     /// Отказ отвечает формой команды, только когда исполнитель уже получил работу: до неё —
@@ -470,8 +842,14 @@ mod tests {
                 "{reason:?}"
             );
         }
-        assert_eq!(UseCaseErrorKind::Environment.exit_code(), 2);
+        assert_eq!(
+            UseCaseErrorKind::Environment(EnvironmentReason::Unavailable).exit_code(),
+            2
+        );
         assert_eq!(UseCaseErrorKind::WorkspaceBusy.exit_code(), 3);
+        assert_eq!(UseCaseErrorKind::InfobaseBusy.exit_code(), 3);
+        assert_eq!(UseCaseErrorKind::NonFastForward.exit_code(), 3);
+        assert_eq!(UseCaseErrorKind::UntrackedBase.exit_code(), 3);
         assert_eq!(UseCaseErrorKind::InvalidOutput.exit_code(), 4);
         for at in [CancelledAt::Boundary, CancelledAt::Work] {
             assert_eq!(UseCaseErrorKind::Cancelled(at).exit_code(), 4, "{at:?}");
@@ -505,6 +883,20 @@ mod tests {
         assert_eq!(error.kind(), UseCaseErrorKind::Platform);
     }
 
+    /// Снятый процесс, конец которого не подтверждён, — сбой платформы, а не отмена.
+    #[test]
+    fn an_interruption_whose_end_is_unconfirmed_is_a_platform_failure() {
+        let error = UseCaseError::from(AppError::PlatformProcess(
+            ProcessError::InterruptedEndUnconfirmed {
+                cmd: "1cv8 DESIGNER".to_owned(),
+                source: std::io::Error::other("wait refused"),
+            },
+        ));
+
+        assert_eq!(error.kind(), UseCaseErrorKind::Platform);
+        assert!(error.message().contains("was not confirmed"));
+    }
+
     #[test]
     fn contextual_config_errors_stay_validation_errors() {
         let app_error = AppError::Config(ConfigLoadError::NotFound("v8project.yaml".to_owned()))
@@ -536,8 +928,13 @@ mod tests {
 
     #[test]
     fn contextual_ibcmd_validation_errors_keep_typed_source() {
-        let app_error = AppError::from(IbcmdError::MissingServerDbmsField("kind"))
-            .with_context("failed to build ibcmd connection");
+        let app_error = AppError::from(IbcmdError::from(
+            crate::config::model::InfobaseConfig::file("File=/ib")
+                .dbms_access()
+                .err()
+                .expect("no dbms section"),
+        ))
+        .with_context("failed to build ibcmd connection");
         assert!(matches!(app_error, AppError::ValidationIbcmdContext { .. }));
 
         let error = UseCaseError::from(app_error);
@@ -547,10 +944,85 @@ mod tests {
         assert!(error.message().contains("infobase.dbms.kind"));
     }
 
+    /// Утилиты нет или не та версия — род `environment` с кодом выхода 2, с уточнением и без:
+    /// поставьте её, и заработает. Род `platform` оставлен за сбоем самой платформы.
+    #[test]
+    fn a_missing_utility_is_an_environment_failure() {
+        let missing = || LocatorError::NotFound {
+            utility: UtilityType::EdtCli,
+            detail: None,
+        };
+        for app_error in [
+            AppError::from(missing()),
+            AppError::from(missing()).with_context("failed to resolve 1cedtcli"),
+        ] {
+            let error = UseCaseError::from(app_error);
+
+            assert_eq!(
+                error.kind(),
+                UseCaseErrorKind::Environment(EnvironmentReason::Unavailable),
+                "{error}"
+            );
+            assert_eq!(error.exit_code(), 2, "{error}");
+            assert!(error.message().contains("was not found"), "{error}");
+            assert_eq!(
+                error.environment_layer(),
+                Some(crate::support::error::EnvironmentLayer::Platform),
+                "{error}"
+            );
+        }
+    }
+
+    /// Утилита нашлась, но не той версии, или версию прочитать нельзя — тоже дело окружения:
+    /// поставьте подходящую, и заработает.
+    #[test]
+    fn an_unsuitable_utility_version_is_an_environment_failure() {
+        let required = || PlatformVersionRequirement::parse("8.3.25").expect("requirement");
+        for locator_error in [
+            LocatorError::VersionMismatch {
+                utility: UtilityType::Ibcmd,
+                path: PathBuf::from("/opt/1cv8/8.3.24.1000/ibcmd"),
+                required: required(),
+                found: PlatformVersion::parse_strict("8.3.24.1000").expect("version"),
+            },
+            LocatorError::UnknownVersion {
+                utility: UtilityType::Ibcmd,
+                path: PathBuf::from("/opt/custom/ibcmd"),
+                required: required(),
+            },
+        ] {
+            let error = UseCaseError::from(AppError::from(locator_error));
+
+            assert_eq!(
+                error.kind(),
+                UseCaseErrorKind::Environment(EnvironmentReason::Unavailable),
+                "{error}"
+            );
+            assert_eq!(error.exit_code(), 2, "{error}");
+            assert!(error.message().contains("required"), "{error}");
+        }
+
+        let error = UseCaseError::from(AppError::from(LocatorError::BelowMinimumPlatform {
+            utility: UtilityType::V8,
+            path: PathBuf::from("/opt/1cv8/8.3.23.1000/1cv8"),
+            found: PlatformVersion::parse_strict("8.3.23.1000").expect("version"),
+        }));
+        assert_eq!(
+            error.kind(),
+            UseCaseErrorKind::Environment(EnvironmentReason::Unavailable),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.message().contains("8.3.24"), "{error}");
+    }
+
     #[test]
     fn contextual_designer_errors_keep_typed_platform_source() {
-        let app_error = AppError::from(DesignerError::UtilityNotFound("1cv8".to_owned()))
-            .with_context("failed to resolve designer utility");
+        let app_error = AppError::from(DesignerError::StaleLogCleanup {
+            path: "/tmp/designer.log".into(),
+            source: std::io::Error::other("busy"),
+        })
+        .with_context("failed to resolve designer utility");
         assert!(matches!(
             app_error,
             AppError::PlatformDesignerContext { .. }
@@ -562,6 +1034,8 @@ mod tests {
         assert!(error
             .message()
             .contains("failed to resolve designer utility"));
-        assert!(error.message().contains("designer utility not found"));
+        assert!(error
+            .message()
+            .contains("failed to remove previous designer /Out log"));
     }
 }

@@ -92,7 +92,7 @@ def main() -> None:
     develop = git_revision("refs/remotes/origin/develop")
     workflow_commit = os.environ.get("GITHUB_SHA")
     if not workflow_commit:
-        fail("GITHUB_SHA is required to bind the workflow commit")
+        fail("GITHUB_SHA is required to bind the approved workflow commit")
     if os.environ.get("GITHUB_REF") != f"refs/tags/{args.tag}":
         fail("release must run from the matching tag ref")
     if len({head, tag_commit, develop, workflow_commit}) != 1:

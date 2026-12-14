@@ -1,4 +1,3 @@
-use crate::config::model::InfobaseSelector;
 use crate::domain::artifacts::{CFE_RUNNER_ID, CF_RUNNER_ID, EPF_RUNNER_ID, ERF_RUNNER_ID};
 use crate::domain::execution::ExecutionTimeouts;
 use crate::domain::launch::LaunchVia;
@@ -8,19 +7,71 @@ use crate::domain::runner::{
     RunnerProfile, ScenarioExecutionRequest,
 };
 use crate::domain::test::TEST_RUNNER_ID;
-use crate::domain::tools_download::{ToolDownloadTarget, ToolExtensionInstallMode};
+use crate::domain::tools_download::{
+    ToolDownloadTarget, ToolExtensionInstallMode, ToolReleaseChannel,
+};
 use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
-use std::path::PathBuf;
 
 /// Transport-neutral request for the `build` use case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildRequest {
-    /// Forces a full rebuild instead of change-based execution.
-    pub full_rebuild: bool,
+    /// Как грузятся выбранные наборы: по изменившемуся, целиком или с перезаписью.
+    pub load: PushMode,
     /// Optional source-set selector. When absent, all configured source-sets are built.
     pub source_set: Option<String>,
     /// Plan every step and locate the platform without dispatching it.
     pub dry_run: bool,
+    /// Применять ли загруженное к конфигурации базы данных; `Defer` — `push --no-apply`:
+    /// только загрузка в основную конфигурацию, ключ только командной строки.
+    pub apply: ApplyPolicy,
+}
+
+/// Что `push` делает после удачной загрузки набора (`INV.CLI.APPLY-IS-A-SEPARATE-STEP`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApplyPolicy {
+    /// Применить к конфигурации базы данных.
+    #[default]
+    Apply,
+    /// Оставить загруженное непринятым до `apply` (`push --no-apply`).
+    Defer,
+}
+
+/// Transport-neutral request for `apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyRequest {
+    /// Один набор; без него — все наборы проекта и расширение-инструмент.
+    pub source_set: Option<String>,
+    /// Plan every step and locate the platform without dispatching it.
+    pub dry_run: bool,
+}
+
+/// Transport-neutral request for `reset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetRequest {
+    /// Набор, чья цель откатывается; без него — основная конфигурация.
+    pub source_set: Option<String>,
+    /// Name the rollback and locate the platform without dispatching it.
+    pub dry_run: bool,
+}
+
+/// Как `push` грузит выбранные наборы.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PushMode {
+    /// По изменившемуся, после проверок памяти о базе и её поколения.
+    #[default]
+    Changes,
+    /// Целиком (`--full`), после тех же проверок памяти и поколения.
+    Full,
+    /// Целиком и без проверок памяти и поколения (`push --force`): конфигурация в базе
+    /// заменяется каталогом. Ключ только командной строки.
+    Force,
+}
+
+impl PushMode {
+    /// Каждый выбранный набор грузится целиком, без анализа изменений.
+    pub const fn is_whole(self) -> bool {
+        !matches!(self, Self::Changes)
+    }
 }
 
 /// Transport-neutral request for the `tools download` use case.
@@ -34,8 +85,8 @@ pub struct ToolsDownloadRequest {
     pub extensions: ToolExtensionInstallMode,
     /// Allows replacing existing downloaded paths.
     pub force: bool,
-    /// Selector used while revalidating the merged configuration.
-    pub infobase_selector: InfobaseSelector,
+    /// Which release to take; only Vanessa offers a choice.
+    pub release: ToolReleaseChannel,
 }
 
 /// Transport-neutral request for the `load` use case.
@@ -74,12 +125,10 @@ pub struct TestRequest {
     pub full: bool,
     /// Whether the test coordinator prepares the infobase from configured sources.
     pub build_policy: TestBuildPolicy,
-    /// Selected test scope. Module targets require a non-empty module name.
+    /// The test extension whose declared dependencies must be prepared.
+    pub source_set: Option<String>,
+    /// Selected test scope.
     pub scope: TestScopeRequest,
-    /// CLI-only destination for a verified YaXUnit report.
-    pub junit_output: Option<PathBuf>,
-    /// Primary YAML used to resolve and protect a CLI JUnit destination.
-    pub junit_config_path: Option<PathBuf>,
 }
 
 impl TestRequest {
@@ -127,6 +176,13 @@ pub enum TestScopeRequest {
     Module {
         name: String,
     },
+    Procedure {
+        module: String,
+        name: String,
+    },
+    Rerun {
+        tests: Vec<String>,
+    },
 }
 
 /// Transport-neutral dump mode.
@@ -153,13 +209,129 @@ pub struct DumpRequest {
     /// Replace the target directory although it holds work version control cannot
     /// give back. Only a human can grant this; automated transports never do.
     pub discard_uncommitted: bool,
+    /// Whether a refusal to replace the directory may name `pull <SET> --force` as a way
+    /// out. No transport passes a consent key here: MCP has none, and the command line's
+    /// `--force` arrives as `discard_uncommitted`. The value says only whether the same
+    /// target has a full replacement on the command line that a caller may be sent to.
+    pub force_way_out: ForceWayOut,
+}
+
+/// `pull --all`: every configuration package of the project, and a source set declared
+/// for each extension of the infobase that has none.
+#[derive(Debug, Clone)]
+pub struct PullAllRequest {
+    /// The project file (`v8project.yaml`) that receives the declared source sets.
+    pub project_file: std::path::PathBuf,
+    /// Plan without reading the infobase or writing anything.
+    pub dry_run: bool,
+    /// The command line's `--force` for every set: a full dump that replaces each directory.
+    pub discard_uncommitted: bool,
+}
+
+/// Whether a replacement refusal may send the caller to `pull <SET> --force`.
+///
+/// Not a copy of `destruction_guard::WaysOut`: this is what a transport knows before the
+/// use case runs — whether its caller may be sent to a replacement at all — while the
+/// source set is not resolved yet. `WaysOut` is the way out the use case assembles for its
+/// own target: the resolved set for `pull`, and the `convert` variant, which has no `pull`
+/// request to carry this field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceWayOut {
+    /// The caller is not to be sent there (`clone`): the only way out is to save the work.
+    Withheld,
+    /// `pull <SET> --force` with the run's global keys reaches the same target: a full dump
+    /// that replaces the directory of the set and discards the work.
+    PullForce,
+    /// The set is being declared by `pull --all` and is not in the project file yet, so no
+    /// `pull <SET> --force` reaches it; `pull --all --force` does, but replaces every set.
+    Undeclared,
 }
 
 /// Transport-neutral convert scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConvertScopeRequest {
     All,
-    SourceSet { name: String },
+    SourceSet {
+        name: String,
+    },
+    External {
+        path: String,
+    },
+    /// Файл пакета `.cf` или `.cfe`, названный на месте набора.
+    Package {
+        path: String,
+    },
+}
+
+impl ConvertScopeRequest {
+    /// CF/CFE всегда называют файл. У EPF/ERF точное имя объявленного набора имеет
+    /// приоритет; путь с каталогом однозначно называет файл. `--source-set` всегда выбирает набор.
+    pub fn from_arguments(
+        positional: Option<&str>,
+        previous_key: Option<&str>,
+        declared: &[crate::config::model::SourceSetConfig],
+    ) -> Self {
+        match (positional, previous_key) {
+            (Some(value), _) if names_a_package_file(value) => Self::Package {
+                path: value.to_owned(),
+            },
+            (Some(value), _)
+                if names_an_external_file(value)
+                    && !declared.iter().any(|set| set.name == value) =>
+            {
+                Self::External {
+                    path: value.to_owned(),
+                }
+            }
+            (Some(name), _) | (None, Some(name)) => Self::SourceSet {
+                name: name.to_owned(),
+            },
+            (None, None) => Self::All,
+        }
+    }
+}
+
+fn names_an_external_file(value: &str) -> bool {
+    std::path::Path::new(value)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("epf") || ext.eq_ignore_ascii_case("erf"))
+}
+
+fn names_a_package_file(value: &str) -> bool {
+    std::path::Path::new(value)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cf") || extension.eq_ignore_ascii_case("cfe")
+        })
+}
+
+/// Куда переводит `convert`: значение `--to`. Сценарий `clap` не знает
+/// (`INV.USE-CASES.NO-TRANSPORT-TYPES-IN-THE-USE-CASE-LAYER`): разбор командной строки
+/// берёт значения из [`ConvertTo::ALL`], и иное значение — ошибка разбора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertTo {
+    /// XML платформы.
+    Xml,
+    /// Проект EDT.
+    Edt,
+    /// Пакет `.cf` или `.cfe`.
+    Package,
+}
+
+impl ConvertTo {
+    /// Значения `--to` в порядке справки.
+    pub const ALL: [Self; 3] = [Self::Xml, Self::Edt, Self::Package];
+
+    /// Значение так, как его пишут после `--to`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xml => "xml",
+            Self::Edt => "edt",
+            Self::Package => "package",
+        }
+    }
 }
 
 /// Transport-neutral request for the `convert` use case.
@@ -167,9 +339,11 @@ pub enum ConvertScopeRequest {
 pub struct ConvertRequest {
     /// Requested convert scope.
     pub scope: ConvertScopeRequest,
+    /// `--to`; нет — направление берётся из формата проекта, а у файла пакета — XML.
+    pub to: Option<ConvertTo>,
     /// Optional user-facing target root for converted source-set layout.
     pub output_root: Option<String>,
-    /// Resolve, validate and locate the EDT CLI without converting anything.
+    /// Resolve, validate and locate the executor without converting anything.
     pub dry_run: bool,
     /// Replace the target directory although it holds work version control cannot
     /// give back. Only a human can grant this; automated transports never do.
@@ -185,9 +359,46 @@ pub enum ArtifactsModeRequest {
     ExternalReportErf,
 }
 
+impl ArtifactsModeRequest {
+    /// Вид пакета, который собирается из набора этого назначения.
+    pub const fn for_purpose(purpose: crate::config::model::SourceSetPurpose) -> Self {
+        use crate::config::model::SourceSetPurpose;
+        match purpose {
+            SourceSetPurpose::Configuration => Self::ConfigurationCf,
+            SourceSetPurpose::Extension => Self::ExtensionCfe,
+            SourceSetPurpose::ExternalDataProcessors => Self::ExternalDataProcessorEpf,
+            SourceSetPurpose::ExternalReports => Self::ExternalReportErf,
+        }
+    }
+}
+
+/// `make` без набора: пакет каждого набора проекта в каталог.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MakeAllRequest {
+    /// Recreate the build infobase before building the first source set.
+    pub full: bool,
+    /// Каталог `--output`, уже проверенный: файл им быть не может.
+    pub output_directory: std::path::PathBuf,
+    /// Спланировать каждую сборку, ничего не собирая и не выкладывая.
+    pub dry_run: bool,
+}
+
+/// `download` без набора: пакет каждого набора конфигурации по составу базы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadAllRequest {
+    /// Состояние конфигурации, которое выгружается у каждого набора.
+    pub state: crate::domain::infobase_export::ConfigurationState,
+    /// Каталог `--output` (от `basePath`), уже проверенный: файл им быть не может.
+    pub output_directory: std::path::PathBuf,
+    /// Спланировать, не читая базу и ничего не записывая.
+    pub dry_run: bool,
+}
+
 /// Transport-neutral request for the `artifacts` use case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactsRequest {
+    /// Recreate the build infobase before building.
+    pub full: bool,
     /// Shared runner execution block for packaging-like scenarios.
     pub execution: ScenarioExecutionRequest,
     /// Requested artifact export mode.
@@ -200,6 +411,10 @@ pub struct ArtifactsRequest {
     pub extension: Option<String>,
     /// Resolve the target and locate Designer without building or publishing anything.
     pub dry_run: bool,
+    /// The caller states that `output_path` names the publish directory of external files:
+    /// `make` without a set builds `<dir>/<SET>`, and a set named `tools.v2` is still a
+    /// directory. Otherwise a path with a suffix that is not a directory names a file.
+    pub output_is_directory: bool,
 }
 
 impl ArtifactsRequest {
@@ -243,6 +458,18 @@ pub struct SyntaxRequest {
     pub dry_run: bool,
 }
 
+impl SyntaxRequest {
+    /// Проверка Конфигуратором открывает базу и сверяет с ней исходники — команда записи;
+    /// проверка EDT базы не открывает.
+    pub fn base_access(&self) -> crate::use_cases::infobase_lock::BaseAccess {
+        use crate::use_cases::infobase_lock::BaseAccess;
+        match self.target {
+            SyntaxTargetRequest::DesignerConfig(_) => BaseAccess::Writes,
+            SyntaxTargetRequest::Edt { .. } => BaseAccess::Untouched,
+        }
+    }
+}
+
 /// Transport-neutral syntax target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyntaxTargetRequest {
@@ -250,7 +477,6 @@ pub enum SyntaxTargetRequest {
     /// Runs EDT validation for selected projects or all EDT projects when empty.
     Edt {
         projects: Vec<String>,
-        exception_file: Option<PathBuf>,
     },
 }
 
@@ -669,6 +895,8 @@ pub struct ClientMcpOptionsRequest {
 pub struct LaunchRequest {
     /// Requested launch target.
     pub target: LaunchTargetRequest,
+    /// Leave authentication to the client without forwarding the saved infobase credentials.
+    pub interactive_login: bool,
     /// Shared launch options mapped from CLI/test scenarios.
     pub launch: LaunchOptions,
     /// Client-side MCP launch options. Present only for `LaunchTargetRequest::client_mcp*`.
@@ -676,13 +904,6 @@ pub struct LaunchRequest {
     /// Каким адресом открыть базу. `None` — умолчание по виду цели.
     pub via: Option<LaunchVia>,
     /// Validate and select a provider without launching the client process.
-    pub dry_run: bool,
-}
-
-/// Transport-neutral request for the `init` use case.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct InitRequest {
-    /// Decide every step and locate the platform without creating anything.
     pub dry_run: bool,
 }
 
@@ -705,6 +926,46 @@ mod tests {
         SyntaxExtensionScope,
     };
     use crate::use_cases::result::UseCaseErrorKind;
+
+    /// Расширения файлов распознаются без учёта регистра. Прежний ключ всегда выбирает набор.
+    #[test]
+    fn convert_distinguishes_package_files_external_files_and_explicit_set_names() {
+        use super::ConvertScopeRequest;
+        for file in ["main.cf", "build/ext.CFE", "a.b.cfe"] {
+            assert_eq!(
+                ConvertScopeRequest::from_arguments(Some(file), None, &[]),
+                ConvertScopeRequest::Package {
+                    path: file.to_owned()
+                }
+            );
+        }
+        for file in ["tool.EpF", "./report.ERF"] {
+            assert_eq!(
+                ConvertScopeRequest::from_arguments(Some(file), None, &[]),
+                ConvertScopeRequest::External {
+                    path: file.to_owned()
+                }
+            );
+        }
+        for set in ["main", "ext-sales", "main.cfg", "cf"] {
+            assert_eq!(
+                ConvertScopeRequest::from_arguments(Some(set), None, &[]),
+                ConvertScopeRequest::SourceSet {
+                    name: set.to_owned()
+                }
+            );
+        }
+        assert_eq!(
+            ConvertScopeRequest::from_arguments(None, Some("legacy.cf"), &[]),
+            ConvertScopeRequest::SourceSet {
+                name: "legacy.cf".to_owned()
+            }
+        );
+        assert_eq!(
+            ConvertScopeRequest::from_arguments(None, None, &[]),
+            ConvertScopeRequest::All
+        );
+    }
 
     #[test]
     fn config_request_uses_typed_policy_objects() {

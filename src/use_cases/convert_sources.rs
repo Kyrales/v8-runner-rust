@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 
 use crate::config::model::{AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose};
-use crate::domain::convert::{ConvertDirection, ConvertOutput, ConvertResult, ConvertScope};
+use crate::domain::convert::{
+    ConvertDirection, ConvertOutput, ConvertResult, ConvertScope, ExternalArtifactKind,
+};
+use crate::domain::progress::ProgressPhase;
 use crate::platform::edt::EdtDsl;
 use crate::platform::edt_session::{EdtSessionHostOptions, EdtSessionManager};
 use crate::platform::locator::UtilityType;
@@ -21,14 +24,23 @@ use crate::support::path::{
     is_filesystem_root, nearest_existing_canonical_path, stable_path_identity,
 };
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
-use crate::use_cases::destruction_guard::{guard_replacement, DestructionConsent};
+use crate::use_cases::destruction_guard::{
+    discard_note, guard_replacement, losses_in, preview_note, Destruction, DestructionConsent,
+    GuardStop, WaysOut,
+};
 use crate::use_cases::external_artifacts::{
-    discover_designer_external_artifacts, parse_external_descriptor, ExternalArtifactKind,
+    discover_designer_external_artifacts, parse_external_descriptor,
 };
 use crate::use_cases::interruption;
 use crate::use_cases::progress::log_live_stage;
-use crate::use_cases::request::{ConvertRequest, ConvertScopeRequest};
+use crate::use_cases::request::{ConvertRequest, ConvertScopeRequest, ConvertTo};
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
+use crate::use_cases::source_inventory::SourceSetInventory;
+
+mod external;
+mod external_dump;
+mod package;
+mod workspace;
 
 const CONVERT_BACKUP_PREFIX: &str = ".convert-backup";
 
@@ -84,8 +96,71 @@ pub fn execute(
     )
 }
 
-pub fn preflight_validate(config: &AppConfig, request: &ConvertRequest) -> Result<(), AppError> {
-    resolve_request(config, request).map(|_| ())
+pub fn preflight_validate(
+    config: &AppConfig,
+    request: &ConvertRequest,
+    clean_before_execution: bool,
+) -> Result<(), AppError> {
+    let direction = resolve_direction(config, request)?;
+    if let ConvertScopeRequest::External { path } = &request.scope {
+        let paths = external::resolve(config, request, path)?;
+        if clean_before_execution {
+            paths.protect_from_cleanup(&crate::support::temp::platform_logs_path(
+                &config.work_path,
+            ))?;
+        }
+        return Ok(());
+    }
+    if direction.involves_a_package() {
+        package::resolve(config, request, direction).map(|_| ())
+    } else {
+        resolve_request(config, request, direction).map(|_| ())
+    }
+}
+
+/// Направление из `--to`, формата проекта и вида входа. У набора без `--to` — тот формат,
+/// в котором проекта нет; у файла пакета — XML. Направление в тот же формат и из пакета в
+/// EDT — отказ до замка, с выходом в тексте.
+fn resolve_direction(
+    config: &AppConfig,
+    request: &ConvertRequest,
+) -> Result<ConvertDirection, AppError> {
+    if matches!(request.scope, ConvertScopeRequest::External { .. }) {
+        return match request.to {
+            None | Some(ConvertTo::Xml) => Ok(ConvertDirection::ExternalToDesigner),
+            Some(ConvertTo::Package | ConvertTo::Edt) => Err(AppError::Validation(
+                "convert <FILE.epf|FILE.erf> exports XML: use --to xml".to_owned(),
+            )),
+        };
+    }
+    let package_file = matches!(request.scope, ConvertScopeRequest::Package { .. });
+    match (package_file, config.format, request.to) {
+        (true, _, None | Some(ConvertTo::Xml)) => Ok(ConvertDirection::PackageToDesigner),
+        (true, _, Some(ConvertTo::Package)) => Err(AppError::Validation(
+            "convert <FILE> takes a package file, and --to package names a package again: use --to xml to get its Designer files".to_owned(),
+        )),
+        (true, _, Some(ConvertTo::Edt)) => Err(AppError::Validation(
+            "convert <FILE> converts a package file to Designer files only: use --to xml".to_owned(),
+        )),
+        (false, SourceFormat::Designer, None | Some(ConvertTo::Edt)) => {
+            Ok(ConvertDirection::DesignerToEdt)
+        }
+        (false, SourceFormat::Edt, None | Some(ConvertTo::Xml)) => {
+            Ok(ConvertDirection::EdtToDesigner)
+        }
+        (false, SourceFormat::Designer, Some(ConvertTo::Package)) => {
+            Ok(ConvertDirection::DesignerToPackage)
+        }
+        (false, SourceFormat::Edt, Some(ConvertTo::Package)) => Ok(ConvertDirection::EdtToPackage),
+        (false, SourceFormat::Designer, Some(ConvertTo::Xml)) => Err(AppError::Validation(
+            "the project sources are in Designer format already: use --to edt or --to package"
+                .to_owned(),
+        )),
+        (false, SourceFormat::Edt, Some(ConvertTo::Edt)) => Err(AppError::Validation(
+            "the project sources are in EDT format already: use --to xml or --to package"
+                .to_owned(),
+        )),
+    }
 }
 
 fn run_convert_with_context(
@@ -94,9 +169,20 @@ fn run_convert_with_context(
     request: &ConvertRequest,
 ) -> UseCaseResult<ConvertResult> {
     let started = Instant::now();
-    let direction = direction_from_format(config.format);
     let scope = scope_from_request(request);
     let workspace_path = convert_workspace_path(config);
+    // Отказ направления отвечает формой с направлением по умолчанию: другого у него нет.
+    let resolved_direction = resolve_direction(config, request);
+    let direction = match &resolved_direction {
+        Ok(direction) => *direction,
+        Err(_) if matches!(request.scope, ConvertScopeRequest::Package { .. }) => {
+            ConvertDirection::PackageToDesigner
+        }
+        Err(_) if matches!(request.scope, ConvertScopeRequest::External { .. }) => {
+            ConvertDirection::ExternalToDesigner
+        }
+        Err(_) => direction_from_format(config.format),
+    };
 
     if let Some(cancel) =
         interruption::SafePointCancel::noticed(context, interruption::SafePoint::Command)
@@ -110,7 +196,7 @@ fn run_convert_with_context(
                 direction,
                 scope,
                 source_set_from_request(request),
-                workspace_path,
+                (direction != ConvertDirection::ExternalToDesigner).then_some(workspace_path),
                 Vec::new(),
                 started,
                 Some(message),
@@ -118,7 +204,30 @@ fn run_convert_with_context(
         ));
     }
 
-    let resolved = match resolve_request(config, request) {
+    if let Err(error) = resolved_direction {
+        let message = error.to_string();
+        return Err(ConvertExecutionFailure::with_payload(
+            error,
+            result_snapshot(
+                false,
+                direction,
+                scope,
+                source_set_from_request(request),
+                None,
+                Vec::new(),
+                started,
+                Some(message),
+            ),
+        ));
+    }
+    if let ConvertScopeRequest::External { path } = &request.scope {
+        return external::run(context, config, request, path, started);
+    }
+    if direction.involves_a_package() {
+        return package::run(context, config, request, direction, started);
+    }
+
+    let resolved = match resolve_request(config, request, direction) {
         Ok(resolved) => resolved,
         Err(error) => {
             let message = error.to_string();
@@ -129,7 +238,7 @@ fn run_convert_with_context(
                     direction,
                     scope,
                     source_set_from_request(request),
-                    workspace_path,
+                    Some(workspace_path),
                     Vec::new(),
                     started,
                     Some(message),
@@ -151,7 +260,7 @@ fn run_convert_with_context(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(resolved.workspace_path.clone()),
                     Vec::new(),
                     started,
                     Some(message),
@@ -169,92 +278,109 @@ fn run_convert_with_context(
             .items
             .iter()
             .map(|item| ConvertOutput {
-                source_set: item.source_set_name.clone(),
+                source_set: Some(item.source_set_name.clone()),
                 source_path: item.source_path.clone(),
                 target_path: item.target_path.clone(),
+                input_sha256: None,
+                dump: None,
             })
             .collect();
+        // Сторож спрашивается о каждом каталоге вывода так же, как перед заменой, но
+        // ничего не трогает: превью называет потери поимённо.
+        let mut message = format!(
+            "previewed conversion via {}; EDT CLI not dispatched",
+            location.path.display()
+        );
+        // Каталог раннера спрашивать не о чем — и превью гита не зовёт.
+        if !matches!(resolved.consent, DestructionConsent::RunnerOwned) {
+            for item in &resolved.items {
+                let losses = losses_in(&item.target_path, &[]);
+                if let Some(note) = preview_note(
+                    context,
+                    &item.target_path,
+                    &resolved.consent,
+                    &losses,
+                    Destruction::Replace,
+                    GuardStop::BeforeThePlatform,
+                ) {
+                    message.push_str("; ");
+                    message.push_str(&note);
+                }
+            }
+        }
         let preview = result_snapshot(
             true,
             resolved.direction,
             resolved.scope,
             resolved.source_set.clone(),
-            resolved.workspace_path.clone(),
+            Some(resolved.workspace_path.clone()),
             outputs,
             started,
-            Some(format!(
-                "previewed conversion via {}; EDT CLI not dispatched",
-                location.path.display()
-            )),
+            Some(message),
         );
         return Ok(preview);
     }
 
-    let policy = context.process_policy(InterruptionSafetyClass::GracefulThenKill, None);
-    if config.tools.edt_cli.interactive_mode {
-        let manager = EdtSessionManager::for_config(
-            config,
-            convert_session_host_options(config, &resolved.workspace_path),
-        )
-        .map_err(|error| {
-            let app_error = AppError::from(error);
-            let message = app_error.to_string();
-            ConvertExecutionFailure::with_payload(
-                app_error,
-                result_snapshot(
-                    false,
-                    resolved.direction,
-                    resolved.scope,
-                    resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
-                    Vec::new(),
-                    started,
-                    Some(message),
-                ),
+    let edt_started = Instant::now();
+    let open = |workspace_path: PathBuf| -> Result<EdtDsl<'_>, AppError> {
+        let remaining = context
+            .edt_timeout()
+            .map(|timeout| timeout.saturating_sub(edt_started.elapsed()));
+        if remaining == Some(Duration::ZERO) {
+            return Err(AppError::TimedOut(
+                "convert EDT budget exhausted".to_owned(),
+            ));
+        }
+        let policy = context.process_policy(InterruptionSafetyClass::GracefulThenKill, None);
+        let dsl = if config.tools.edt_cli.interactive_mode {
+            let manager = EdtSessionManager::for_config(
+                config,
+                convert_session_host_options(config, &workspace_path),
+            )?;
+            EdtDsl::new_shared_session(
+                location.path.clone(),
+                workspace_path,
+                Arc::new(manager),
+                Duration::from_millis(config.tools.edt_cli.startup_timeout_ms),
+                Duration::from_millis(config.tools.edt_cli.command_timeout_ms),
+                policy,
+            )?
+        } else {
+            EdtDsl::new(
+                location.path.clone(),
+                workspace_path,
+                utilities.runner_for(UtilityType::EdtCli),
+                policy,
             )
-        })?;
-        let dsl = EdtDsl::new_shared_session(
-            location.path.clone(),
-            resolved.workspace_path.clone(),
-            Arc::new(manager),
-            Duration::from_millis(config.tools.edt_cli.startup_timeout_ms),
-            Duration::from_millis(config.tools.edt_cli.command_timeout_ms),
-            policy,
+        };
+        let remaining = context
+            .edt_timeout()
+            .map(|timeout| timeout.saturating_sub(edt_started.elapsed()));
+        Ok(dsl.with_timeout(remaining))
+    };
+    let primary = open(resolved.workspace_path.clone()).map_err(|error| {
+        let message = error.to_string();
+        ConvertExecutionFailure::with_payload(
+            error,
+            result_snapshot(
+                false,
+                resolved.direction,
+                resolved.scope,
+                resolved.source_set.clone(),
+                Some(resolved.workspace_path.clone()),
+                Vec::new(),
+                started,
+                Some(message),
+            ),
         )
-        .map_err(|error| {
-            let app_error = AppError::from(error);
-            let message = app_error.to_string();
-            ConvertExecutionFailure::with_payload(
-                app_error,
-                result_snapshot(
-                    false,
-                    resolved.direction,
-                    resolved.scope,
-                    resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
-                    Vec::new(),
-                    started,
-                    Some(message),
-                ),
-            )
-        })?
-        .with_timeout(context.edt_timeout());
-        execute_with_dsl(context, &dsl, &resolved, started)
-    } else {
-        let dsl = EdtDsl::new(
-            location.path.clone(),
-            resolved.workspace_path.clone(),
-            utilities.runner_for(UtilityType::EdtCli),
-            policy,
-        )
-        .with_timeout(context.edt_timeout());
-        execute_with_dsl(context, &dsl, &resolved, started)
-    }
+    })?;
+    let mut workspace = workspace::ConvertWorkspace::new(primary, &open);
+    execute_with_dsl(context, &mut workspace, &resolved, started)
 }
 
 fn execute_with_dsl(
     context: &ExecutionContext,
-    dsl: &EdtDsl<'_>,
+    workspace: &mut workspace::ConvertWorkspace<'_>,
     resolved: &ResolvedConvertRequest,
     started: Instant,
 ) -> UseCaseResult<ConvertResult> {
@@ -265,7 +391,7 @@ fn execute_with_dsl(
 
     for item in &resolved.items {
         let import_options = resolve_runtime_import_options(
-            dsl,
+            workspace.primary(),
             item,
             &processed_source_sets,
             &mut base_project_names,
@@ -279,7 +405,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(message),
@@ -297,7 +423,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(format!(
@@ -318,7 +444,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(format!(
@@ -342,7 +468,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(format!(
@@ -365,7 +491,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(format!(
@@ -394,7 +520,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(format!(
@@ -406,7 +532,7 @@ fn execute_with_dsl(
         })?;
 
         run_platform_conversion(
-            dsl,
+            workspace,
             resolved.direction,
             item,
             &import_options,
@@ -422,7 +548,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(message),
@@ -446,7 +572,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(message),
@@ -466,7 +592,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs,
                     started,
                     Some(message),
@@ -475,7 +601,14 @@ fn execute_with_dsl(
         }
 
         // Преобразование заменяет каталог исходников так же, как выгрузка.
-        guard_replacement(&item.target_path, resolved.consent).map_err(|error| {
+        let discarded = guard_replacement(
+            context,
+            &item.target_path,
+            &resolved.consent,
+            &[],
+            Destruction::Replace,
+        )
+        .map_err(|error| {
             let message = error.to_string();
             ConvertExecutionFailure::with_payload(
                 error,
@@ -484,7 +617,7 @@ fn execute_with_dsl(
                     resolved.direction,
                     resolved.scope,
                     resolved.source_set.clone(),
-                    resolved.workspace_path.clone(),
+                    Some(workspace.last_path().to_path_buf()),
                     outputs.clone(),
                     started,
                     Some(message),
@@ -513,7 +646,7 @@ fn execute_with_dsl(
                         resolved.direction,
                         resolved.scope,
                         resolved.source_set.clone(),
-                        resolved.workspace_path.clone(),
+                        Some(workspace.last_path().to_path_buf()),
                         outputs.clone(),
                         started,
                         Some(message),
@@ -529,6 +662,9 @@ fn execute_with_dsl(
             }
         }
 
+        if let Some(message) = discard_note(&item.target_path, &discarded) {
+            messages.push(message);
+        }
         if let Some(message) = publish_phase.value.cleanup_warning {
             messages.push(message);
         }
@@ -536,9 +672,11 @@ fn execute_with_dsl(
             messages.push(message);
         }
         outputs.push(ConvertOutput {
-            source_set: item.source_set_name.clone(),
+            source_set: Some(item.source_set_name.clone()),
             source_path: item.source_path.clone(),
             target_path: item.target_path.clone(),
+            input_sha256: None,
+            dump: None,
         });
         processed_source_sets.insert(item.source_set_name.clone());
     }
@@ -548,7 +686,7 @@ fn execute_with_dsl(
         resolved.direction,
         resolved.scope,
         resolved.source_set.clone(),
-        resolved.workspace_path.clone(),
+        Some(workspace.last_path().to_path_buf()),
         outputs,
         started,
         merge_messages(messages),
@@ -558,14 +696,10 @@ fn execute_with_dsl(
 fn resolve_request(
     config: &AppConfig,
     request: &ConvertRequest,
+    direction: ConvertDirection,
 ) -> Result<ResolvedConvertRequest, AppError> {
-    if config.source_sets.is_empty() {
-        return Err(AppError::Validation(
-            "convert requires at least one source-set in v8project.yaml".to_owned(),
-        ));
-    }
+    require_source_sets(config)?;
 
-    let direction = direction_from_format(config.format);
     let scope = scope_from_request(request);
     let source_set = source_set_from_request(request);
     let explicit_output_root = explicit_output_root(request)?;
@@ -580,7 +714,7 @@ fn resolve_request(
 
     let mut items = Vec::new();
     for selected_source_set in selected {
-        let source_path = resolve_source_set_path(config, selected_source_set);
+        let source_path = selected_source_set.root_in(&config.base_path);
         validate_selected_source(selected_source_set, direction, &source_path)?;
 
         let target_path = convert_output_path(
@@ -589,19 +723,12 @@ fn resolve_request(
             direction,
             explicit_output_root.as_deref(),
         )?;
-        validate_convert_target(
+        let canonical_target_path = validate_convert_target(
             config,
             &target_path,
-            &selected_source_set.name,
+            &format!("source-set '{}'", selected_source_set.name),
             explicit_output_root.is_some(),
         )?;
-        let canonical_target_path =
-            nearest_existing_canonical_path(&target_path).map_err(|error| {
-                AppError::Runtime(format!(
-                    "failed to canonicalize convert output '{}': {error}",
-                    target_path.display()
-                ))
-            })?;
         if is_filesystem_root(&canonical_target_path) {
             return Err(AppError::Validation(
                 "convert output target must not equal filesystem root".to_owned(),
@@ -633,12 +760,27 @@ fn resolve_request(
         source_set,
         workspace_path: convert_workspace_path(config),
         items,
-        consent: if request.discard_uncommitted {
+        // Вывод по умолчанию лежит под `workPath` — это место раннера для порождённого, и
+        // спрашивать о нём систему контроля версий не о чем. Каталог, названный `--output`,
+        // принадлежит человеку. Преобразование есть только в командной строке, а `--force`
+        // у него ни с чем не спорит: совет — тот же вызов с ключом, со всеми его аргументами.
+        consent: if explicit_output_root.is_none() {
+            DestructionConsent::RunnerOwned
+        } else if request.discard_uncommitted {
             DestructionConsent::Granted
         } else {
-            DestructionConsent::AskFirst
+            DestructionConsent::AskFirst(WaysOut::SameCallWithForce)
         },
     })
+}
+
+fn require_source_sets(config: &AppConfig) -> Result<(), AppError> {
+    if config.source_sets.is_empty() {
+        return Err(AppError::Validation(
+            "convert requires at least one source-set in v8project.yaml".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn select_source_sets<'a>(
@@ -647,12 +789,12 @@ fn select_source_sets<'a>(
 ) -> Result<Vec<&'a SourceSetConfig>, AppError> {
     match &request.scope {
         ConvertScopeRequest::All => Ok(config.source_sets.iter().collect()),
-        ConvertScopeRequest::SourceSet { name } => config
-            .source_sets
-            .iter()
-            .find(|source_set| source_set.name == *name)
-            .map(|source_set| vec![source_set])
-            .ok_or_else(|| AppError::Validation(format!("unknown source-set '{name}'"))),
+        ConvertScopeRequest::SourceSet { name } => SourceSetInventory::new(config)
+            .named(name)
+            .map(|source_set| vec![source_set]),
+        ConvertScopeRequest::External { path } | ConvertScopeRequest::Package { path } => Err(AppError::Validation(format!(
+            "convert between EDT and Designer files takes source-sets, not the package file '{path}'"
+        ))),
     }
 }
 
@@ -689,7 +831,7 @@ fn resolve_base_project_source(
     }
 
     let configuration_source_set = configuration_source_sets[0];
-    let source_path = resolve_source_set_path(config, configuration_source_set);
+    let source_path = configuration_source_set.root_in(&config.base_path);
     validate_selected_source(configuration_source_set, direction, &source_path)?;
 
     Ok(Some(ConvertBaseProjectSource {
@@ -716,7 +858,7 @@ fn infer_import_options(
     }
 
     Ok(ConvertImportOptions {
-        version: normalize_config_hint(config.tools.platform.version.as_deref()),
+        version: crate::platform::utilities::edt_import_version(config),
         base_project_name: match source_set.purpose {
             SourceSetPurpose::Configuration => None,
             SourceSetPurpose::Extension => None,
@@ -739,13 +881,6 @@ fn infer_import_options(
     })
 }
 
-fn normalize_config_hint(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn validate_selected_source(
     source_set: &SourceSetConfig,
     direction: ConvertDirection,
@@ -754,7 +889,7 @@ fn validate_selected_source(
     validate_directory_path(path, "source-set path")?;
 
     match direction {
-        ConvertDirection::EdtToDesigner => {
+        ConvertDirection::EdtToDesigner | ConvertDirection::EdtToPackage => {
             if source_set.purpose.is_external() {
                 discover_edt_external_projects(&source_set.name, source_set.purpose, path)
                     .map(|_| ())
@@ -768,22 +903,29 @@ fn validate_selected_source(
                 )
             }
         }
-        ConvertDirection::DesignerToEdt => {
+        ConvertDirection::DesignerToEdt | ConvertDirection::DesignerToPackage => {
             if source_set.purpose.is_external() {
                 validate_designer_external_source(&source_set.name, source_set.purpose, path)
             } else {
                 validate_designer_layout(path, "Designer source-set path")
             }
         }
+        ConvertDirection::ExternalToDesigner | ConvertDirection::PackageToDesigner => {
+            Err(AppError::Validation(format!(
+                "source-set '{}' is not the input of a package export",
+                source_set.name
+            )))
+        }
     }
 }
 
+/// `subject` называет, чей это вывод: `source-set 'main'` или `package 'main.cf'`.
 fn validate_convert_target(
     config: &AppConfig,
     target_path: &Path,
-    source_set_name: &str,
+    subject: &str,
     is_explicit_output: bool,
-) -> Result<(), AppError> {
+) -> Result<PathBuf, AppError> {
     let target = nearest_existing_canonical_path(target_path).map_err(|error| {
         AppError::Runtime(format!(
             "failed to canonicalize convert output '{}': {error}",
@@ -792,7 +934,7 @@ fn validate_convert_target(
     })?;
 
     for source_set in &config.source_sets {
-        let source_path = resolve_source_set_path(config, source_set);
+        let source_path = source_set.root_in(&config.base_path);
         let source = nearest_existing_canonical_path(&source_path).map_err(|error| {
             AppError::Runtime(format!(
                 "failed to canonicalize convert source-set '{}' path '{}': {error}",
@@ -802,7 +944,7 @@ fn validate_convert_target(
         })?;
         if paths_overlap(&source, &target) {
             return Err(AppError::Validation(format!(
-                "convert output for source-set '{source_set_name}' overlaps source-set '{}' path: source={}, target={}",
+                "convert output for {subject} overlaps source-set '{}' path: source={}, target={}",
                 source_set.name,
                 source_path.display(),
                 target_path.display()
@@ -814,7 +956,7 @@ fn validate_convert_target(
         validate_explicit_convert_target_roots(config, target_path, &target)?;
     }
 
-    Ok(())
+    Ok(target)
 }
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
@@ -840,14 +982,16 @@ fn validate_explicit_convert_target_roots(
         )));
     }
 
-    let canonical_work_path = nearest_existing_canonical_path(&config.work_path)
-        .map_err(|error| AppError::Runtime(format!("failed to canonicalize workPath: {error}")))?;
-    if canonical_target_path == canonical_work_path
-        || canonical_target_path.starts_with(&canonical_work_path)
-    {
+    // Выход не пересекается с каталогами раннера ни в какую сторону: внутри них он лёг бы в
+    // состояние раннера, а над ними — заменил бы его (`INV.CHANGE-DETECTION.RUNNER-DIRECTORIES-ARE-NOT-SOURCES`).
+    if crate::change_detection::runner_dirs::overlaps_a_runner_dir(
+        canonical_target_path,
+        crate::change_detection::runner_dirs::RunnerDirs::of(config),
+    ) {
         return Err(AppError::Validation(format!(
-            "convert --output target must not be inside workPath: workPath={}, target={}",
+            "convert --output target must not overlap workPath or localPath: workPath={}, localPath={}, target={}",
             config.work_path.display(),
+            config.local_path.display(),
             target_path.display()
         )));
     }
@@ -1162,6 +1306,8 @@ fn infer_runtime_base_project_name(
     })?;
 
     log_live_stage(
+        ProgressPhase::Convert,
+        None,
         "convert: base project import",
         "[EDT] importing Designer files for base project name",
     );
@@ -1212,7 +1358,7 @@ fn read_edt_project_name(path: &Path, label: &str) -> Result<String, AppError> {
 }
 
 fn run_platform_conversion(
-    dsl: &EdtDsl<'_>,
+    workspace: &mut workspace::ConvertWorkspace<'_>,
     direction: ConvertDirection,
     item: &ResolvedConvertItem,
     import_options: &ConvertImportOptions,
@@ -1247,13 +1393,12 @@ fn run_platform_conversion(
                         ))
                     })?;
                     log_live_stage(
+                        ProgressPhase::Convert,
+                        None,
                         "convert: edt export",
                         "[EDT] exporting external project to Designer files",
                     );
-                    let result = dsl
-                        .export_project_path(project_path, &export_target)
-                        .map_err(AppError::from)?;
-                    ensure_platform_success(&item.source_set_name, "edt-to-designer", &result)?;
+                    workspace.export(&item.source_set_name, project_path, &export_target)?;
                     let discovered = discover_designer_external_artifacts(
                         &item.source_set_name,
                         &export_target,
@@ -1289,18 +1434,27 @@ fn run_platform_conversion(
                 Ok(())
             } else {
                 log_live_stage(
+                    ProgressPhase::Convert,
+                    None,
                     "convert: edt export",
                     "[EDT] exporting project to Designer files",
                 );
-                let result = dsl
-                    .export_project_path(&item.source_path, staging_dir)
-                    .map_err(AppError::from)?;
-                ensure_platform_success(&item.source_set_name, "edt-to-designer", &result)
+                workspace.export(&item.source_set_name, &item.source_path, staging_dir)
             }
         }
+        ConvertDirection::DesignerToPackage
+        | ConvertDirection::EdtToPackage
+        | ConvertDirection::ExternalToDesigner
+        | ConvertDirection::PackageToDesigner => Err(package_direction_without_edt(direction)),
         ConvertDirection::DesignerToEdt => {
-            log_live_stage("convert: designer import", "[EDT] importing Designer files");
-            let result = dsl
+            log_live_stage(
+                ProgressPhase::Convert,
+                None,
+                "convert: designer import",
+                "[EDT] importing Designer files",
+            );
+            let result = workspace
+                .primary()
                 .import_configuration_files(
                     staging_dir,
                     &item.source_path,
@@ -1319,13 +1473,26 @@ fn ensure_platform_success(
     direction_label: &str,
     result: &PlatformCommandResult,
 ) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
+    ensure_success_of(
+        &format!("source-set '{source_set_name}'"),
+        direction_label,
+        result,
+    )
+}
+
+/// Исход утилиты по коду выхода; `subject` называет вход: `source-set 'main'` или
+/// `package 'main.cf'`.
+fn ensure_success_of(
+    subject: &str,
+    direction_label: &str,
+    result: &PlatformCommandResult,
+) -> Result<(), AppError> {
+    let Err(code) = result.process.outcome() else {
         return Ok(());
-    }
+    };
 
     let mut details = vec![format!(
-        "convert source-set '{source_set_name}' ({direction_label}) failed with exit code {}",
-        result.process.exit_code
+        "convert {subject} ({direction_label}) failed with exit code {code}"
     )];
     if !result.process.stdout.trim().is_empty() {
         details.push(format!("stdout: {}", result.process.stdout.trim()));
@@ -1361,6 +1528,10 @@ fn validate_staging_output(
                 validate_designer_layout(staging_dir, "Designer convert output")
             }
         }
+        ConvertDirection::DesignerToPackage
+        | ConvertDirection::EdtToPackage
+        | ConvertDirection::ExternalToDesigner
+        | ConvertDirection::PackageToDesigner => Err(package_direction_without_edt(direction)),
         ConvertDirection::DesignerToEdt => {
             if item.purpose.is_external() {
                 discover_edt_external_projects(&item.source_set_name, item.purpose, staging_dir)
@@ -1378,12 +1549,19 @@ fn validate_staging_output(
     }
 }
 
+/// Направление с пакетом исполняет [`package`], а не `1cedtcli`: сюда оно не доходит.
+fn package_direction_without_edt(direction: ConvertDirection) -> AppError {
+    AppError::Runtime(format!(
+        "convert direction {direction:?} is executed by the package chain, not by the EDT CLI"
+    ))
+}
+
 fn result_snapshot(
     ok: bool,
     direction: ConvertDirection,
     scope: ConvertScope,
     source_set: Option<String>,
-    workspace_path: PathBuf,
+    workspace_path: Option<PathBuf>,
     outputs: Vec<ConvertOutput>,
     started: Instant,
     message: Option<String>,
@@ -1396,6 +1574,7 @@ fn result_snapshot(
         source_set,
         workspace_path,
         outputs,
+        provider: None,
         duration_ms: started.elapsed().as_millis() as u64,
         message,
     }
@@ -1449,17 +1628,12 @@ fn convert_output_path(
         .join("out")
         .join(&source_set.name)
         .join(match direction {
-            ConvertDirection::EdtToDesigner => "designer",
+            ConvertDirection::EdtToDesigner
+            | ConvertDirection::ExternalToDesigner
+            | ConvertDirection::PackageToDesigner => "designer",
             ConvertDirection::DesignerToEdt => "edt",
+            ConvertDirection::DesignerToPackage | ConvertDirection::EdtToPackage => "package",
         }))
-}
-
-fn resolve_source_set_path(config: &AppConfig, source_set: &SourceSetConfig) -> PathBuf {
-    if source_set.path.is_absolute() {
-        source_set.path.clone()
-    } else {
-        config.base_path.join(&source_set.path)
-    }
 }
 
 fn source_set_output_relative_path(
@@ -1541,8 +1715,12 @@ fn staging_publication_dir(
     staging_root: &Path,
 ) -> PathBuf {
     match direction {
-        ConvertDirection::EdtToDesigner => staging_root.to_path_buf(),
         ConvertDirection::DesignerToEdt => staging_root.join(&item.stable_project_dir_name),
+        ConvertDirection::EdtToDesigner
+        | ConvertDirection::DesignerToPackage
+        | ConvertDirection::EdtToPackage
+        | ConvertDirection::ExternalToDesigner
+        | ConvertDirection::PackageToDesigner => staging_root.to_path_buf(),
     }
 }
 
@@ -1557,12 +1735,16 @@ fn scope_from_request(request: &ConvertRequest) -> ConvertScope {
     match request.scope {
         ConvertScopeRequest::All => ConvertScope::All,
         ConvertScopeRequest::SourceSet { .. } => ConvertScope::Single,
+        ConvertScopeRequest::Package { .. } => ConvertScope::Package,
+        ConvertScopeRequest::External { .. } => ConvertScope::External,
     }
 }
 
 fn source_set_from_request(request: &ConvertRequest) -> Option<String> {
     match &request.scope {
-        ConvertScopeRequest::All => None,
+        ConvertScopeRequest::All
+        | ConvertScopeRequest::External { .. }
+        | ConvertScopeRequest::Package { .. } => None,
         ConvertScopeRequest::SourceSet { name } => Some(name.clone()),
     }
 }
@@ -1613,6 +1795,7 @@ mod tests {
 
     fn sample_config() -> AppConfig {
         AppConfig {
+            local_path: PathBuf::from("/tmp/project").join(".local"),
             base_path: PathBuf::from("/tmp/project"),
             work_path: PathBuf::from("/tmp/work"),
             format: SourceFormat::Designer,
@@ -1621,8 +1804,9 @@ mod tests {
             infobase: InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![],
-            build: Default::default(),
             tools: ToolsConfig::default(),
             mcp: McpConfig::default(),
             tests: TestsConfig::default(),
@@ -1639,6 +1823,7 @@ mod tests {
         let context = ExecutionContext::cli(CommandName::Convert).with_cancellation(cancellation);
         let request = ConvertRequest {
             scope: ConvertScopeRequest::All,
+            to: None,
             output_root: None,
             dry_run: true,
             discard_uncommitted: false,
@@ -1648,6 +1833,80 @@ mod tests {
             .expect_err("an interrupted preview refuses");
         let payload = failure.payload.expect("the refusal carries the form");
         assert!(!payload.provider_dispatched, "{payload:?}");
+    }
+
+    /// `tools.platform.version: sources` — настройка раннера, а не версия для EDT: импорт
+    /// получает выпуск формата исходников, а без файла формата — ничего, но не `sources`.
+    #[test]
+    fn a_designer_to_edt_import_never_passes_sources_to_the_edt_cli() {
+        use crate::config::model::{SourceSetConfig, SourceSetPurpose};
+        use crate::platform::locator::PlatformVersionSetting;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = sample_config();
+        config.base_path = dir.path().to_path_buf();
+        config.tools.platform.version = Some(PlatformVersionSetting::Sources);
+        let main = SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "main".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: "src".into(),
+        };
+        config.source_sets = vec![main.clone()];
+        let import = |config: &AppConfig| {
+            super::infer_import_options(config, &main, super::ConvertDirection::DesignerToEdt, None)
+                .expect("options")
+                .version
+        };
+
+        assert_eq!(import(&config), None, "no format file, no version");
+
+        std::fs::create_dir_all(dir.path().join("src")).expect("src");
+        std::fs::write(
+            dir.path().join("src").join("Configuration.xml"),
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.21\">\n</MetaDataObject>\n",
+        )
+        .expect("Configuration.xml");
+        assert_eq!(import(&config).as_deref(), Some("8.5.1"));
+
+        config.tools.platform.version = PlatformVersionSetting::parse("8.3.27");
+        assert_eq!(import(&config).as_deref(), Some("8.3.27"));
+    }
+
+    /// Выход `convert --output` не пересекается с `localPath` ни в какую сторону: ни внутри него,
+    /// ни над ним (`INV.CHANGE-DETECTION.RUNNER-DIRECTORIES-ARE-NOT-SOURCES`).
+    #[test]
+    fn a_convert_output_overlapping_the_local_path_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = sample_config();
+        config.base_path = dir.path().join("project");
+        config.work_path = dir.path().join("work");
+        config.local_path = dir.path().join("out").join("personal");
+        std::fs::create_dir_all(&config.base_path).expect("project");
+        std::fs::create_dir_all(&config.local_path).expect("localPath");
+        for target in [
+            config.local_path.join("converted"),
+            config.local_path.clone(),
+            dir.path().join("out"),
+        ] {
+            let refused =
+                super::validate_convert_target(&config, &target, "source-set 'main'", true)
+                    .expect_err("overlapping output refused");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("must not overlap workPath or localPath"),
+                "{}: {refused}",
+                target.display()
+            );
+        }
+        super::validate_convert_target(
+            &config,
+            &dir.path().join("elsewhere"),
+            "source-set 'main'",
+            true,
+        )
+        .expect("an output beside the runner directories");
     }
 
     #[test]

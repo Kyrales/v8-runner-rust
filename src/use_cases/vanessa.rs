@@ -43,7 +43,7 @@ pub(crate) fn prepare_test_launch(
         .ok_or_else(|| AppError::Runtime("Vanessa params JSON must be an object".to_owned()))?;
     apply_workspace_root_overlay(object, &config.base_path);
     apply_profile_overlay(object, profile, va.fail_fast);
-    apply_test_overlay(object, artifacts)?;
+    apply_test_overlay(object, artifacts);
     write_params_file(&runtime_params_path, &payload)
         .map_err(|error| AppError::Runtime(format!("failed to write Vanessa params: {error}")))?;
 
@@ -54,6 +54,8 @@ pub(crate) fn prepare_test_launch(
 }
 
 pub(crate) fn prepare_client_mcp_launch(config: &AppConfig) -> Result<VanessaLaunch, AppError> {
+    crate::config::validate::validate_vanessa_launch_config(config)
+        .map_err(|error| AppError::Validation(error.to_string()))?;
     let va = &config.tests.va;
     let (epf_path, params_template_path) = resolve_vanessa_paths(config)?;
     let profile_name = va
@@ -214,18 +216,7 @@ fn apply_workspace_root_overlay(object: &mut Map<String, Value>, base_path: &Pat
     );
 }
 
-fn apply_test_overlay(
-    object: &mut Map<String, Value>,
-    artifacts: VanessaTestArtifacts<'_>,
-) -> Result<(), AppError> {
-    if object
-        .get("ОтчетJUnit")
-        .is_some_and(|value| !value.is_object())
-    {
-        return Err(AppError::Validation(
-            "Vanessa params field 'ОтчетJUnit' must be an object".to_owned(),
-        ));
-    }
+fn apply_test_overlay(object: &mut Map<String, Value>, artifacts: VanessaTestArtifacts<'_>) {
     object.insert("ВыполнитьСценарии".to_owned(), Value::Bool(true));
     object.insert("ЗавершитьРаботуСистемы".to_owned(), Value::Bool(true));
     object.insert(
@@ -237,26 +228,29 @@ fn apply_test_overlay(
         Value::Bool(true),
     );
     object.insert("ДелатьОтчетВФорматеjUnit".to_owned(), Value::Bool(true));
-    object.insert(
-        "КаталогВыгрузкиJUnit".to_owned(),
-        Value::String(artifacts.junit_dir.display().to_string()),
-    );
-    let report = object
-        .entry("ОтчетJUnit".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let report = report.as_object_mut().ok_or_else(|| {
-        AppError::Validation("Vanessa params field 'ОтчетJUnit' must be an object".to_owned())
-    })?;
-    report.insert(
-        "КаталогВыгрузкиJUnit".to_owned(),
-        Value::String(artifacts.junit_dir.display().to_string()),
-    );
+    apply_junit_dir_overlay(object, artifacts.junit_dir);
     apply_logging_overlay(
         object,
         artifacts.runner_log,
         &artifacts.run_dir.join("va-status.log"),
     );
-    Ok(())
+}
+
+/// Каталог JUnit-отчёта направляется в каталог прогона и в верхнем поле, и во вложенном
+/// `ОтчетJUnit`: нынешняя Vanessa Automation читает вложенное, прежние — верхнее. Вложенный
+/// объект создаётся, если шаблон его не задаёт или задаёт не объектом, — так прогон не
+/// зависит от того, какое поле прочтёт установленная версия; прочие ключи объекта остаются.
+fn apply_junit_dir_overlay(object: &mut Map<String, Value>, junit_dir: &Path) {
+    const JUNIT_DIR_KEY: &str = "КаталогВыгрузкиJUnit";
+    let junit_dir = Value::String(junit_dir.display().to_string());
+    let nested = object.entry("ОтчетJUnit").or_insert(Value::Null);
+    if !nested.is_object() {
+        *nested = Value::Object(Map::new());
+    }
+    if let Some(nested) = nested.as_object_mut() {
+        nested.insert(JUNIT_DIR_KEY.to_owned(), junit_dir.clone());
+    }
+    object.insert(JUNIT_DIR_KEY.to_owned(), junit_dir);
 }
 
 fn apply_logging_overlay(
@@ -364,44 +358,27 @@ fn set_file_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod nested_junit_tests {
-    use super::{apply_test_overlay, VanessaTestArtifacts};
-    use serde_json::{json, Map, Value};
-    use std::path::Path;
-
-    fn apply(params: Value) -> Result<Value, crate::support::error::AppError> {
-        let mut params = params.as_object().expect("object").clone();
-        apply_test_overlay(
-            &mut params,
-            VanessaTestArtifacts {
-                run_dir: Path::new("run"),
-                junit_dir: Path::new("run/junit"),
-                runner_log: Path::new("run/runner.log"),
-            },
-        )?;
-        Ok(Value::Object(params))
-    }
+mod tests {
+    use super::*;
 
     #[test]
-    fn va_nested_junit_creates_node_and_preserves_other_fields() {
-        let result =
-            apply(json!({"ОтчетJUnit":{"existing":42},"unrelated":true})).expect("overlay");
-        assert_eq!(result["ОтчетJUnit"]["existing"], 42);
-        assert_eq!(
-            result["ОтчетJUnit"]["КаталогВыгрузкиJUnit"],
-            result["КаталогВыгрузкиJUnit"]
+    fn junit_dir_overlay_replaces_a_non_object_nested_report_section() {
+        let mut object = Map::new();
+        object.insert(
+            "ОтчетJUnit".to_owned(),
+            Value::String("build/out".to_owned()),
         );
-        assert_eq!(result["unrelated"], true);
-        let missing = apply(Value::Object(Map::new())).expect("overlay");
-        assert_eq!(
-            missing["ОтчетJUnit"]["КаталогВыгрузкиJUnit"],
-            missing["КаталогВыгрузкиJUnit"]
+        object.insert(
+            "КаталогВыгрузкиJUnit".to_owned(),
+            Value::String("build/out/junit".to_owned()),
         );
-    }
 
-    #[test]
-    fn va_nested_junit_rejects_wrong_node_type() {
-        let error = apply(json!({"ОтчетJUnit":"not an object"})).expect_err("must reject");
-        assert!(error.to_string().contains("ОтчетJUnit"));
+        apply_junit_dir_overlay(&mut object, Path::new("/runs/1/junit"));
+
+        assert_eq!(object["КаталогВыгрузкиJUnit"], "/runs/1/junit");
+        assert_eq!(
+            object["ОтчетJUnit"],
+            serde_json::json!({ "КаталогВыгрузкиJUnit": "/runs/1/junit" })
+        );
     }
 }

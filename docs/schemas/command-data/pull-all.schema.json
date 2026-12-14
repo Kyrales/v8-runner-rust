@@ -1,0 +1,637 @@
+{
+  "$defs": {
+    "ConfigInitSourceSet": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "path"
+      ],
+      "type": "object"
+    },
+    "DumpLosses": {
+      "additionalProperties": false,
+      "description": "Потери выгрузки: счёт и первые имена.\n\nПути гит называет от корня рабочей копии; там, где он не ответил, путь полный и потерей\nсчитается каждый файл каталога.",
+      "properties": {
+        "count": {
+          "description": "Сколько путей пропадает.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "named": {
+          "description": "Первые пути, не больше 20: у гита — в его порядке, без ответа — по именам.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        }
+      },
+      "required": [
+        "count",
+        "named"
+      ],
+      "type": "object"
+    },
+    "DumpMode": {
+      "enum": [
+        "FULL",
+        "INCREMENTAL",
+        "PARTIAL"
+      ],
+      "type": "string"
+    },
+    "DumpModeReason": {
+      "description": "Почему случившийся режим не тот, что просили.",
+      "oneOf": [
+        {
+          "const": "version_file",
+          "description": "Файла версий нет или версия формата в нём не распознана: выгрузка полная.",
+          "type": "string"
+        },
+        {
+          "const": "foreign_format",
+          "description": "Версия формата в файле версий не та, что пишет платформа: выгрузка полная.",
+          "type": "string"
+        },
+        {
+          "const": "platform_forecast",
+          "description": "`ibcmd` предсказал полную выгрузку (`modified: all`).",
+          "type": "string"
+        },
+        {
+          "const": "platform_rewrote_all",
+          "description": "Выгрузка Конфигуратора или агента с обновлением переписала каждый файл набора.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Прогноз `ibcmd` не распознан или не получен либо каталог после выгрузки не\nперечислен: режим не известен.",
+          "type": "string"
+        }
+      ]
+    },
+    "DumpResult": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "extension": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "losses": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DumpLosses"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Что в каталоге набора пропадает безвозвратно: после выгрузки с согласием (`--force`) —\nуничтоженное, у превью — что выгрузка уничтожила бы или на чём остановилась бы без\nсогласия. Поля нет, когда терять нечего."
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/ReportedDumpMode",
+          "description": "Режим, который случился: по плану раннера, по прогнозу `ibcmd` и по тому, что выгрузка\nКонфигуратора или агента сделала с каталогом\n(`INV.USE-CASES.THE-DUMP-MODE-IS-FORECAST-IN-THE-SAME-COMMAND`). У превью — режим плана."
+        },
+        "mode_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DumpModeReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Почему случившийся режим не тот, что просили, или не известен. Поля нет, когда\nрежим тот, что просили, и у выборки `ibcmd`, которая выгружает изменившееся: это\nназывает предупреждение в `message`."
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "platform_log_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Квитанция о выборе исполнителя; `None`, пока выбор не начинался."
+        },
+        "provider_dispatched": {
+          "description": "Получил ли исполнитель работу этой команды: запущен процесс, который её выполняет,\nлибо работающей сессии отдана команда запроса. Подъём и открытие сессии, в том числе\nзапуск её процесса, и её служебные команды работой не считаются. `false`, если работы\nне было: превью, отказ или прерывание до передачи работы, процесс, который не удалось\nзапустить. Поле есть всегда, поэтому отсутствие работы не выводится из отсутствия\nзначения.",
+          "type": "boolean"
+        },
+        "requested_mode": {
+          "$ref": "#/$defs/DumpMode",
+          "description": "Режим, который просили."
+        },
+        "selectors": {
+          "items": {
+            "$ref": "#/$defs/DumpSelectorResult"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "source_set": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "up_to_date": {
+          "default": false,
+          "description": "`true` when the platform reported the configuration generation unchanged since the\nlast recorded build or dump and nothing was dumped.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "provider_dispatched",
+        "requested_mode",
+        "mode",
+        "target_path",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "DumpSelectorResult": {
+      "additionalProperties": false,
+      "properties": {
+        "normalized": {
+          "type": "string"
+        },
+        "requested": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requested",
+        "normalized"
+      ],
+      "type": "object"
+    },
+    "LiveAgentHolder": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "description": "Держатель-процесс: номер и время старта (UTC, RFC 3339), если система его назвала.",
+          "properties": {
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pid"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Держатель со сроком: до какого мгновения (UTC, RFC 3339).",
+          "properties": {
+            "until": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "until"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Держатель живого агента в квитанции."
+    },
+    "LiveAgentReason": {
+      "description": "Почему управляемый агент не остался жить после команды.",
+      "oneOf": [
+        {
+          "const": "live_agent_off",
+          "description": "`tools.designer_agent.live: false`.",
+          "type": "string"
+        },
+        {
+          "const": "limit",
+          "description": "Живых агентов уже `tools.designer_agent.live-max`, и снять простаивающего некого.",
+          "type": "string"
+        },
+        {
+          "const": "job",
+          "description": "Раннер в Job, из которого сторож не может выйти.",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "Команду прервали, пока агент выполнял её запрос.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "Живой агент этой рабочей копии ещё служит сессии другой команды: команда работала с\nразовым.",
+          "type": "string"
+        },
+        {
+          "const": "keeper_failed",
+          "description": "Сторож живого агента не поднялся или не ответил (путь канала, отказ запуска, срок):\nкоманда работала с разовым агентом.",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "Сторож снял агента после команды: его сессия оборвалась, его остановили или ушёл\nпоследний держатель.",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveAgentReceipt": {
+      "additionalProperties": false,
+      "description": "Живой ли был управляемый агент команды и остался ли он жить.",
+      "properties": {
+        "holders": {
+          "description": "Держатели агента на момент ответа; без держателей — пустой список.",
+          "items": {
+            "$ref": "#/$defs/LiveAgentHolder"
+          },
+          "type": "array"
+        },
+        "kept": {
+          "description": "Остался ли агент жить после команды.",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveAgentReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Почему агент не остался жить; у оставшегося поля нет."
+        },
+        "reused": {
+          "description": "Команда взяла уже живого агента (`true`) или подняла его сама (`false`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reused",
+        "holders",
+        "kept"
+      ],
+      "type": "object"
+    },
+    "NotDeclaredExtension": {
+      "additionalProperties": false,
+      "description": "Расширение базы, которому `pull --all` не объявил набор, и почему.",
+      "properties": {
+        "name": {
+          "description": "Имя расширения в базе.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Почему набор не объявлен и что сделать вместо этого.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "OperationSize": {
+      "description": "Объём операции, по которому раннер упорядочивает цепочку умолчаний (#559).\n\nИмя идёт в квитанцию полем `reason`: им раннер объясняет, почему первым в цепочке стоит\nтот, кто стоит.",
+      "oneOf": [
+        {
+          "const": "whole",
+          "description": "Каждый набор, который команда загружает или выгружает, идёт целиком.",
+          "type": "string"
+        },
+        {
+          "const": "by_changes",
+          "description": "Хотя бы один набор идёт по изменившемуся или выборкой.",
+          "type": "string"
+        }
+      ]
+    },
+    "Provider": {
+      "description": "Исполнитель. Имя называет того, кто делает работу, а не способ его запуска.",
+      "oneOf": [
+        {
+          "const": "designer",
+          "description": "Конфигуратор пакетным процессом на операцию.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "Агентский shell: Конфигуратор в агентском режиме или шлюз автономного сервера.",
+          "type": "string"
+        },
+        {
+          "const": "ibcmd",
+          "description": "Утилита `ibcmd`.",
+          "type": "string"
+        },
+        {
+          "const": "ibcmd-rs",
+          "description": "Конвертер XML ↔ CF без платформы.",
+          "type": "string"
+        },
+        {
+          "const": "webinst",
+          "description": "Публикация базы на веб-сервере.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProviderOrigin": {
+      "description": "Откуда взялся выбранный исполнитель.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Первый готовый из цепочки умолчаний.",
+          "properties": {
+            "kind": {
+              "const": "default",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Назначен ключом `providers.<операция>` в названном файле.",
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "override",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "file"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProviderReceipt": {
+      "additionalProperties": false,
+      "description": "Квитанция о выборе исполнителя — одна форма у всех операций.\n\nОбъясняет принятое решение и не предлагает другого: неиспользованные альтернативы\nне перечисляются, потому что выбор вызывающему не принадлежит. `selected: null`\nзначит, что выбор состоялся и никто не подошёл: каждый пропущенный назван с причиной.",
+      "properties": {
+        "endpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionEndpoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Точка входа сессии агента, через которую шло исполнение. Нет — сессия не\nоткрывалась: исполнял процесс платформы, это превью или отказ до подключения."
+        },
+        "origin": {
+          "$ref": "#/$defs/ProviderOrigin"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperationSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Почему цепочка умолчаний стоит в этом порядке: объём операции. Есть только у\nумолчания, которое раннер упорядочил по объёму (`push` и `pull` файловой базы);\nу ключа `providers.*` и у остальных цепочек поля нет."
+        },
+        "selected": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Provider"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skipped": {
+          "items": {
+            "$ref": "#/$defs/SkippedProvider"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "origin"
+      ],
+      "type": "object"
+    },
+    "ReportedDumpMode": {
+      "description": "Случившийся режим выгрузки в ответе. В отличие от [`DumpMode`] знает «неизвестен»:\nпрогноз `ibcmd` не распознан или не получен либо каталог после выгрузки не перечислен, и\nобещать «по изменившемуся» нельзя.\nПлана с таким режимом не бывает, поэтому значение живёт только в ответе.",
+      "enum": [
+        "FULL",
+        "INCREMENTAL",
+        "PARTIAL",
+        "UNKNOWN"
+      ],
+      "type": "string"
+    },
+    "SessionEndpoint": {
+      "additionalProperties": false,
+      "description": "Точка входа открытой сессии: режим и `host:port`, к которому раннер подключился.\n\nАдрес строится из разобранных хоста и порта, а не из записи конфига, поэтому\nучётных данных в нём нет: ни `user:pass@`, ни пароля строки соединения.",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "live": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveAgentReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Был ли управляемый агент живым (`INV.WIRE.A-RECEIPT-SAYS-WHETHER-THE-AGENT-WAS-LIVE`).\nЕсть только у управляемого агента."
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        }
+      },
+      "required": [
+        "mode",
+        "address"
+      ],
+      "type": "object"
+    },
+    "SessionMode": {
+      "description": "Как раннер добрался до точки входа агента.",
+      "oneOf": [
+        {
+          "const": "managed",
+          "description": "Агента Конфигуратора поднял сам раннер.",
+          "type": "string"
+        },
+        {
+          "const": "attached",
+          "description": "Агент Конфигуратора поднят не раннером, раннер к нему подключился.",
+          "type": "string"
+        },
+        {
+          "const": "gate",
+          "description": "SSH-шлюз автономного сервера.",
+          "type": "string"
+        }
+      ]
+    },
+    "SkippedProvider": {
+      "additionalProperties": false,
+      "description": "Исполнитель, пропущенный до выбранного, и почему.",
+      "properties": {
+        "provider": {
+          "$ref": "#/$defs/Provider"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/IngvarConsulting/v8-runner-rust/master/docs/schemas/command-data/pull-all.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Ответ `pull --all`: наборы по составу базы.\n\nКаждая выгрузка отчитывается формой `pull <SET>` в порядке обхода; объявленные этой\nкомандой наборы названы отдельно, теми же полями, какими их записал `init`.",
+  "properties": {
+    "declared": {
+      "description": "Наборы, которые команда объявила в `v8project.yaml` для расширений базы без набора,\nв порядке объявления. `null` — состав базы не читали: у превью и у отказа до чтения.",
+      "items": {
+        "$ref": "#/$defs/ConfigInitSourceSet"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "duration_ms": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "if_installed": {
+      "description": "Только у превью: наборы расширений проекта, которые превью не выгружало, потому что\nсостава базы не знает. Настоящий прогон выгрузит те из них, чьё расширение в базе\nесть, а прочие назовёт в `not_installed`. Поля нет, когда таких наборов нет.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "not_declared": {
+      "description": "Расширения базы без набора, которым набор не объявлен, с причиной: объявление\nневозможно, а прочие наборы выгружаются. Поля нет, когда таких нет.",
+      "items": {
+        "$ref": "#/$defs/NotDeclaredExtension"
+      },
+      "type": "array"
+    },
+    "not_installed": {
+      "description": "Наборы расширений проекта, которых в базе нет: их не выгружали. Поля нет, когда\nтаких нет или состав не читали.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "provider": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderReceipt"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Квитанция о выборе исполнителя, который читал состав базы и выгружал наборы;\n`None`, пока выбор не начинался."
+    },
+    "provider_dispatched": {
+      "description": "Получил ли исполнитель работу этой команды — то же, что у `pull <SET>`.",
+      "type": "boolean"
+    },
+    "sets": {
+      "description": "Выгрузка каждого набора формой `pull <SET>` в порядке обхода: сперва наборы проекта,\nзатем объявленные. После первого отказа обход останавливается. У превью — только\nосновная конфигурация: её прогон выгрузит при любом составе базы.",
+      "items": {
+        "$ref": "#/$defs/DumpResult"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "ok",
+    "provider_dispatched",
+    "declared",
+    "sets",
+    "duration_ms"
+  ],
+  "title": "PullAllResult",
+  "type": "object"
+}

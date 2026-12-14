@@ -12,6 +12,7 @@
 //!    произошло, потом что получилось, и только в конце — что не так.
 
 use crate::command_envelope::Envelope;
+use crate::support::path::{response_json, response_text};
 use serde::Serialize;
 #[cfg(test)]
 use serde_json::{json, Value};
@@ -38,6 +39,11 @@ pub fn progress_mark(status: &str) -> (&'static str, &'static str) {
 }
 
 const DETAIL_INDENT: &str = "   ";
+
+/// Строка хода агента под узлом этапа: связка, отступ глубже подробности, знак и вид
+/// сообщения агента — `│     ↳ progress: 45%`. Рисует её журнал живой ленты.
+pub const AGENT_LINE_INDENT: &str = "     ";
+pub const AGENT_LINE_MARK: &str = "↳";
 
 /// Словарь формы и путь её артефакта существуют ради проверки
 /// `generated_text_output_grammar_is_current`, которую называет `check:` у активного
@@ -109,6 +115,9 @@ enum DetailKind {
     Artifact,
     /// `[diagnostic] …`, `[detail] …` и прочие пометки-улики.
     Note,
+    /// `[skipped:исполнитель] причина` — кого выбор исполнителя пропустил. Пометка называет
+    /// предмет строки, поэтому одна причина у разных исполнителей — разные строки.
+    Skipped,
     /// `[warning] …` — сделано, но не так, как просили.
     Warning,
     /// `[error] …`, `[error:код] …` — не сделано.
@@ -122,6 +131,7 @@ fn detail_kind(line: &str) -> DetailKind {
         return match label {
             "[warning]" => DetailKind::Warning,
             "[artifact]" => DetailKind::Artifact,
+            _ if label.starts_with("[skipped:") => DetailKind::Skipped,
             _ if label == "[error]" || label.starts_with("[error:") => DetailKind::Error,
             _ => DetailKind::Note,
         };
@@ -150,11 +160,14 @@ fn is_fact(line: &str) -> bool {
 /// контрактная проверка `generated_text_output_grammar_is_current`.
 #[cfg(test)]
 pub fn text_output_grammar() -> Value {
+    let agent_kinds = crate::domain::progress::AgentProgressKind::ALL
+        .map(crate::domain::progress::AgentProgressKind::as_str)
+        .join("|");
     json!({
         "_comment": "Порождается UPDATE_TEXT_OUTPUT_GRAMMAR=1 cargo test generated_text_output_grammar_is_current; руками не правится.",
         "version": 1,
         "streams": {
-            "stdout": ["node", "detail", "separator", "bare"],
+            "stdout": ["node", "detail", "agent", "separator", "bare"],
             "stderr": ["error"]
         },
         "node_marks": {
@@ -175,6 +188,12 @@ pub fn text_output_grammar() -> Value {
                 "pattern": format!("^{PIPE}{DETAIL_INDENT}\\S.*$"),
                 "description": "Подробность узла."
             },
+            "agent": {
+                "pattern": format!(
+                    "^{PIPE}{AGENT_LINE_INDENT}{AGENT_LINE_MARK} ({agent_kinds}): \\S.*$"
+                ),
+                "description": "Строка хода агента под узлом этапа: вид сообщения агента и его текст с маской учётных данных."
+            },
             "separator": {
                 "pattern": format!("^{PIPE}$"),
                 "description": "Пустая связка между узлами."
@@ -194,6 +213,7 @@ pub fn text_output_grammar() -> Value {
             {"kind": "mark", "pattern": "^[✓✗○→] .*$", "description": "шаг со своим исходом"},
             {"kind": "artifact", "pattern": "^\\[artifact\\] .*$", "description": "что легло на диск"},
             {"kind": "note", "pattern": "^\\[[a-z][a-z0-9_-]*\\] .*$", "description": "пометка-улика"},
+            {"kind": "skipped", "pattern": "^\\[skipped:[a-z0-9-]+\\] .*$", "description": "исполнитель, пропущенный выбором, и причина"},
             {"kind": "warning", "pattern": "^\\[warning\\] .*$", "description": "сделано не так, как просили"},
             {"kind": "error", "pattern": "^\\[error(:[a-z0-9_]+)?\\] .*$", "description": "не сделано"}
         ]
@@ -251,6 +271,7 @@ pub struct TextPresenter {
 
 impl TextPresenter {
     pub fn print_error(&self, msg: &str) {
+        let msg = response_text(msg);
         if self.no_color {
             eprintln!("ERROR: {msg}");
         } else {
@@ -267,11 +288,14 @@ impl TextPresenter {
                 TimelineLabel::Fixed(label) => label.clone(),
                 TimelineLabel::Subject(subject) => format!("{subject} {}", mark.word()),
             };
-            println!("{} {}", self.timeline_node(mark), label);
+            println!("{} {}", self.timeline_node(mark), response_text(&label));
 
             let prefix = self.timeline_pipe();
             for line in &details {
-                println!("{prefix}{DETAIL_INDENT}{}", self.timeline_detail(line));
+                println!(
+                    "{prefix}{DETAIL_INDENT}{}",
+                    self.timeline_detail(&response_text(line))
+                );
             }
 
             if !last {
@@ -283,7 +307,7 @@ impl TextPresenter {
     /// Ответ без ленты. Так отвечает только `version`: заворачивать одну строку в
     /// узел значит мешать тому, кто её читает подстановкой в другую команду.
     pub fn print_bare(&self, line: &str) {
-        println!("{line}");
+        println!("{}", response_text(line));
     }
 
     /// Узел, предваряющий ленту команды: печатается со связкой после себя, чтобы лента
@@ -371,6 +395,12 @@ fn drop_repeated_messages(lines: &mut Vec<String>) {
             kept.push(line.clone());
             continue;
         };
+        // Пропуск — свой вид строки: одна причина у двух исполнителей — два разных факта, а
+        // не повтор (агент и Конфигуратор ждут одну и ту же платформу).
+        if detail_kind(line) == DetailKind::Skipped {
+            kept.push(line.clone());
+            continue;
+        }
         if seen_later.insert(message.trim().to_owned()) {
             kept.push(line.clone());
         }
@@ -409,9 +439,18 @@ fn bracketed_prefix(value: &str) -> Option<(&str, &str)> {
 pub struct JsonPresenter;
 
 impl JsonPresenter {
+    /// Конверт ответа. При `--events -` — одной строкой, последней в потоке событий
+    /// (`CTR.WIRE.PROGRESS-EVENTS`); иначе — с отступами, как прежде.
     pub fn print<T: Serialize>(&self, envelope: &Envelope<T>) {
+        if crate::output::events::is_open() {
+            match serde_json::to_string(envelope) {
+                Ok(s) => crate::output::events::finish(&s),
+                Err(e) => eprintln!("JSON serialization error: {e}"),
+            }
+            return;
+        }
         match serde_json::to_string_pretty(envelope) {
-            Ok(s) => println!("{s}"),
+            Ok(s) => println!("{}", response_json(&s)),
             Err(e) => eprintln!("JSON serialization error: {e}"),
         }
     }
@@ -472,6 +511,25 @@ mod tests {
                 "[diagnostic] log -> a.log",
                 "[warning] slow",
                 "[error:dump_failed] no",
+            ]
+        );
+    }
+
+    /// Одна причина пропуска у разных исполнителей — не повтор: печатаются обе строки, а
+    /// тот же текст под другой пометкой по-прежнему схлопывается.
+    #[test]
+    fn skipped_providers_with_one_reason_are_both_printed() {
+        let item = super::TimelineItem::new(super::TimelineStatus::Succeeded, "download")
+            .with_detail(
+                "[skipped:agent] 1cv8 was not found\n[skipped:designer] 1cv8 was not found\n[diagnostic] slow\n[warning] slow",
+            );
+        let ordered = super::ordered_details(&item);
+        assert_eq!(
+            ordered,
+            vec![
+                "[skipped:agent] 1cv8 was not found",
+                "[skipped:designer] 1cv8 was not found",
+                "[warning] slow",
             ]
         );
     }

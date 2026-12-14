@@ -10,9 +10,51 @@ pub fn format_ibcmd_failure_details(
     platform_log: Option<&str>,
     platform_log_path: Option<&Path>,
 ) -> String {
-    let mut details = vec![format!(
-        "{action} failed for {target_kind} '{target}' with exit code {exit_code}"
-    )];
+    format_failure_evidence(
+        format!("{action} failed for {target_kind} '{target}' with exit code {exit_code}"),
+        stdout,
+        stderr,
+        platform_log,
+        platform_log_path,
+    )
+}
+
+/// Итог команды платформы по коду выхода: отказ называет действие, род и имя предмета
+/// (`source-set 'main'`, `tool extension 'x'`) и несёт улики. Единственная такая проверка у
+/// загрузки и применения наборов и расширения-инструмента.
+pub(crate) fn ensure_succeeded(
+    action: &str,
+    target_kind: &str,
+    target: &str,
+    result: &crate::platform::result::PlatformCommandResult,
+) -> Result<(), crate::support::error::AppError> {
+    let Err(code) = result.process.outcome() else {
+        return Ok(());
+    };
+    Err(crate::support::error::AppError::Platform(
+        format_ibcmd_failure_details(
+            action,
+            target_kind,
+            target,
+            code.get(),
+            &result.process.stdout,
+            &result.process.stderr,
+            result.platform_log.as_deref(),
+            result.platform_log_path.as_deref(),
+        ),
+    ))
+}
+
+/// Улики отказа команды платформы: вывод и журнал идут за `headline`, который называет, что
+/// не удалось и с каким кодом.
+pub fn format_failure_evidence(
+    headline: String,
+    stdout: &str,
+    stderr: &str,
+    platform_log: Option<&str>,
+    platform_log_path: Option<&Path>,
+) -> String {
+    let mut details = vec![headline];
     if !stdout.trim().is_empty() {
         details.push(format!("stdout: {}", stdout.trim()));
     }

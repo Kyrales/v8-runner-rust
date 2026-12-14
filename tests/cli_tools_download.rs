@@ -1,24 +1,27 @@
 mod support;
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use support::command_data::assert_data_matches_its_command_form;
+use support::command_data::{assert_data_matches_its_command_form, assert_matches_envelope};
 use support::{temp_workspace, v8_runner_command};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
-/// Прежний глобальный `builder` в тестовых конфигах: `DESIGNER` — умолчания матрицы,
+/// Прежний глобальный `builder` в тестовых конфигах: `DESIGNER` — Конфигуратор первым,
 /// `IBCMD` — `ibcmd` всюду, где у операции есть развилка.
 fn providers_yaml(builder: &str) -> &'static str {
-    if builder == "IBCMD" {
-        "providers:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\n"
-    } else {
-        ""
+    match builder {
+        "IBCMD" => "providers:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\n",
+        "AGENT" => "providers:\n  push: agent\n",
+        "DEFAULT" => "",
+        _ => support::DESIGNER_LEADS,
     }
 }
 
@@ -58,6 +61,7 @@ fn write_config_with_pending_va(root: &Path) -> PathBuf {
 struct FixtureServer {
     address: std::net::SocketAddr,
     shutdown: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -74,10 +78,13 @@ impl FixtureServer {
             .expect("fixture server nonblocking");
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = shutdown.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let thread_connections = Arc::clone(&connections);
         let thread = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        thread_connections.fetch_add(1, Ordering::Relaxed);
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
@@ -105,6 +112,7 @@ impl FixtureServer {
             Self {
                 address,
                 shutdown,
+                connections,
                 thread: Some(thread),
             },
             address.port(),
@@ -157,12 +165,17 @@ fn serve_fixture_request(stream: &mut TcpStream, root: &Path) -> std::io::Result
             return write_http_response(stream, status, &[("Location", location.as_str())], &[]);
         }
     }
-    let relative = path
-        .split('?')
-        .next()
-        .unwrap_or(path)
-        .trim_start_matches('/');
-    let file_path = root.join(relative);
+    let (relative, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut file_path = root.join(relative.trim_start_matches('/'));
+    // Список выпусков (`.../releases?per_page=..&page=N`) лежит страницами в каталоге
+    // `releases` рядом с `latest`: страница N — файл `page-N.json`.
+    if file_path.is_dir() {
+        let page = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("page="))
+            .unwrap_or("1");
+        file_path = file_path.join(format!("page-{page}.json"));
+    }
     match fs::read(file_path) {
         Ok(body) => write_http_response(stream, "200 OK", &[], &body),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -268,35 +281,178 @@ fn write_http_fixture_with_redirect_prefix(root: &Path, port: u16, prefix: &str)
     );
 }
 
+/// Пишет выпуск как `releases/latest` и как единственный выпуск списка `releases`.
 fn write_release(path: &Path, tag: &str, zipball_url: &str, assets: &[(&str, &str)]) {
     fs::create_dir_all(path).expect("release dir");
+    let release = release_json(tag, Channel::Stable, zipball_url, assets);
+    fs::write(path.join("latest"), &release).expect("release json");
+    write_release_page(path, 1, std::slice::from_ref(&release));
+}
+
+/// Как выпуск помечен в списке GitHub.
+#[derive(Clone, Copy)]
+enum Channel {
+    Stable,
+    PreRelease,
+    Draft,
+}
+
+fn release_json(tag: &str, channel: Channel, zipball_url: &str, assets: &[(&str, &str)]) -> String {
+    let prerelease = matches!(channel, Channel::PreRelease);
+    let draft = matches!(channel, Channel::Draft);
     let assets_json = assets
         .iter()
         .map(|(name, url)| format!(r#"{{"name":"{name}","browser_download_url":"{url}"}}"#))
         .collect::<Vec<_>>()
         .join(",");
-    fs::write(
-        path.join("latest"),
-        format!(
-            r#"{{"tag_name":"{tag}","html_url":"https://example.invalid/{tag}","zipball_url":"{zipball_url}","assets":[{assets_json}]}}"#
-        ),
+    format!(
+        r#"{{"tag_name":"{tag}","html_url":"https://example.invalid/{tag}","zipball_url":"{zipball_url}","prerelease":{prerelease},"draft":{draft},"assets":[{assets_json}]}}"#
     )
-    .expect("release json");
+}
+
+fn write_release_page(path: &Path, page: usize, releases: &[String]) {
+    fs::create_dir_all(path).expect("release dir");
+    fs::write(
+        path.join(format!("page-{page}.json")),
+        format!("[{}]", releases.join(",")),
+    )
+    .expect("release page json");
 }
 
 fn make_zip(path: &Path, entries: &[(&str, &str)]) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("zip parent");
     }
-    let file = fs::File::create(path).expect("zip file");
-    let mut writer = zip::ZipWriter::new(file);
-    for (name, value) in entries {
-        writer
-            .start_file(*name, zip::write::SimpleFileOptions::default())
-            .expect("zip entry");
-        writer.write_all(value.as_bytes()).expect("zip contents");
+    let mut zip = ZipWriter::new(fs::File::create(path).expect("create ZIP fixture"));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for &(name, value) in entries {
+        zip.start_file(name, options)
+            .expect("start ZIP fixture entry");
+        zip.write_all(value.as_bytes())
+            .expect("write ZIP fixture entry");
     }
-    writer.finish().expect("finish zip");
+    zip.finish().expect("finish ZIP fixture");
+}
+
+fn assert_vanessa_download_without_running_infobase(local_yaml: Option<&str>, extra_args: &[&str]) {
+    let dir = temp_workspace();
+    let config_path = dir.path().join("v8project.yaml");
+    let local_path = dir.path().join("v8project.local.yaml");
+    let project_yaml = "format: DESIGNER\nworkPath: work\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src/configuration\n";
+    fs::write(&config_path, project_yaml).expect("project config");
+    if let Some(local_yaml) = local_yaml {
+        fs::write(&local_path, local_yaml).expect("local config");
+    }
+    let server_root = dir.path().join("server");
+    let (_server, port) = FixtureServer::start(&server_root);
+    write_http_fixture(&server_root, port);
+
+    let output = v8_runner_command()
+        .env(
+            "V8TR_GITHUB_API_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .arg("--config")
+        .arg(&config_path)
+        .args(extra_args)
+        .args(["--json-message", "tools", "download", "vanessa"])
+        .output()
+        .expect("download Vanessa");
+
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).expect("JSON response");
+    assert_eq!(response["data"]["destinations"][0]["tag"], "1.2.043.1");
+    let epf_path = Path::new("work")
+        .join("tools")
+        .join("vanessa-automation-single.epf");
+    assert_eq!(
+        fs::read(dir.path().join(&epf_path)).expect("downloaded EPF"),
+        b"va epf"
+    );
+    let actual: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(local_path).expect("local config")).expect("local YAML");
+    let mut expected: serde_yaml::Value =
+        serde_yaml::from_str(local_yaml.unwrap_or("{}")).expect("initial local YAML");
+    expected["tools"]["va"]["epf_path"] = serde_yaml::to_value(epf_path).expect("EPF YAML path");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        fs::read_to_string(config_path).expect("project config"),
+        project_yaml
+    );
+    assert!(
+        !dir.path().join(".local").exists(),
+        "managed service state must be absent"
+    );
+}
+
+#[test]
+fn tools_download_vanessa_without_an_origin() {
+    assert_vanessa_download_without_running_infobase(None, &[]);
+}
+
+#[test]
+fn tools_download_vanessa_with_a_stopped_managed_cluster() {
+    let local_yaml = "infobases:\n  origin:\n    cluster:\n      managed:\n        name: toolsbootstrap\n    dbms:\n      managed: {}\n      name: toolsbootstrap\n      locale: ru_RU\ntools:\n  edt_cli:\n    path: pending-edt\n";
+    assert_vanessa_download_without_running_infobase(Some(local_yaml), &[]);
+    assert_vanessa_download_without_running_infobase(Some(local_yaml), &["--infobase", "origin"]);
+}
+
+#[test]
+fn tools_download_vanessa_validates_declared_and_explicit_infobases() {
+    let dir = temp_workspace();
+    let config_path = dir.path().join("v8project.yaml");
+    fs::write(&config_path, "format: DESIGNER\n").expect("project config");
+    let local_path = dir.path().join("v8project.local.yaml");
+    let malformed = "infobases:\n  origin:\n    connection: 'ws=https://example.invalid/base'\n";
+    let cases: &[(&str, &[&str], &str)] = &[
+        (malformed, &[], "web-client address"),
+        (
+            "infobases:\n  other:\n    connection: 'ws=https://example.invalid/base'\n",
+            &[],
+            "web-client address",
+        ),
+        (
+            "{}",
+            &["--infobase", "missing"],
+            "infobase 'missing' is not declared",
+        ),
+        (
+            "{}",
+            &["--infobase", "ws=https://example.invalid/base"],
+            "web-client address",
+        ),
+    ];
+    for &(local_yaml, args, expected_message) in cases {
+        fs::write(&local_path, local_yaml).expect("local config");
+        let output = v8_runner_command()
+            .env("V8TR_GITHUB_API_BASE_URL", "http://127.0.0.1:0")
+            .arg("--config")
+            .arg(&config_path)
+            .args(args)
+            .args(["--json-message", "tools", "download", "vanessa"])
+            .output()
+            .expect("run Vanessa download command");
+        assert_eq!(output.status.code(), Some(2));
+        let response: Value = serde_json::from_slice(&output.stdout).expect("JSON response");
+        assert_eq!(response["error"]["code"], "invalid_argument");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .expect("error message")
+                .contains(expected_message),
+            "{response}"
+        );
+        assert_eq!(
+            fs::read_to_string(&local_path).expect("local config"),
+            local_yaml
+        );
+    }
 }
 
 #[test]
@@ -420,33 +576,49 @@ fn tools_download_sources_writes_source_set_and_local_tool_settings() {
         .exists());
     assert!(dir
         .path()
-        .join("build/.tests.v8-runner-tools-download.json")
+        .join(".local/tools/.tests.v8-runner-tools-download.json")
+        .exists());
+    assert!(dir.path().join(".local/.gitignore").is_file());
+    assert!(
+        !dir.path().join("build").exists(),
+        "no build/ in the project"
+    );
+    assert!(dir
+        .path()
+        .join("work/tools/vanessa-automation-single.epf")
         .exists());
     assert!(dir
         .path()
-        .join("build/tools/vanessa-automation-single.epf")
-        .exists());
-    assert!(dir
-        .path()
-        .join("build/tools/onec-client-mcp-devkit/exts/client-mcp/src/Configuration/Configuration.mdo")
+        .join(
+            "work/tools/onec-client-mcp-devkit/exts/client-mcp/src/Configuration/Configuration.mdo"
+        )
         .exists());
     assert!(!dir
         .path()
-        .join("build/tools/onec-client-mcp-devkit/exts/client-mcp/.v8-runner-tools-download.json")
+        .join("work/tools/onec-client-mcp-devkit/exts/client-mcp/.v8-runner-tools-download.json")
         .exists());
     assert!(dir
         .path()
-        .join("build/tools/onec-client-mcp-devkit/exts/.client-mcp.v8-runner-tools-download.json")
+        .join("work/tools/onec-client-mcp-devkit/exts/.client-mcp.v8-runner-tools-download.json")
         .exists());
 
     let local = fs::read_to_string(dir.path().join("v8project.local.yaml")).expect("local");
-    assert!(local.contains("epf_path:"));
-    assert!(local.contains("epf_path: build/tools/vanessa-automation-single.epf"));
-    assert!(local.contains("client_mcp:"));
-    assert!(local.contains("source:"));
-    assert!(local.contains("path: build/tools/onec-client-mcp-devkit/exts/client-mcp"));
-    assert!(local.contains("format: EDT"));
-    assert!(!local.contains(&dir.path().display().to_string()));
+    let local: serde_yaml::Value = serde_yaml::from_str(&local).expect("local YAML");
+    let tools = Path::new("work").join("tools");
+    assert_eq!(
+        local["tools"]["va"]["epf_path"].as_str(),
+        tools.join("vanessa-automation-single.epf").to_str()
+    );
+    let source = &local["tools"]["client_mcp"]["extension"]["source"];
+    assert_eq!(
+        source["path"].as_str(),
+        tools
+            .join("onec-client-mcp-devkit")
+            .join("exts")
+            .join("client-mcp")
+            .to_str()
+    );
+    assert_eq!(source["format"].as_str(), Some("EDT"));
 }
 
 #[test]
@@ -499,168 +671,37 @@ fn tools_download_sources_rejects_legacy_tests_markers_outside_build() {
     assert!(combined.contains("download target already exists and is not managed by v8-runner"));
     assert!(!dir
         .path()
-        .join("build/.tests.v8-runner-tools-download.json")
+        .join(".local/tools/.tests.v8-runner-tools-download.json")
         .exists());
+    assert!(!dir.path().join("build").exists());
 }
 
+/// Метка прежних версий в `build/` признаётся: уже скачанный `tests` повтор без `--force`
+/// оставляет как есть и не отказывает, а `--force` пишет новую метку под `localPath`, не трогая
+/// старую (`INV.USE-CASES.DOWNLOADED-TOOLS-LIVE-IN-THE-WORK-PATH`).
 #[test]
-fn vanessa_download_rejects_invalid_existing_test_configuration() {
+fn tools_download_sources_recognizes_the_legacy_tests_marker_in_build() {
     let dir = temp_workspace();
-    let config_path = write_config_with_pending_va(dir.path());
-    let original = fs::read(&config_path).expect("original config");
-    let server_root = dir.path().join("server");
-    let (_server, port) = FixtureServer::start(&server_root);
-    write_http_fixture(&server_root, port);
-
-    let output = v8_runner_command()
-        .env(
-            "V8TR_GITHUB_API_BASE_URL",
-            format!("http://127.0.0.1:{port}"),
-        )
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "tools",
-            "download",
-            "vanessa",
-        ])
-        .output()
-        .expect("run command");
-
-    assert!(
-        !output.status.success(),
-        "status={:?}\nstdout={}\nstderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!dir.path().join("v8project.local.yaml").exists());
-    assert_eq!(fs::read(&config_path).expect("config"), original);
-    assert!(dir
+    let config_path = write_minimal_config(dir.path());
+    let user_file = dir.path().join("tests/custom.feature");
+    fs::create_dir_all(user_file.parent().expect("tests parent")).expect("tests dir");
+    fs::write(&user_file, "downloaded earlier").expect("tests file");
+    let legacy = dir
         .path()
-        .join("build/tools/vanessa-automation-single.epf")
-        .exists());
-}
-
-#[test]
-fn vanessa_download_rejects_unsupported_local_tests_section_without_rewriting_yaml() {
-    let dir = temp_workspace();
-    let config_path = write_minimal_config(dir.path());
-    fs::create_dir_all(dir.path().join("tools")).expect("tools");
-    fs::create_dir_all(dir.path().join("features")).expect("features");
-    fs::write(dir.path().join("tools/VAParams.json"), "{}").expect("params");
-    let local_path = dir.path().join("v8project.local.yaml");
-    let local = "# keep me\ntests: []\n";
-    fs::write(&local_path, local).expect("local");
-    let project = fs::read(&config_path).expect("project");
-    let server_root = dir.path().join("server");
-    let (_server, port) = FixtureServer::start(&server_root);
-    write_http_fixture(&server_root, port);
-    let output = v8_runner_command()
-        .env(
-            "V8TR_GITHUB_API_BASE_URL",
-            format!("http://127.0.0.1:{port}"),
-        )
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "tools",
-            "download",
-            "vanessa",
-        ])
-        .output()
-        .expect("run command");
-    assert!(!output.status.success());
-    assert_eq!(fs::read_to_string(&local_path).expect("local"), local);
-    assert_eq!(fs::read(&config_path).expect("project"), project);
-}
-
-#[test]
-fn vanessa_download_without_prerequisites_warns_without_enabling_tests() {
-    let dir = temp_workspace();
-    let config_path = write_minimal_config(dir.path());
-    let server_root = dir.path().join("server");
-    let (_server, port) = FixtureServer::start(&server_root);
-    write_http_fixture(&server_root, port);
-
-    let output = v8_runner_command()
-        .env(
-            "V8TR_GITHUB_API_BASE_URL",
-            format!("http://127.0.0.1:{port}"),
-        )
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "--json-message",
-            "tools",
-            "download",
-            "vanessa",
-        ])
-        .output()
-        .expect("run command");
-
-    assert!(
-        output.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
-    assert_eq!(payload["ok"], true);
-    assert!(payload["data"].get("warnings").is_none());
-    let warnings = payload["warnings"].as_array().expect("warnings");
-    assert!(warnings.iter().any(|warning| {
-        warning
-            .as_str()
-            .is_some_and(|text| text.contains("tools/VAParams.json") && text.contains("features"))
-    }));
-    let local = fs::read_to_string(dir.path().join("v8project.local.yaml")).expect("local");
-    assert!(!local.contains("tests:"));
-    let text_output = v8_runner_command()
-        .env(
-            "V8TR_GITHUB_API_BASE_URL",
-            format!("http://127.0.0.1:{port}"),
-        )
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "tools",
-            "download",
-            "vanessa",
-        ])
-        .output()
-        .expect("text command");
-    assert!(text_output.status.success());
-    assert!(String::from_utf8_lossy(&text_output.stdout).contains("tools/VAParams.json"));
-    assert!(dir
-        .path()
-        .join("build/tools/vanessa-automation-single.epf")
-        .exists());
-}
-
-#[test]
-fn vanessa_download_adds_missing_defaults_and_preserves_both_yaml_files() {
-    let dir = temp_workspace();
-    let config_path = write_minimal_config(dir.path());
-    fs::create_dir_all(dir.path().join("tools")).expect("tools");
-    fs::create_dir_all(dir.path().join("features")).expect("features");
-    fs::write(dir.path().join("tools/VAParams.json"), "{}").expect("params");
-    let project = format!(
-        "{}\n# keep project comment\ntests:\n  execution_timeout_seconds: 4200 # user value\n  va:\n    profile: all\n",
-        fs::read_to_string(&config_path).expect("project")
-    );
-    fs::write(&config_path, &project).expect("project");
-    let local_path = dir.path().join("v8project.local.yaml");
+        .join("build/.tests.v8-runner-tools-download.json");
+    fs::create_dir_all(legacy.parent().expect("build")).expect("build");
     fs::write(
-        &local_path,
-        "# keep local comment\r\ntests:\r\n    va:\r\n        params_path: tools/VAParams.json # user value\r\n",
+        &legacy, "{}
+",
     )
-    .expect("local");
+    .expect("legacy marker");
+
     let server_root = dir.path().join("server");
     let (_server, port) = FixtureServer::start(&server_root);
     write_http_fixture(&server_root, port);
-    let run = || {
-        v8_runner_command()
+    let run = |force: bool| {
+        let mut command = v8_runner_command();
+        command
             .env(
                 "V8TR_GITHUB_API_BASE_URL",
                 format!("http://127.0.0.1:{port}"),
@@ -670,40 +711,225 @@ fn vanessa_download_adds_missing_defaults_and_preserves_both_yaml_files() {
                 &config_path.display().to_string(),
                 "tools",
                 "download",
-                "vanessa",
-            ])
-            .output()
-            .expect("run command")
+                "yaxunit",
+                "--sources",
+            ]);
+        if force {
+            command.arg("--force");
+        }
+        command.output().expect("run command")
     };
-    let output = run();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let local = fs::read_to_string(&local_path).expect("local");
-    assert_eq!(fs::read_to_string(&config_path).expect("project"), project);
-    assert!(local.contains("# keep local comment"));
-    assert!(local.contains("# keep local comment\r\n"));
-    assert!(local.contains("params_path: tools/VAParams.json # user value"));
-    for expected in [
-        "total_ms: 3600000",
-        "feature_path: features",
-        "ignore_tags: [IgnoreOnCIMainBuild]",
-        "epf_path: build/tools/vanessa-automation-single.epf",
-    ] {
-        assert!(local.contains(expected), "missing {expected}: {local}");
-    }
-    assert!(!local.contains("execution_timeout_seconds: 3600"));
-    let repeat = run();
+
+    let repeat = run(false);
     assert!(
         repeat.status.success(),
-        "{}{}",
+        "stdout={}
+stderr={}",
         String::from_utf8_lossy(&repeat.stdout),
         String::from_utf8_lossy(&repeat.stderr)
     );
-    assert_eq!(fs::read_to_string(&local_path).expect("local"), local);
+    assert_eq!(
+        fs::read_to_string(&user_file).expect("kept"),
+        "downloaded earlier"
+    );
+
+    let forced = run(true);
+    assert!(
+        forced.status.success(),
+        "stdout={}
+stderr={}",
+        String::from_utf8_lossy(&forced.stdout),
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(dir
+        .path()
+        .join(".local/tools/.tests.v8-runner-tools-download.json")
+        .is_file());
+    assert!(legacy.is_file(), "the legacy marker is left alone");
+}
+
+#[test]
+fn tools_download_repairs_pending_vanessa_configuration() {
+    let dir = temp_workspace();
+    let config_path = write_config_with_pending_va(dir.path());
+    let server_root = dir.path().join("server");
+    let (_server, port) = FixtureServer::start(&server_root);
+    write_http_fixture(&server_root, port);
+
+    let output = v8_runner_command()
+        .env(
+            "V8TR_GITHUB_API_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "tools",
+            "download",
+            "vanessa",
+        ])
+        .output()
+        .expect("run command");
+
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let local = fs::read_to_string(dir.path().join("v8project.local.yaml")).expect("local");
+    let local: serde_yaml::Value = serde_yaml::from_str(&local).expect("local YAML");
+    assert_eq!(
+        local["tools"]["va"]["epf_path"].as_str(),
+        Path::new("work")
+            .join("tools")
+            .join("vanessa-automation-single.epf")
+            .to_str()
+    );
+}
+
+/// Выпуски Vanessa для выбора (#160): флаг latest (файл `latest`) стоит на 1.2.043.1; в
+/// списке есть большие обычные выпуски, pre-release и черновик. Первая страница полная,
+/// поэтому вторая тоже читается; на ней — наибольший pre-release 1.2.045.7, обычный
+/// 1.2.043.42 (числом больше 1.2.043.9) и черновик 1.2.046.1.
+fn write_vanessa_release_list(server_root: &Path, port: u16) {
+    let releases_dir = server_root
+        .join("repos")
+        .join("Pr-Mex")
+        .join("vanessa-automation-single")
+        .join("releases");
+    let vanessa_release = |tag: &str, channel: Channel| {
+        let name = format!("vanessa-automation-single.{tag}.zip");
+        let url = format!("http://127.0.0.1:{port}/assets/{name}");
+        make_zip(
+            &server_root.join("assets").join(&name),
+            &[("vanessa-automation-single.epf", &format!("va epf {tag}"))],
+        );
+        release_json(
+            tag,
+            channel,
+            &format!("http://127.0.0.1:{port}/archives/vanessa-source.zip"),
+            &[(name.as_str(), url.as_str())],
+        )
+    };
+    let mut first_page = vec![
+        vanessa_release("1.2.043.1", Channel::Stable),
+        vanessa_release("1.2.043.9", Channel::Stable),
+        vanessa_release("1.2.044.1", Channel::PreRelease),
+    ];
+    first_page.extend((0..97).map(|minor| {
+        release_json(
+            &format!("1.1.{minor}"),
+            Channel::Stable,
+            "http://127.0.0.1:1/unused.zip",
+            &[],
+        )
+    }));
+    write_release_page(&releases_dir, 1, &first_page);
+    write_release_page(
+        &releases_dir,
+        2,
+        &[
+            vanessa_release("1.2.046.1", Channel::Draft),
+            vanessa_release("1.2.045.7", Channel::PreRelease),
+            vanessa_release("1.2.043.42", Channel::Stable),
+        ],
+    );
+}
+
+/// Скачивает Vanessa с поддельного API и возвращает выбранный тег и содержимое EPF.
+fn download_vanessa_from_release_list(extra_args: &[&str]) -> (String, String) {
+    let dir = temp_workspace();
+    let config_path = write_minimal_config(dir.path());
+    let server_root = dir.path().join("server");
+    let (_server, port) = FixtureServer::start(&server_root);
+    write_http_fixture(&server_root, port);
+    write_vanessa_release_list(&server_root, port);
+
+    let config = config_path.display().to_string();
+    let mut args = vec![
+        "--config",
+        config.as_str(),
+        "--json-message",
+        "tools",
+        "download",
+        "vanessa",
+    ];
+    args.extend_from_slice(extra_args);
+    let output = v8_runner_command()
+        .env(
+            "V8TR_GITHUB_API_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .args(&args)
+        .output()
+        .expect("run command");
+
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json envelope");
+    let tag = payload["data"]["destinations"][0]["tag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("destination tag in {payload}"))
+        .to_owned();
+    let epf = fs::read_to_string(dir.path().join("work/tools/vanessa-automation-single.epf"))
+        .expect("downloaded epf");
+    (tag, epf)
+}
+
+/// Без ключа берётся выпуск `releases/latest`, хотя в списке есть и большие обычные
+/// выпуски, и pre-release (#160).
+#[test]
+fn tools_download_vanessa_takes_the_latest_release_without_prerelease_flag() {
+    let (tag, epf) = download_vanessa_from_release_list(&[]);
+    assert_eq!(tag, "1.2.043.1");
+    assert_eq!(epf, "va epf 1.2.043.1");
+}
+
+/// С `--prerelease` берётся наибольшая версия с учётом pre-release, со всех страниц
+/// списка; черновик пропускается (#160).
+#[test]
+fn tools_download_vanessa_prerelease_takes_the_highest_version_including_prerelease() {
+    let (tag, epf) = download_vanessa_from_release_list(&["--prerelease"]);
+    assert_eq!(tag, "1.2.045.7");
+    assert_eq!(epf, "va epf 1.2.045.7");
+}
+
+/// `--prerelease` есть только у Vanessa: у другого инструмента ключ отвергается разбором
+/// аргументов, и ничего не скачивается.
+#[test]
+fn tools_download_rejects_prerelease_for_other_tools() {
+    let dir = temp_workspace();
+    let config_path = write_minimal_config(dir.path());
+    let output = v8_runner_command()
+        .env("V8TR_GITHUB_API_BASE_URL", "http://127.0.0.1:1")
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "tools",
+            "download",
+            "yaxunit",
+            "--prerelease",
+        ])
+        .output()
+        .expect("run command");
+
+    // Ключ объявлен только у `vanessa`, поэтому отказ даёт разбор аргументов.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "yaxunit must reject --prerelease"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+    assert!(!dir.path().join("work/tools").exists());
 }
 
 #[test]
@@ -736,7 +962,7 @@ fn tools_download_follows_latest_release_and_asset_redirects() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(dir.path().join("build/tools/client_mcp.cfe").exists());
+    assert!(dir.path().join("work/tools/client_mcp.cfe").exists());
     let local = fs::read_to_string(dir.path().join("v8project.local.yaml")).expect("local");
     assert!(local.contains("artifact:"));
     assert!(local.contains("client_mcp.cfe"));
@@ -780,6 +1006,470 @@ fn tools_download_answers_in_the_form_declared_for_it() {
     assert_data_matches_its_command_form(&payload, "`tools download client-mcp`");
 }
 
+fn pinned_sha256(contents: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(contents))
+}
+
+fn write_pinned_release(
+    server_root: &Path,
+    port: u16,
+    repository: &str,
+    tag: &str,
+    asset_name: &str,
+    asset_id: u64,
+    digest: &str,
+) {
+    let tags = server_root
+        .join("repos")
+        .join(repository)
+        .join("releases")
+        .join("tags");
+    fs::create_dir_all(&tags).expect("create exact release fixture");
+    fs::write(
+        tags.join(tag),
+        json!({
+            "tag_name": tag,
+            "html_url": format!("https://example.invalid/{tag}"),
+            "zipball_url": format!("http://127.0.0.1:{port}/unused"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "id": asset_id,
+                "name": asset_name,
+                "browser_download_url": format!("http://127.0.0.1:{port}/assets/{asset_name}"),
+                "digest": format!("sha256:{digest}"),
+            }],
+        })
+        .to_string(),
+    )
+    .expect("write exact release fixture");
+}
+
+fn pinned_download_command(
+    project: &Path,
+    cache: &Path,
+    port: u16,
+    tool: &str,
+    tag: &str,
+    digest: &str,
+) -> std::process::Command {
+    let mut command = v8_runner_command();
+    command
+        .current_dir(project)
+        .env_remove("V8TR_CONFIG")
+        .env(
+            "V8TR_GITHUB_API_BASE_URL",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .arg("--workdir")
+        .arg(cache)
+        .args([
+            "--json-message",
+            "tools",
+            "download",
+            tool,
+            "--cache-only",
+            "--tag",
+            tag,
+            "--sha256",
+            digest,
+        ]);
+    command
+}
+
+fn pinned_download_receipt(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("JSON receipt");
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(receipt["command"], "tools download", "{receipt}");
+    assert_eq!(receipt["data"]["mode"], "cache-only", "{receipt}");
+    assert_data_matches_its_command_form(&receipt, "`tools download --cache-only`");
+    receipt["data"].clone()
+}
+
+fn receipt_artifact_path(receipt: &Value, cache: &Path) -> PathBuf {
+    let path = PathBuf::from(
+        receipt["artifact"]["path"]
+            .as_str()
+            .expect("artifact path in receipt"),
+    );
+    assert!(path.is_absolute(), "{receipt}");
+    assert!(
+        path.canonicalize()
+            .expect("published artifact")
+            .starts_with(cache.canonicalize().expect("cache root")),
+        "{receipt}"
+    );
+    path
+}
+
+fn assert_pinned_download_failure(output: &std::process::Output, reason: Option<&str>) {
+    assert_eq!(output.status.code(), Some(3));
+    let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON failure envelope");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["command"], "tools download");
+    assert_eq!(envelope["error"]["code"], "runtime_failure");
+    let actual = envelope["error"].get("download_reason");
+    assert_eq!(actual, reason.map(Value::from).as_ref());
+    assert_matches_envelope(&envelope, "pinned download failure");
+}
+
+#[test]
+fn tools_download_cache_only_reports_proven_failure_reasons() {
+    let dir = temp_workspace();
+    let server_root = dir.path().join("server");
+    let cache = dir.path().join("cache");
+    let tag = "25.04";
+    let name = "YAxUnit-25.04.cfe";
+    let contents = b"pinned older YAxUnit CFE";
+    let digest = pinned_sha256(contents);
+    let (server, port) = FixtureServer::start(&server_root);
+    let command = || pinned_download_command(dir.path(), &cache, port, "yaxunit", tag, &digest);
+    let run = || command().output().expect("pinned download outcome");
+
+    assert_pinned_download_failure(&run(), Some("release_not_found"));
+    let redirected = command()
+        .env(
+            "V8TR_GITHUB_API_BASE_URL",
+            format!("http://127.0.0.1:{port}/redirect"),
+        )
+        .output()
+        .expect("redirected release lookup");
+    assert_pinned_download_failure(&redirected, Some("download_unavailable"));
+
+    write_pinned_release(
+        &server_root,
+        port,
+        "bia-technologies/yaxunit",
+        tag,
+        "Smoke-25.04.cfe",
+        1,
+        &digest,
+    );
+    assert_pinned_download_failure(&run(), Some("asset_not_found"));
+    write_pinned_release(
+        &server_root,
+        port,
+        "bia-technologies/yaxunit",
+        tag,
+        name,
+        2,
+        &digest,
+    );
+    assert_pinned_download_failure(&run(), Some("download_unavailable"));
+
+    let release_path = server_root
+        .join("repos/bia-technologies/yaxunit/releases/tags")
+        .join(tag);
+    let mut release: Value = serde_json::from_slice(&fs::read(&release_path).unwrap()).unwrap();
+    let mut asset = release["assets"][0].clone();
+    asset.as_object_mut().unwrap().remove("digest");
+    release["assets"] = json!([asset.clone(), asset.clone()]);
+    fs::write(&release_path, release.to_string()).unwrap();
+    assert_pinned_download_failure(&run(), None);
+    release["draft"] = json!(true);
+    release["assets"] = json!([asset]);
+    fs::write(&release_path, release.to_string()).unwrap();
+    assert_pinned_download_failure(&run(), None);
+    release["draft"] = json!(false);
+    fs::write(&release_path, release.to_string()).unwrap();
+
+    let asset_dir = server_root.join("assets");
+    fs::create_dir(&asset_dir).unwrap();
+    fs::write(asset_dir.join(name), b"wrong CFE").unwrap();
+    assert_pinned_download_failure(&run(), Some("checksum_mismatch"));
+    fs::write(asset_dir.join(name), contents).unwrap();
+    let downloaded = pinned_download_receipt(&run());
+    assert_eq!(downloaded["reused"], false);
+    drop(server);
+    let offline = pinned_download_command(
+        dir.path(),
+        &dir.path().join("offline"),
+        port,
+        "yaxunit",
+        tag,
+        &digest,
+    )
+    .output()
+    .expect("pinned download with no server");
+    assert_pinned_download_failure(&offline, Some("download_unavailable"));
+    let reused = pinned_download_receipt(&run());
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["artifact"], downloaded["artifact"]);
+
+    let cached = receipt_artifact_path(&reused, &cache);
+    fs::write(&cached, b"corrupted cached CFE").unwrap();
+    assert_pinned_download_failure(&run(), Some("checksum_mismatch"));
+    fs::remove_file(cached).unwrap();
+    assert_pinned_download_failure(&run(), None);
+}
+
+#[test]
+fn tools_download_cache_only_verifies_and_reuses_pinned_yaxunit_without_project() {
+    let dir = temp_workspace();
+    let project = dir.path().join("project");
+    let cache = dir.path().join("external cache");
+    let server_root = dir.path().join("server");
+    fs::create_dir_all(&project).expect("project directory");
+    fs::create_dir_all(server_root.join("assets")).expect("assets directory");
+    let config = project.join("v8project.yaml");
+    let local = project.join("v8project.local.yaml");
+    let malformed_yaml = b"not: [valid";
+    fs::write(&config, malformed_yaml).expect("malformed project YAML");
+    fs::write(&local, malformed_yaml).expect("malformed local YAML");
+
+    let tag = "25.12";
+    let asset_name = "YAxUnit-25.12.cfe";
+    let contents = b"pinned YAxUnit CFE";
+    let digest = pinned_sha256(contents);
+    fs::write(server_root.join("assets").join(asset_name), contents).expect("fixture CFE");
+    let (server, port) = FixtureServer::start(&server_root);
+    write_pinned_release(
+        &server_root,
+        port,
+        "bia-technologies/yaxunit",
+        tag,
+        asset_name,
+        334915768,
+        &digest,
+    );
+
+    let command = || pinned_download_command(&project, &cache, port, "yaxunit", tag, &digest);
+    let spawn = || {
+        command()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("start concurrent pinned YAxUnit download")
+    };
+    let [left, right] = [spawn(), spawn()].map(|child| {
+        pinned_download_receipt(&child.wait_with_output().expect("pinned YAxUnit download"))
+    });
+    let (first, concurrent) = if left["reused"].as_bool() == Some(false) {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(concurrent["reused"], true);
+    assert_eq!(concurrent["asset"], first["asset"]);
+    assert_eq!(concurrent["artifact"], first["artifact"]);
+    assert_eq!(first["tool"], "yaxunit");
+    assert_eq!(first["tag"], tag);
+    assert_eq!(
+        first["asset"],
+        json!({"id": 334915768, "name": asset_name, "sha256": digest}),
+    );
+    assert_eq!(first["artifact"]["sha256"], digest);
+    assert_eq!(first["reused"], false);
+    let artifact = receipt_artifact_path(&first, &cache);
+    assert_eq!(fs::read(&artifact).expect("pinned CFE"), contents);
+
+    drop(server);
+    let repeated = pinned_download_receipt(&command().output().expect("offline YAxUnit reuse"));
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["asset"], first["asset"]);
+    assert_eq!(repeated["artifact"], first["artifact"]);
+    assert_eq!(fs::read(config).expect("project YAML"), malformed_yaml);
+    assert_eq!(fs::read(local).expect("local YAML"), malformed_yaml);
+    assert_eq!(fs::read_dir(&project).expect("project contents").count(), 2);
+}
+
+#[test]
+fn tools_download_cache_only_verifies_vanessa_zip_before_extracting_and_reuses_its_epf() {
+    let dir = temp_workspace();
+    let cache = dir.path().join("external cache");
+    let server_root = dir.path().join("server");
+    let tag = "1.2.043.1";
+    let asset_name = "vanessa-automation-single.1.2.043.1.zip";
+    let zip_path = server_root.join("assets").join(asset_name);
+    let epf = b"pinned Vanessa EPF";
+    make_zip(
+        &zip_path,
+        &[
+            ("unrelated/readme.txt", "this file is not a cache artifact"),
+            (
+                "distribution/vanessa-automation-single.epf",
+                "pinned Vanessa EPF",
+            ),
+        ],
+    );
+    let zip_contents = fs::read(&zip_path).expect("fixture ZIP");
+    let zip_digest = pinned_sha256(&zip_contents);
+    let (server, port) = FixtureServer::start(&server_root);
+    write_pinned_release(
+        &server_root,
+        port,
+        "Pr-Mex/vanessa-automation-single",
+        tag,
+        asset_name,
+        352154683,
+        &zip_digest,
+    );
+
+    let run = |digest: &str| {
+        pinned_download_command(dir.path(), &cache, port, "vanessa", tag, digest)
+            .output()
+            .expect("pinned Vanessa download")
+    };
+    let first = pinned_download_receipt(&run(&zip_digest));
+    assert_eq!(first["tool"], "vanessa");
+    assert_eq!(first["tag"], tag);
+    assert_eq!(
+        first["asset"],
+        json!({"id": 352154683, "name": asset_name, "sha256": zip_digest}),
+    );
+    assert_eq!(first["artifact"]["sha256"], pinned_sha256(epf));
+    assert_eq!(first["reused"], false);
+    let artifact = receipt_artifact_path(&first, &cache);
+    assert_eq!(fs::read(&artifact).expect("pinned Vanessa EPF"), epf);
+
+    let other_digest = pinned_sha256(b"a different expected ZIP");
+    write_pinned_release(
+        &server_root,
+        port,
+        "Pr-Mex/vanessa-automation-single",
+        tag,
+        asset_name,
+        352154684,
+        &other_digest,
+    );
+    fs::write(&zip_path, b"corrupted transport payload that is not a ZIP").expect("bad payload");
+    let mismatch = run(&other_digest);
+    assert!(!mismatch.status.success());
+    let failure = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&mismatch.stdout),
+        String::from_utf8_lossy(&mismatch.stderr),
+    )
+    .to_ascii_lowercase();
+    assert!(
+        failure.contains("sha256") || failure.contains("sha-256"),
+        "digest must fail before opening the invalid ZIP: {failure}"
+    );
+
+    drop(server);
+    let repeated = pinned_download_receipt(&run(&zip_digest));
+    assert_eq!(repeated["reused"], true);
+    assert_eq!(repeated["asset"], first["asset"]);
+    assert_eq!(repeated["artifact"], first["artifact"]);
+    assert_eq!(fs::read(&artifact).expect("pinned EPF after bad pin"), epf);
+    assert!(
+        !run(&other_digest).status.success(),
+        "failed pin must not become an offline cache hit"
+    );
+
+    let cached_zip = walkdir::WalkDir::new(&cache)
+        .into_iter()
+        .map(|entry| entry.expect("cache entry"))
+        .filter(|entry| entry.file_type().is_file())
+        .find(|entry| fs::read(entry.path()).expect("cached file") == zip_contents)
+        .expect("the same pinned archive is retained for offline validation");
+    fs::write(cached_zip.path(), b"tampered Vanessa archive").expect("tampered archive");
+    assert!(
+        !run(&zip_digest).status.success(),
+        "an archive altered after download must never count as a verified cache hit"
+    );
+    fs::write(cached_zip.path(), zip_contents).expect("restore test archive");
+    fs::write(&artifact, b"tampered Vanessa EPF").expect("tampered EPF");
+    assert!(
+        !run(&zip_digest).status.success(),
+        "an EPF altered after extraction must never count as a verified cache hit"
+    );
+}
+
+#[test]
+fn tools_download_cache_only_rejects_missing_or_invalid_pin_before_creating_cache() {
+    let dir = temp_workspace();
+    let cache = dir.path().join("unused cache");
+    let (server, port) = FixtureServer::start(&dir.path().join("empty server"));
+    for pin_args in [
+        vec!["--tag", "25.12"],
+        vec![
+            "--sha256",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+        vec!["--tag", "25.12", "--sha256", "not-a-digest"],
+    ] {
+        let output = v8_runner_command()
+            .current_dir(dir.path())
+            .env_remove("V8TR_CONFIG")
+            .env(
+                "V8TR_GITHUB_API_BASE_URL",
+                format!("http://127.0.0.1:{port}"),
+            )
+            .arg("--workdir")
+            .arg(&cache)
+            .args([
+                "--json-message",
+                "tools",
+                "download",
+                "yaxunit",
+                "--cache-only",
+            ])
+            .args(&pin_args)
+            .output()
+            .expect("invalid pinned download");
+        assert!(!output.status.success(), "{pin_args:?}");
+        assert!(!cache.exists(), "{pin_args:?} created a cache");
+    }
+    assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn tools_download_cache_only_refuses_a_dangling_native_lock_symlink_before_network() {
+    let dir = temp_workspace();
+    let cache = dir.path().join("external cache");
+    let pinned_cache = cache.join("tools").join("pinned-v1");
+    fs::create_dir_all(&pinned_cache).expect("prepare cache");
+    let tag = "25.12";
+    let contents = b"pinned YAxUnit CFE";
+    let digest = pinned_sha256(contents);
+    let key = pinned_sha256(format!("yaxunit\0{tag}\0{digest}").as_bytes());
+    let native_lock = pinned_cache.join(format!("{key}.lock.system"));
+    let outside = dir.path().join("must-not-be-created");
+    std::os::unix::fs::symlink(&outside, &native_lock).expect("place dangling lock symlink");
+
+    let server_root = dir.path().join("server");
+    let assets = server_root.join("assets");
+    let asset_name = "YAxUnit-25.12.cfe";
+    fs::create_dir_all(&assets).expect("assets directory");
+    fs::write(assets.join(asset_name), contents).expect("fixture CFE");
+    let (server, port) = FixtureServer::start(&server_root);
+    write_pinned_release(
+        &server_root,
+        port,
+        "bia-technologies/yaxunit",
+        tag,
+        asset_name,
+        334915768,
+        &digest,
+    );
+
+    let output = pinned_download_command(dir.path(), &cache, port, "yaxunit", tag, &digest)
+        .output()
+        .expect("pinned download with a dangling native lock");
+    assert!(
+        !output.status.success(),
+        "cache must refuse the lock symlink: {}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+    assert_eq!(fs::read_link(&native_lock).expect("lock symlink"), outside);
+    assert_eq!(
+        fs::symlink_metadata(&outside)
+            .expect_err("external target must stay absent")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+    );
+}
+
 #[test]
 fn tools_download_follows_302_redirects() {
     let dir = temp_workspace();
@@ -810,7 +1500,7 @@ fn tools_download_follows_302_redirects() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(dir.path().join("build/tools/client_mcp.cfe").exists());
+    assert!(dir.path().join("work/tools/client_mcp.cfe").exists());
 }
 
 #[test]
@@ -845,7 +1535,7 @@ fn tools_download_artifacts_keeps_yaxunit_out_of_source_sets() {
     );
     let config = fs::read_to_string(&config_path).expect("config");
     assert!(!config.contains("name: tests"));
-    assert!(dir.path().join("build/tools/YAxUnit-25.12.cfe").exists());
+    assert!(dir.path().join("work/tools/YAxUnit-25.12.cfe").exists());
     assert!(!dir.path().join("v8project.local.yaml").exists());
 }
 
@@ -885,7 +1575,7 @@ fn tools_download_artifacts_handles_large_assets_without_pipe_deadlock() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        fs::metadata(dir.path().join("build/tools/YAxUnit-25.12.cfe"))
+        fs::metadata(dir.path().join("work/tools/YAxUnit-25.12.cfe"))
             .expect("large asset")
             .len(),
         8 * 1024 * 1024
@@ -967,7 +1657,7 @@ fn tools_download_artifacts_requires_designer_builder() {
 fn tools_download_force_refuses_to_replace_unmanaged_tool_file() {
     let dir = temp_workspace();
     let config_path = write_minimal_config(dir.path());
-    let user_file = dir.path().join("build/tools/vanessa-automation-single.epf");
+    let user_file = dir.path().join("work/tools/vanessa-automation-single.epf");
     fs::create_dir_all(user_file.parent().expect("tools parent")).expect("tools dir");
     fs::write(&user_file, "user epf").expect("user epf");
 
@@ -1086,4 +1776,43 @@ fn tools_download_sources_rejects_conflicting_tests_source_set() {
     );
     assert!(combined.contains("source-set 'tests' already exists"));
     assert!(!dir.path().join("tests").exists());
+}
+
+/// `client_mcp.cfe` регистрируется расширением-инструментом, а его ставит только
+/// Конфигуратор: без ключа `providers.push` агент из цепочки `push` при таком расширении
+/// выпадает, и скачивание артефакта проходит; ключ, назначивший агента, — отказ.
+#[test]
+fn tools_download_client_mcp_artifact_follows_the_push_chain_shaped_by_the_tool_extension() {
+    for (builder, accepted) in [("DEFAULT", true), ("AGENT", false)] {
+        let dir = temp_workspace();
+        let config_path = write_minimal_config_with_builder(dir.path(), builder);
+        let server_root = dir.path().join("server");
+        let (_server, port) = FixtureServer::start(&server_root);
+        write_http_fixture(&server_root, port);
+
+        let output = v8_runner_command()
+            .env(
+                "V8TR_GITHUB_API_BASE_URL",
+                format!("http://127.0.0.1:{port}"),
+            )
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "tools",
+                "download",
+                "client-mcp",
+            ])
+            .output()
+            .expect("run client-mcp command");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), accepted, "{builder}: {stdout}");
+        if !accepted {
+            assert!(
+                stdout.contains("needs the Designer as the push provider"),
+                "{builder}: {stdout}"
+            );
+        }
+    }
 }

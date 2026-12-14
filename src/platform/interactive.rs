@@ -9,8 +9,8 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::platform::process::{
-    ProcessExecutionPolicy, ProcessInterruption, ProcessInterruptionAction,
-    ProcessInterruptionReason, ProcessInterruptionSafety,
+    reaped_elsewhere, ProcessExecutionPolicy, ProcessInterruption, ProcessInterruptionReason,
+    ProcessInterruptionSafety,
 };
 use crate::platform::secrets::render_masked_command;
 
@@ -20,7 +20,6 @@ const EXECUTABLE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(10);
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROMPT_DRAIN_GRACE: Duration = Duration::from_millis(20);
 /// Сколько ждать статуса ведущего, который уже выходит, но ещё не подобран ядром.
-#[cfg(unix)]
 const EXITING_LEADER_GRACE: Duration = Duration::from_secs(1);
 const STREAM_BUFFER_SIZE: usize = 1024;
 
@@ -193,6 +192,11 @@ pub struct InteractiveProcessExecutor {
     prompt: Vec<u8>,
     poisoned: bool,
     terminated: bool,
+    /// Только для тестов: `waitpid` ещё не сообщил выход, хотя процесс уже вышел и потоки
+    /// закрыты. Столько ближайших опросов `try_wait_child` отвечают «жив», и тест сам задаёт
+    /// порядок «конец потоков раньше статуса», который в работе даёт окно выхода в ядре.
+    #[cfg(test)]
+    exit_unreported_polls: usize,
 }
 
 impl InteractiveProcessExecutor {
@@ -235,6 +239,8 @@ impl InteractiveProcessExecutor {
             prompt: request.prompt,
             poisoned: false,
             terminated: false,
+            #[cfg(test)]
+            exit_unreported_polls: 0,
         };
 
         if executor.prompt.is_empty() {
@@ -329,6 +335,19 @@ impl InteractiveProcessExecutor {
         timeout: Duration,
         policy: &ProcessExecutionPolicy,
     ) -> Result<InteractiveCommandExecution, InteractiveProcessError> {
+        self.execute_with_policy_delivering(command, timeout, policy, || {})
+    }
+
+    /// Как `execute_with_policy`, но `delivered` вызывается, как только команда доставлена в
+    /// процесс, — после отметки работы в `policy.work`. Так общая сессия EDT узнаёт доставку
+    /// запроса, исполняя его под классом шага.
+    pub(in crate::platform) fn execute_with_policy_delivering(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+        policy: &ProcessExecutionPolicy,
+        delivered: impl FnOnce(),
+    ) -> Result<InteractiveCommandExecution, InteractiveProcessError> {
         if self.poisoned {
             return Err(InteractiveProcessError::Poisoned);
         }
@@ -356,6 +375,7 @@ impl InteractiveProcessExecutor {
         if let Some(work) = &policy.work {
             work.mark_work_given();
         }
+        delivered();
 
         self.wait_for_prompt_with_policy(
             WaitMode::Command {
@@ -531,10 +551,7 @@ impl InteractiveProcessExecutor {
                 let output = self.finish_prompt_wait(&mut stdout, &mut stderr)?;
                 return Ok(InteractiveCommandExecution {
                     output,
-                    interruption: observed_interruption.map(|reason| ProcessInterruption {
-                        reason,
-                        action: ProcessInterruptionAction::Deferred,
-                    }),
+                    interruption: observed_interruption.map(ProcessInterruption::deferred),
                 });
             }
 
@@ -670,8 +687,8 @@ impl InteractiveProcessExecutor {
     }
 
     /// Оба потока закрыты. Процесс либо уже выходит — трубы доходят до конца файла раньше,
-    /// чем `waitpid` сообщит выход, — либо живёт без них. Его снимают и подбирают; ответ
-    /// несёт код выхода, если процесс вышел сам.
+    /// чем `waitpid` сообщит выход, — либо живёт без них. Его подбирают, а не вышедшего сам
+    /// снимают; ответ несёт код выхода, если процесс вышел сам.
     fn on_streams_closed(
         &mut self,
         stdout: &mut Vec<u8>,
@@ -701,14 +718,26 @@ impl InteractiveProcessExecutor {
         }
     }
 
-    /// На Windows снятие само ставит код выхода, поэтому сначала смотрят, не вышел ли
-    /// процесс сам; снятый отвечает `-1`.
+    /// На Windows снятие само ставит код выхода, поэтому снимать сразу нельзя: потоки
+    /// закрываются в выходе раньше, чем выход становится виден. Сначала недолго ждут, не
+    /// выйдет ли процесс сам, и берут его код; снятый по истечении ожидания отвечает `-1`.
     #[cfg(not(unix))]
     fn reap_after_streams_closed(&mut self) -> i32 {
-        if let Ok(Some(status)) = self.try_wait_child() {
-            self.stdin = None;
-            self.terminated = true;
-            return status.code().unwrap_or(-1);
+        let deadline = Instant::now() + EXITING_LEADER_GRACE;
+        loop {
+            match self.try_wait_child() {
+                Ok(Some(status)) => {
+                    self.stdin = None;
+                    self.terminated = true;
+                    return status.code().unwrap_or(-1);
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(IO_POLL_INTERVAL),
+                Ok(None) => break,
+                Err(error) => {
+                    warn!(error = %error, "interactive process with closed streams was not observed");
+                    break;
+                }
+            }
         }
         if let Err(error) = self.kill_internal() {
             warn!(error = %error, "interactive process with closed streams was not taken down");
@@ -723,6 +752,11 @@ impl InteractiveProcessExecutor {
         let Some(child) = self.child.as_mut() else {
             return Ok(Some(exit_status_unavailable()));
         };
+        #[cfg(test)]
+        if self.exit_unreported_polls > 0 {
+            self.exit_unreported_polls -= 1;
+            return Ok(None);
+        }
         let status = child.try_wait();
         // Подобранный процесс уходит из исполнителя, и подобранный кем-то другим (`ECHILD`)
         // тоже: сигналить по его номеру больше нельзя. При прочих ошибках ручка остаётся,
@@ -771,7 +805,11 @@ impl InteractiveProcessExecutor {
             match self.events.recv_timeout(remaining.min(IO_POLL_INTERVAL)) {
                 Ok(event) => self.apply_event(event, stdout, stderr)?,
                 Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => break,
+                // Оба потока закрылись сразу после подсказки: процесс выходит, даже если
+                // `waitpid` этого ещё не показал. Ответ — его исход, а не готовая подсказка.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.on_streams_closed(stdout, stderr));
+                }
             }
         }
 
@@ -978,22 +1016,27 @@ fn spawn_command(
     rendered_command: &str,
 ) -> Result<Child, InteractiveProcessError> {
     spawn_with_executable_busy_retry(rendered_command, || {
-        let mut command = build_command(request);
+        let mut command = build_command(request)?;
         command.spawn()
     })
 }
 
-fn build_command(request: &InteractiveProcessRequest) -> Command {
+/// Аргументы и рабочий каталог уходят без приставки `\\?\`
+/// (`INV.PLATFORM.A-PROCESS-ARGUMENT-NAMES-A-PATH-WITHOUT-THE-VERBATIM-PREFIX`); путь, который без
+/// неё не выразить, — отказ до запуска.
+fn build_command(request: &InteractiveProcessRequest) -> std::io::Result<Command> {
+    let line = crate::support::path::child_line(&request.args, request.workdir.as_deref())
+        .map_err(|refused| std::io::Error::new(std::io::ErrorKind::InvalidInput, refused))?;
     let mut command = Command::new(&request.program);
-    command.args(&request.args);
+    command.args(line.args.iter().map(AsRef::<str>::as_ref));
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    if let Some(workdir) = &request.workdir {
+    if let Some(workdir) = &line.workdir {
         command.current_dir(workdir);
     }
     configure_process_group(&mut command);
-    command
+    Ok(command)
 }
 
 fn is_executable_busy(error: &std::io::Error) -> bool {
@@ -1056,21 +1099,13 @@ fn configure_process_group(command: &mut Command) {
     }
 }
 
-#[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command) {}
-
-/// `ECHILD`: процесс подобрал кто-то другой, и его номер уже не наш.
-fn reaped_elsewhere(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::ECHILD)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
+#[cfg(windows)]
+fn configure_process_group(command: &mut Command) {
+    crate::platform::process::outside_the_runner_process_group(command);
 }
+
+#[cfg(not(any(unix, windows)))]
+fn configure_process_group(_command: &mut Command) {}
 
 /// Снимает группу неподобранного процесса. `ESRCH` значит, что группы уже нет. `EPERM`
 /// macOS отвечает, когда сигнал в группе принять некому: ведущий уже выходит или стал
@@ -1127,6 +1162,8 @@ mod tests {
         spawn_with_executable_busy_retry, InteractiveCommandOutput, InteractiveProcessError,
         InteractiveProcessExecutor, InteractiveProcessRequest, ShutdownOutcome,
     };
+    #[cfg(unix)]
+    use crate::support::machine::is_process_alive;
     use std::fs;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -1135,6 +1172,34 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    /// Интерактивный процесс получает путь без приставки `\\?\`, а путь тома без буквы до запуска
+    /// не доходит (`INV.PLATFORM.A-PROCESS-ARGUMENT-NAMES-A-PATH-WITHOUT-THE-VERBATIM-PREFIX`).
+    #[cfg(windows)]
+    #[test]
+    fn an_interactive_process_receives_paths_without_the_verbatim_prefix() {
+        let mut request = InteractiveProcessRequest::new("1cedtcli.exe".into());
+        request.args = vec![
+            "-data".to_owned(),
+            r"\\?\E:\workspace".to_owned(),
+            r"--path=\\?\UNC\srv\share\x".to_owned(),
+        ];
+        request.workdir = Some(r"\\?\C:\Windows".into());
+        let command = super::build_command(&request).expect("expressible");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-data", r"E:\workspace", r"--path=\\srv\share\x"]);
+        assert_eq!(command.get_current_dir(), Some(Path::new(r"C:\Windows")));
+
+        request.args = vec![r"\\?\Volume{0b2c1f4e-1111-2222-3333-444455556666}\ws".to_owned()];
+        let refused = super::build_command(&request)
+            .err()
+            .expect("a volume path is refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(refused.to_string().contains("Volume{"), "{refused}");
+    }
 
     const TEST_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
     const TEST_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1269,9 +1334,12 @@ mod tests {
         write_script(path, "sleep 2\nprintf '1C:EDT>'\n");
     }
 
+    /// Выход сразу после подсказки. Наследника, который держал бы потоки, нет, и сама
+    /// оболочка их не закрывает: конец потоков наступает в её выходе, и ответ не зависит от
+    /// того, успел ли `waitpid` этот выход показать.
     #[cfg(unix)]
     fn prompt_then_exit_startup_script(path: &Path) {
-        write_script(path, "printf '1C:EDT>\\n'\nsleep 1 &\nexit 0\n");
+        write_script(path, "printf '1C:EDT>\\n'; exit 0\n");
     }
 
     #[cfg(unix)]
@@ -1338,18 +1406,6 @@ mod tests {
 
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(matches!(err, InteractiveProcessError::SpawnFailed { .. }));
-    }
-
-    /// Жив ли процесс — по нулевому сигналу: он отвечает и за зомби, так что «не жив» значит
-    /// «подобран». Отказ в правах — тоже живой процесс.
-    #[cfg(unix)]
-    fn is_process_alive(pid: u32) -> bool {
-        let pid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
-        // SAFETY: нулевой сигнал ничего не посылает, `kill` лишь проверяет процесс.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     #[cfg(unix)]
@@ -1503,6 +1559,155 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(executor.pid(), None, "the leader is reaped");
+    }
+
+    /// Гонка #277 по шагам ожидания, без нагрузки. Процесс уже вышел с кодом 5 и потоки
+    /// закрыты, а `waitpid` его выхода ещё не сообщил: каждый опрос цикла видит «жив», и
+    /// цикл узнаёт о конце потоков раньше, чем о выходе. Под нагрузкой это окно даёт ядро
+    /// (трубы закрываются в выходе раньше, чем выход становится виден родителю); здесь его
+    /// держит тест. Ответ обязан нести настоящий код, а не выдуманный `-1`.
+    #[cfg(unix)]
+    fn assert_streams_closed_before_exit_report_keep_the_code(
+        wait: impl FnOnce(&mut InteractiveProcessExecutor) -> InteractiveProcessError,
+    ) {
+        let dir = tempdir().expect("tempdir");
+        let mut executor = executor_with_an_exited_leader(dir.path());
+        executor.exit_unreported_polls = usize::MAX;
+
+        let err = wait(&mut executor);
+        assert!(
+            matches!(
+                err,
+                InteractiveProcessError::ProcessExited { exit_code: 5, .. }
+            ),
+            "the exit code was lost: {err:?}"
+        );
+        assert_eq!(executor.pid(), None, "the leader is reaped");
+    }
+
+    /// Ожидание подсказки при запуске — путь, на котором #277 видел `-1` у `/usr/bin/false`.
+    #[cfg(unix)]
+    #[test]
+    fn startup_wait_keeps_the_exit_code_when_streams_close_before_the_exit_is_reported() {
+        assert_streams_closed_before_exit_report_keep_the_code(|executor| {
+            executor
+                .wait_for_prompt(super::WaitMode::Startup, TEST_COMMAND_TIMEOUT)
+                .expect_err("the process has exited")
+        });
+    }
+
+    /// Ожидание ответа команды под политикой: тот же порядок событий в его цикле.
+    #[cfg(unix)]
+    #[test]
+    fn command_wait_keeps_the_exit_code_when_streams_close_before_the_exit_is_reported() {
+        assert_streams_closed_before_exit_report_keep_the_code(|executor| {
+            executor
+                .wait_for_prompt_with_policy(
+                    super::WaitMode::Command {
+                        command: "pid".to_owned(),
+                    },
+                    TEST_COMMAND_TIMEOUT,
+                    &super::ProcessExecutionPolicy::default(),
+                )
+                .expect_err("the process has exited")
+        });
+    }
+
+    /// Процесс вышел сразу после подсказки: оба потока закрыты, а `waitpid` выхода ещё не
+    /// сообщил. Ожидание после подсказки отвечает исходом процесса, а не готовностью.
+    #[cfg(unix)]
+    #[test]
+    fn prompt_wait_reports_an_exit_right_after_the_prompt_before_waitpid_does() {
+        let dir = tempdir().expect("tempdir");
+        let mut executor = executor_with_an_exited_leader(dir.path());
+        executor.exit_unreported_polls = usize::MAX;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        // Конец обоих потоков уже дошёл до исполнителя: процесс вышел, читатели закончили.
+        while let Ok(event) = executor.events.recv() {
+            executor
+                .apply_event(event, &mut stdout, &mut stderr)
+                .expect("event");
+        }
+
+        let err = executor
+            .finish_prompt_wait(&mut stdout, &mut stderr)
+            .expect_err("the process has exited");
+        assert!(
+            matches!(
+                err,
+                InteractiveProcessError::ProcessExited { exit_code: 5, .. }
+            ),
+            "the exit was reported as a ready prompt or lost its code: {err:?}"
+        );
+        assert_eq!(executor.pid(), None, "the leader is reaped");
+    }
+
+    /// Имя Windows-теста ниже: он запускает сам себя помощником.
+    #[cfg(windows)]
+    const CLOSED_STREAMS_WINDOWS_TEST: &str =
+        "platform::interactive::tests::closed_streams_on_windows_answer_with_the_exit_code_seen_after_them";
+    /// Второй фильтр запуска помощника: ни одному тесту не соответствует и отличает
+    /// помощника от обычного прогона.
+    #[cfg(windows)]
+    const EXIT_ON_EOF_HELPER_ARG: &str = "v8-runner-interactive-exit-on-eof-helper";
+
+    /// На Windows снятие само ставит код выхода. Потоки закрылись, а выход процесса ещё не
+    /// виден: первый опрос отвечает «жив». Исполнитель не снимает процесс сразу, а дожидается
+    /// его выхода, и ответ несёт настоящий код, а не `-1` снятого.
+    #[cfg(windows)]
+    #[test]
+    fn closed_streams_on_windows_answer_with_the_exit_code_seen_after_them() {
+        if std::env::args().any(|arg| arg == EXIT_ON_EOF_HELPER_ARG) {
+            use std::io::{Read, Write};
+
+            // Подсказка узнаётся только с начала строки, а тестовый раннер уже напечатал
+            // «test … ... » без перевода строки.
+            let mut out = std::io::stdout();
+            out.write_all(b"\n1C:EDT>")
+                .and_then(|()| out.flush())
+                .expect("write the prompt");
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            std::process::exit(5);
+        }
+
+        let helper = std::env::current_exe().expect("current unit-test executable");
+        let mut executor = InteractiveProcessExecutor::spawn(
+            InteractiveProcessRequest::new(helper).with_args([
+                "--exact",
+                CLOSED_STREAMS_WINDOWS_TEST,
+                EXIT_ON_EOF_HELPER_ARG,
+                "--nocapture",
+                "--test-threads=1",
+            ]),
+            TEST_STARTUP_TIMEOUT,
+        )
+        .expect("spawn helper");
+        executor.stdin = None;
+        let child = executor.child.as_mut().expect("unreaped leader");
+        let deadline = std::time::Instant::now() + TEST_PROCESS_EXIT_TIMEOUT;
+        // `try_wait` на Windows процесс не забирает: ручка остаётся у исполнителя.
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        executor.exit_unreported_polls = 1;
+
+        let err = executor.on_streams_closed(&mut Vec::new(), &mut Vec::new());
+        assert!(
+            matches!(
+                err,
+                InteractiveProcessError::ProcessExited { exit_code: 5, .. }
+            ),
+            "the exit code was lost: {err:?}"
+        );
+        assert_eq!(
+            executor.pid(),
+            None,
+            "the leader is taken out of the executor"
+        );
     }
 
     /// Подобранный процесс исполнитель больше не держит: его номер свободен, и сигнал группе

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use support::{
-    temp_workspace, v8_runner_binary, v8_runner_command, wait_for_log_contains,
-    wait_until_async_condition, write_shell_script as write_script,
+    hold_workspace_lock, temp_workspace, v8_runner_binary, v8_runner_command,
+    wait_for_log_contains, wait_until_async_condition, write_shell_script as write_script,
 };
 
 const ACCEPT_BOTH: &str = "application/json, text/event-stream";
@@ -145,14 +145,15 @@ fn write_http_designer_config(
     idle_ttl_secs: u64,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: {}\n    max_sessions: {}\n    idle_ttl_secs: {}\n    allowed_hosts:\n      - runner.test\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}infobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: {}\n    max_sessions: {}\n    idle_ttl_secs: {}\n    allowed_hosts:\n      - runner.test\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         bind_address,
         stateful_sessions,
         max_sessions,
         idle_ttl_secs,
         platform_path.display(),
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(path, config).expect("designer config");
 }
 
@@ -167,7 +168,7 @@ fn write_http_ibcmd_config_with_infobase(
     infobase_yaml: &str,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n{}source-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: {}\n    idle_ttl_secs: {}\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n{}source-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: {}\n    idle_ttl_secs: {}\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         infobase_yaml,
         bind_address,
@@ -188,7 +189,7 @@ fn write_ibcmd_script(path: &Path, calls_log: &Path, fail_pattern: Option<&str>)
         })
         .unwrap_or_default();
     let body = format!(
-        "args=\"$*\"\nprintf '%s\\n' \"$args\" >> '{}'\n{}\nmkdir -p \"$(printf '%s' \"$args\" | awk '{{print $NF}}')\"\nexit 0",
+        "args=\"$*\"\nprintf '%s\\n' \"$args\" >> '{}'\ncase \" $args \" in *\" generation-id \"*) exit 0;; esac\n{}\nmkdir -p \"$(printf '%s' \"$args\" | awk '{{print $NF}}')\"\nexit 0",
         calls_log.display(),
         fail_branch
     );
@@ -251,7 +252,7 @@ fn write_http_edt_config(
         AutoStart::On => "    auto-start: true\n",
     };
     let config = format!(
-        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main-edt\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: 4\n    idle_ttl_secs: 900\n  execution:\n    max_concurrent_calls: 1\ntools:\n  edt_cli:\n    path: '{}'\n    interactive-mode: true\n{}    command_timeout_ms: {}\n",
+        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main-edt\nmcp:\n  http:\n    bind_address: {}\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: 4\n    idle_ttl_secs: 900\n  execution:\n    max_concurrent_calls: 1\ntools:\n  edt_cli:\n    path: '{}'\n    interactive-mode: true\n{}    command_timeout_ms: {}\n",
         work_path.display(),
         bind_address,
         edt_path.display(),
@@ -313,7 +314,7 @@ fn setup_http_ibcmd_dump_project(
         fail_pattern,
         max_sessions,
         idle_ttl_secs,
-        "  connection: 'File=/tmp/ib'\n",
+        "  connection: 'File=ib'\n",
     )
 }
 
@@ -334,6 +335,8 @@ fn setup_http_ibcmd_dump_project_with_infobase(
     fs::create_dir_all(base_path.join("main")).expect("main");
     fs::create_dir_all(&work_path).expect("work");
     fs::write(base_path.join("main").join("old.txt"), "old").expect("old");
+    // Каталог вне системы контроля версий с файлами выгрузка не трогает без согласия.
+    support::commit_sources(&base_path);
     write_ibcmd_script(&ibcmd_path, &calls_log, fail_pattern);
     write_http_ibcmd_config_with_infobase(
         &config_path,
@@ -402,6 +405,11 @@ struct HttpServerProcess {
 
 impl HttpServerProcess {
     async fn spawn(config_path: &Path, url: &str) -> Self {
+        Self::spawn_with(config_path, url, &[]).await
+    }
+
+    /// Сервер с дополнительными глобальными ключами (`--infobase`, `--workdir`).
+    async fn spawn_with(config_path: &Path, url: &str, global_keys: &[&str]) -> Self {
         let authority = url
             .strip_prefix("http://")
             .expect("http url")
@@ -418,6 +426,7 @@ impl HttpServerProcess {
         let mut child = tokio::process::Command::new(v8_runner_binary())
             .arg("--config")
             .arg(config_path)
+            .args(global_keys)
             .arg("mcp")
             .arg("serve")
             .arg("http")
@@ -713,6 +722,7 @@ async fn mcp_http_initialize_reuses_session_and_lists_tools() {
         names,
         vec![
             "build_project",
+            "check_infobase",
             "check_syntax_designer_config",
             "check_syntax_designer_modules",
             "check_syntax_edt",
@@ -726,20 +736,46 @@ async fn mcp_http_initialize_reuses_session_and_lists_tools() {
     server.shutdown().await;
 }
 
+/// Сервер по HTTP запущен с `--infobase`: совет отказа сторожа называет команду строки с
+/// конфигом абсолютным путём и той же базой и оговаривает, что выполнять её там, где
+/// работает сервер, — клиент HTTP может сидеть на другой машине.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_http_dump_config_full_ibcmd_server_contract_passes_dbms_and_infobase_credentials() {
-    let (_dir, config_path, url, calls_log) = setup_http_ibcmd_dump_project_with_infobase(
-        None,
-        4,
-        900,
-        "  connection: 'Srvr=server;Ref=main'\n  user: Admin\n  password: secret\n  dbms:\n    kind: PostgreSQL\n    server: localhost\n    name: maindb\n    user: postgres\n    password: pg-secret\n",
-    );
-    let mut server = HttpServerProcess::spawn(&config_path, &url).await;
+async fn mcp_http_refusal_advises_the_command_line_of_the_server_target() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    let (dir, config_path, url, _calls_log) = setup_http_ibcmd_dump_project(None, 4, 900);
+    fs::write(
+        config_path.with_file_name("v8project.local.yaml"),
+        format!("infobases:\n  staging:\n    connection: 'File={tmp}/staging-ib'\n"),
+    )
+    .expect("local config");
+    let project = dir.path().join("project");
+    for args in [
+        &["init", "-q", "-b", "main", "."][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "-A"],
+        // Каталог набора уже зафиксирован заготовкой проекта.
+        &["commit", "-q", "--allow-empty", "-m", "committed sources"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+    fs::write(project.join("main").join("hand-written.xml"), "mine\n").expect("hand-written");
+
+    let mut server =
+        HttpServerProcess::spawn_with(&config_path, &url, &["--infobase", "staging"]).await;
     let client = reqwest::Client::builder()
         .timeout(HTTP_CLIENT_TIMEOUT)
         .build()
         .expect("http client");
-
     let (session_id, _) = initialize_session(&client, &url).await;
     send_initialized(&client, &url, &session_id).await;
 
@@ -749,18 +785,21 @@ async fn mcp_http_dump_config_full_ibcmd_server_contract_passes_dbms_and_infobas
         &session_id,
         "dump_config",
         json!({ "mode": "FULL" }),
-        29,
+        31,
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let payload = extract_sse_json(&response.text().await.expect("dump body"));
     let structured = &payload["result"]["structuredContent"];
-    assert_envelope_success(structured, "pull");
-    assert_eq!(structured["data"]["ok"], true);
-    let calls = fs::read_to_string(calls_log).expect("ibcmd calls");
-    assert!(calls.contains("--dbms PostgreSQL --database-server localhost --database-name maindb"));
-    assert!(calls.contains("--user Admin --password secret"));
-    assert!(calls.contains("--database-user postgres --database-password pg-secret"));
+    assert_envelope_business_failure(structured, "pull");
+    let message = structured["error"]["message"].as_str().expect("message");
+    let config = fs::canonicalize(&config_path).expect("canonical config");
+    let expected = format!(
+        "`v8-runner --config {} --infobase staging pull main --force` from the command line on the machine where the MCP server runs",
+        config.display()
+    );
+    assert!(message.contains(&expected), "{expected}\n{message}");
+    assert!(project.join("main").join("hand-written.xml").is_file());
 
     server.shutdown().await;
 }
@@ -825,21 +864,24 @@ async fn mcp_http_dump_config_partial_ibcmd_returns_degraded_success() {
     let structured = &payload["result"]["structuredContent"];
     assert_envelope_success(structured, "pull");
     assert_eq!(structured["data"]["ok"], true);
-    assert_eq!(structured["data"]["mode"], "PARTIAL");
+    assert_eq!(structured["data"]["requested_mode"], "PARTIAL");
+    // Без копии описи раннера выборка `ibcmd` идёт полной выгрузкой (#646).
+    assert_eq!(structured["data"]["mode"], "FULL");
     assert!(structured["data"]["message"]
         .as_str()
         .expect("message")
         .contains("IBCMD does not support object-scoped partial dump"));
     assert!(fs::read_to_string(calls_log)
         .expect("ibcmd calls")
-        .contains("--sync"));
+        .contains("--force"));
 
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_http_dump_config_partial_ibcmd_preserves_partial_mode_on_failure() {
-    let (_dir, config_path, url, calls_log) = setup_http_ibcmd_dump_project(Some("--sync"), 4, 900);
+    let (_dir, config_path, url, calls_log) =
+        setup_http_ibcmd_dump_project(Some("--force"), 4, 900);
     let mut server = HttpServerProcess::spawn(&config_path, &url).await;
     let client = reqwest::Client::builder()
         .timeout(HTTP_CLIENT_TIMEOUT)
@@ -876,7 +918,53 @@ async fn mcp_http_dump_config_partial_ibcmd_preserves_partial_mode_on_failure() 
         .contains("dump failed for source-set 'main' with exit code 17"));
     assert!(fs::read_to_string(calls_log)
         .expect("ibcmd calls")
-        .contains("--sync"));
+        .contains("--force"));
+
+    server.shutdown().await;
+}
+
+/// Занятый `workPath` отказывает инструменту по HTTP так же, как по stdio: MCP сводит
+/// `workspace_busy` командной строки к `runtime_failure` рода `runtime`, и до платформы
+/// вызов не доходит.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_http_dump_config_refuses_a_busy_workspace() {
+    let (dir, config_path, url, calls_log) = setup_http_ibcmd_dump_project(None, 4, 900);
+    hold_workspace_lock(&dir.path().join("work"));
+    let mut server = HttpServerProcess::spawn(&config_path, &url).await;
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_CLIENT_TIMEOUT)
+        .build()
+        .expect("http client");
+
+    let (session_id, _) = initialize_session(&client, &url).await;
+    send_initialized(&client, &url, &session_id).await;
+
+    let response = call_tool(
+        &client,
+        &url,
+        &session_id,
+        "dump_config",
+        json!({ "mode": "FULL" }),
+        32,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let payload = extract_sse_json(&response.text().await.expect("busy dump body"));
+    assert_eq!(payload["result"]["isError"], true, "{payload}");
+    let structured = &payload["result"]["structuredContent"];
+    assert_envelope_business_failure(structured, "pull");
+    assert_eq!(
+        structured["error"]["code"], "runtime_failure",
+        "{structured}"
+    );
+    assert_eq!(structured["error"]["kind"], "runtime", "{structured}");
+    assert!(
+        structured["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot start pull")),
+        "{structured}"
+    );
+    assert!(!calls_log.exists(), "ibcmd must not run on a busy workPath");
 
     server.shutdown().await;
 }

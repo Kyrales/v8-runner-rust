@@ -62,6 +62,53 @@ const TEXT_PREDICATES: &[&str] = &[
 /// separated what was left — the labels below — from verdicts.
 const PROSE_DEBT: &[(&str, &str)] = &[];
 
+/// Exact authentication dialogue markers for ibcmd session list/terminate. They gate
+/// credential input and frame the structured output after exit, leaving the verdict
+/// to the exit code and output structure. See INV.PLATFORM.PROSE-DEBT-ONLY-SHRINKS.
+const IBCMD_SESSION_INPUT_MARKERS: &[(&str, &str)] = &[
+    (
+        "src/platform/ibsrv.rs",
+        "Authentication in the infobase is required to perform the operation",
+    ),
+    (
+        "src/platform/ibsrv.rs",
+        "Для выполнения операции требуется аутентификация в информационной базе",
+    ),
+    ("src/platform/ibsrv.rs", "User: Password:"),
+    ("src/platform/ibsrv.rs", "Имя пользователя: Пароль:"),
+];
+
+/// Measured refusal signatures in the private /Out of an unsuccessful CLI infobase check.
+const INFOBASE_CHECK_OUT_SIGNATURES: &[(&str, &str)] = &[
+    ("src/use_cases/infobase_check.rs", "компьютер:"),
+    ("src/use_cases/infobase_check.rs", "пользователь:"),
+    ("src/use_cases/infobase_check.rs", "сеанс:"),
+    ("src/use_cases/infobase_check.rs", "начат:"),
+    ("src/use_cases/infobase_check.rs", "приложение:"),
+    (
+        "src/use_cases/infobase_check.rs",
+        "Пользователь ИБ не идентифицирован",
+    ),
+    (
+        "src/use_cases/infobase_check.rs",
+        "Ошибка блокировки информационной базы для конфигурирования.",
+    ),
+    (
+        "src/use_cases/infobase_check.rs",
+        "Возможно, информационная база уже открыта Конфигуратором.",
+    ),
+    (
+        "src/use_cases/infobase_check.rs",
+        "С этой информационной базой уже работает конфигуратор:",
+    ),
+];
+
+/// Measured signature in the fresh /Out of an unsuccessful creation from DT.
+const FILE_DT_CREATE_OUT_SIGNATURES: &[(&str, &str)] = &[(
+    "src/platform/designer.rs",
+    "Не найдена лицензия. Не обнаружен ключ защиты программы или полученная программная лицензия!",
+)];
+
 /// Prose that labels text the runner passes through, and never decides what it does.
 ///
 /// The distinction is DEC.2026-09-12.A-LABEL-MAY-ONLY-MAKE-A-VERDICT-STRICTER's, and it is narrow. A label is admitted only where all three
@@ -79,6 +126,16 @@ const LABELS_NOT_VERDICTS: &[(&str, &str)] = &[
     // read at all (0 clean, 101 issues found, anything else tool failed; an expected-but-unread
     // log turns clean into tool failed) — never the prose. These markers decide whether a line is
     // a finding and how severe it reads, and an unrecognised severity is an error.
+    ("src/parsers/designer_validation.rs", "No errors found"),
+    (
+        "src/parsers/designer_validation.rs",
+        "Не обнаружено ссылок на функцию:",
+    ),
+    (
+        "src/parsers/designer_validation.rs",
+        "Отсутствует обработчик:",
+    ),
+    ("src/parsers/designer_validation.rs", "Пустой обработчик:"),
     ("src/parsers/designer_validation.rs", "неразрешим"),
     ("src/parsers/designer_validation.rs", "ошиб"),
     ("src/parsers/designer_validation.rs", "ошибок не обнаружено"),
@@ -96,6 +153,25 @@ const LABELS_NOT_VERDICTS: &[(&str, &str)] = &[
     ("src/parsers/edt_validation.rs", "триви"),
     // Vanessa Automation log: lines are extracted into the report, and nothing reads them back.
     ("src/parsers/vanessa_log.rs", "ошибк"),
+    // The list of sessions in a refusal of the database update (#211, #613). Whether sessions
+    // hold the infobase is decided by state — the agent's `error-type`, the locks on the files of
+    // a file infobase and the server's own session list — and never by these words; they only
+    // name the sessions in `error.sessions.list`, and a line they do not recognise drops the
+    // whole list to `null`.
+    ("src/platform/session_list.rs", "Existing sessions:"),
+    ("src/platform/session_list.rs", "session started"),
+    ("src/platform/session_list.rs", "Активны сеансы:"),
+    ("src/platform/session_list.rs", "База данных заблокирована:"),
+    ("src/platform/session_list.rs", "по причине:"),
+    (
+        "src/platform/session_list.rs",
+        "Активные сеансы и соединения:",
+    ),
+    ("src/platform/session_list.rs", "компьютер"),
+    ("src/platform/session_list.rs", "начат"),
+    ("src/platform/session_list.rs", "приложение"),
+    ("src/platform/session_list.rs", "сеанс"),
+    ("src/platform/session_list.rs", "сеанс начат"),
     // One EDT line dropped from captured output so it does not read as a finding.
     (
         "src/platform/edt.rs",
@@ -105,8 +181,8 @@ const LABELS_NOT_VERDICTS: &[(&str, &str)] = &[
 
 /// Sites where the literal is ours by construction, so no tool can reword it.
 ///
-/// These are the headers the runner itself writes into generated project configuration and then
-/// looks for to avoid writing them twice. Keep this list short and argued: it is the guard's
+/// Both are the header the runner itself writes into a generated `v8project.yaml` and then
+/// looks for to avoid writing it twice. Keep this list short and argued: it is the guard's
 /// blind spot, not an escape hatch.
 const NOT_TOOL_OUTPUT: &[(&str, &str)] = &[
     (
@@ -117,7 +193,6 @@ const NOT_TOOL_OUTPUT: &[(&str, &str)] = &[
         "src/use_cases/tools_download.rs",
         "# yaml-language-server: $schema=",
     ),
-    ("src/use_cases/tools_download.rs", "# yaml-language-server:"),
 ];
 
 fn repo_root() -> &'static Path {
@@ -175,6 +250,11 @@ impl DecisionLiterals {
                     self.record_pattern(case);
                 }
             }
+            Pat::Slice(pattern) => {
+                for element in &pattern.elems {
+                    self.record_pattern(element);
+                }
+            }
             Pat::Tuple(pattern) => {
                 for element in &pattern.elems {
                     self.record_pattern(element);
@@ -186,6 +266,11 @@ impl DecisionLiterals {
                 for element in &pattern.elems {
                     self.record_pattern(element);
                 }
+            }
+            // Unqualified constants parse as identifiers in patterns. Resolution below
+            // only retains names that match a prose constant in this file.
+            Pat::Ident(pattern) => {
+                self.constant_decisions.insert(pattern.ident.to_string());
             }
             // A constant in a pattern position decides exactly like a literal would.
             Pat::Path(pattern) => {
@@ -349,6 +434,9 @@ fn tool_prose_never_decides_and_the_declared_debt_only_shrinks() {
     let found = prose_decisions();
     let declared = PROSE_DEBT
         .iter()
+        .chain(IBCMD_SESSION_INPUT_MARKERS)
+        .chain(INFOBASE_CHECK_OUT_SIGNATURES)
+        .chain(FILE_DT_CREATE_OUT_SIGNATURES)
         .map(|(file, literal)| ((*file).to_owned(), (*literal).to_owned()))
         .collect::<BTreeSet<_>>();
 
@@ -364,8 +452,7 @@ fn tool_prose_never_decides_and_the_declared_debt_only_shrinks() {
     );
     assert!(
         stale.is_empty(),
-        "PROSE_DEBT names sites that no longer exist; remove them so the ledger keeps \
-         measuring real debt:\n{}",
+        "A declared prose site no longer exists; remove it from PROSE_DEBT or the applicable exact-marker list:\n{}",
         render(&stale)
     );
 }

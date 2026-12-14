@@ -48,6 +48,8 @@ fn write_project(dir: &Path, utilities: &[&str], providers_yaml: &str) -> PathBu
         ),
     )
     .expect("write config");
+    // Отправка без памяти о базе отказала бы `untracked_base`, не дойдя до выбора исполнителя.
+    support::memory::remember_sample(dir);
     config_path
 }
 
@@ -80,10 +82,18 @@ fn every_operation_with_an_executor_answers_with_a_receipt() {
     let artifact = dir.path().join("main.cf").display().to_string();
 
     let expectations: Vec<(Vec<&str>, &str)> = vec![
-        (vec!["build", "--dry-run"], "designer"),
-        (vec!["dump", "--mode", "full", "--dry-run"], "designer"),
-        (vec!["infobase", "create", "--dry-run"], "designer"),
-        (vec!["make", "--output", &artifact, "--dry-run"], "designer"),
+        // У файловой базы полные `push` и `pull` первым пробуют `ibcmd` (#559): у первой
+        // отправки памяти исходников нет, и набор грузится целиком; по изменившемуся первым
+        // идёт агент — это проверяет `a_file_base_picks_the_executor_by_the_size_of_the_operation`.
+        (vec!["build", "--dry-run"], "ibcmd"),
+        (vec!["dump", "--force", "--dry-run"], "ibcmd"),
+        // Файловую базу первым создаёт `ibcmd`: сразу с основной конфигурацией (#204).
+        (vec!["infobase", "create", "--dry-run"], "ibcmd"),
+        // `make` использует базу сборки: первым в цепочке стоит Конфигуратор.
+        (
+            vec!["make", "main", "--output", &artifact, "--dry-run"],
+            "designer",
+        ),
         (vec!["load", "--path", &artifact, "--dry-run"], "designer"),
         (
             vec!["syntax", "designer-config", "--thin-client"],
@@ -109,22 +119,96 @@ fn every_operation_with_an_executor_answers_with_a_receipt() {
     }
 }
 
-/// Умолчание — цепочка: без Конфигуратора сборка идёт через `ibcmd`, и квитанция
-/// называет пропущенного с причиной.
+/// Копия описи раннера, по которой выгрузка идёт по изменившемуся (#646): формат 2.20 пишет
+/// платформа 8.3.27 из раскладки `write_project`.
+fn with_version_file(dir: &Path) {
+    support::memory::remember_version_file(
+        dir,
+        "origin",
+        support::memory::Base::File(&dir.join("ib")),
+        &support::memory::Set::configuration("main", &dir.join("project").join("configuration")),
+        "<ConfigDumpInfo version=\"2.20\"/>\n",
+    );
+}
+
+/// Умолчание — цепочка: без платформы выгрузка по изменившемуся идёт через `ibcmd`, и
+/// квитанция называет пропущенных с причиной — агента, которого раннер поднимает той же
+/// платформой, и Конфигуратор.
 #[test]
 fn a_default_chain_reports_who_was_skipped_and_why() {
     let dir = temp_workspace();
     let config_path = write_project(dir.path(), &["ibcmd"], "");
+    with_version_file(dir.path());
 
-    let (code, payload) = run(&config_path, &["build", "--dry-run"]);
+    let (code, payload) = run(&config_path, &["dump", "--dry-run"]);
 
     assert_eq!(code, 0, "{payload}");
     let receipt = &payload["data"]["provider"];
     assert_eq!(receipt["selected"], "ibcmd");
-    assert_eq!(receipt["skipped"][0]["provider"], "designer");
-    assert!(receipt["skipped"][0]["reason"]
-        .as_str()
-        .is_some_and(|reason| reason.contains("not ready")));
+    assert_eq!(receipt["skipped"][0]["provider"], "agent");
+    assert_eq!(receipt["skipped"][1]["provider"], "designer");
+    for skipped in receipt["skipped"].as_array().expect("skipped") {
+        assert!(skipped["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("not ready")));
+    }
+}
+
+/// Без ключа у файловой базы исполнителя `push` и `pull` выбирает объём (#559): целиком —
+/// `ibcmd`, по изменившемуся — агент; квитанция называет причину полем `reason`. Без `ibcmd`
+/// цепочка идёт дальше прежним порядком, а ключ `providers.pull` остаётся строгим и причины
+/// не называет.
+#[test]
+fn a_file_base_picks_the_executor_by_the_size_of_the_operation() {
+    let dir = temp_workspace();
+    let config_path = write_project(dir.path(), &["1cv8", "ibcmd"], "");
+    let receipt = |arguments: &[&str]| {
+        let (code, payload) = run(&config_path, arguments);
+        assert_eq!(code, 0, "`{}`: {payload}", arguments.join(" "));
+        payload["data"]["provider"].clone()
+    };
+
+    for whole in [
+        &["dump", "--force", "--dry-run"][..],
+        &["dump", "--dry-run"][..],
+        &["build", "--dry-run"][..],
+        &["build", "--force", "--dry-run"][..],
+    ] {
+        let provider = receipt(whole);
+        assert_eq!(provider["selected"], "ibcmd", "{provider}");
+        assert_eq!(provider["reason"], "whole", "{provider}");
+        assert_eq!(provider["origin"]["kind"], "default", "{provider}");
+    }
+
+    with_version_file(dir.path());
+    let provider = receipt(&["dump", "--dry-run"]);
+    assert_eq!(provider["selected"], "agent", "{provider}");
+    assert_eq!(provider["reason"], "by_changes", "{provider}");
+
+    fs::remove_file(
+        dir.path()
+            .join("platform")
+            .join("8.3.27.2074")
+            .join("bin")
+            .join("ibcmd"),
+    )
+    .expect("remove ibcmd");
+    let provider = receipt(&["dump", "--force", "--dry-run"]);
+    assert_eq!(provider["selected"], "agent", "{provider}");
+    assert_eq!(provider["reason"], "whole", "{provider}");
+    assert_eq!(provider["skipped"][0]["provider"], "ibcmd", "{provider}");
+
+    let config_path = write_project(
+        dir.path(),
+        &["1cv8", "ibcmd"],
+        "providers:\n  pull: designer\n",
+    );
+    let (code, payload) = run(&config_path, &["dump", "--force", "--dry-run"]);
+    assert_eq!(code, 0, "{payload}");
+    let provider = &payload["data"]["provider"];
+    assert_eq!(provider["selected"], "designer", "{provider}");
+    assert_eq!(provider["origin"]["kind"], "override", "{provider}");
+    assert!(provider.get("reason").is_none(), "{provider}");
 }
 
 /// Переопределение называет файл, из которого пришло, и не откатывается.
@@ -163,4 +247,50 @@ fn a_local_override_is_attributed_to_the_local_file() {
     let receipt = &payload["data"]["provider"];
     assert_eq!(receipt["selected"], "ibcmd");
     assert_eq!(receipt["origin"]["file"], "v8project.local.yaml");
+}
+
+/// Проект EDT: у агента нет адаптера исходников EDT, и без ключа `push` первым берёт
+/// Конфигуратор; ключ `providers.push: agent` форма проекта не переписывает.
+#[test]
+fn an_edt_project_pushes_through_the_designer_unless_a_key_names_the_agent() {
+    for (providers, expected, origin) in [
+        ("", "designer", "default"),
+        ("providers:\n  push: agent\n", "agent", "override"),
+    ] {
+        let dir = temp_workspace();
+        let config_path = write_project(dir.path(), &["1cv8", "ibcmd"], providers);
+        let text = fs::read_to_string(&config_path).expect("config");
+        fs::write(
+            &config_path,
+            text.replace("format: DESIGNER", "format: EDT"),
+        )
+        .expect("edt");
+        let project = dir.path().join("project").join("configuration");
+        fs::create_dir_all(project.join("DT-INF")).expect("dt-inf");
+        fs::create_dir_all(project.join("src").join("Configuration")).expect("src");
+        fs::write(
+            project
+                .join("src")
+                .join("Configuration")
+                .join("Configuration.mdo"),
+            "<mdclass:Configuration/>",
+        )
+        .expect("edt configuration");
+        fs::write(
+            project.join(".project"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription>\n  <name>main</name>\n  <natures>\n    <nature>com._1c.g5.v8.dt.core.V8ConfigurationNature</nature>\n  </natures>\n</projectDescription>\n",
+        )
+        .expect("edt project");
+        fs::write(
+            project.join("DT-INF").join("PROJECT.PMF"),
+            "Manifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+        )
+        .expect("edt manifest");
+
+        let (_code, payload) = run(&config_path, &["push", "--dry-run"]);
+
+        let receipt = &payload["data"]["provider"];
+        assert_eq!(receipt["selected"], expected, "{payload}");
+        assert_eq!(receipt["origin"]["kind"], origin, "{payload}");
+    }
 }

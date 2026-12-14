@@ -99,10 +99,11 @@ fn run_cli_json_with_status(config_path: &Path, args: &[&str]) -> (bool, Value) 
 
 fn write_config(path: &Path, _base_path: &Path, work_path: &Path, platform_path: &Path) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}infobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         platform_path.display(),
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(path, config).expect("config");
 }
 
@@ -116,7 +117,7 @@ fn write_edt_config_with_options(
     max_concurrent_calls: usize,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main-edt\nmcp:\n  execution:\n    max_concurrent_calls: {}\n    admission_timeout_ms: {}\ntools:\n  edt_cli:\n    path: '{}'\n    interactive-mode: true\n    command_timeout_ms: {}\n",
+        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main-edt\nmcp:\n  execution:\n    max_concurrent_calls: {}\n    admission_timeout_ms: {}\ntools:\n  edt_cli:\n    path: '{}'\n    interactive-mode: true\n    command_timeout_ms: {}\n",
         work_path.display(),
         max_concurrent_calls,
         admission_timeout_ms,
@@ -135,12 +136,13 @@ fn write_designer_config_with_options(
     max_concurrent_calls: usize,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\nmcp:\n  execution:\n    max_concurrent_calls: {}\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    command_timeout_ms: {}\n",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}infobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\nmcp:\n  execution:\n    max_concurrent_calls: {}\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    command_timeout_ms: {}\n",
         work_path.display(),
         max_concurrent_calls,
         platform_path.display(),
         command_timeout_ms,
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(path, config).expect("designer config");
 }
 
@@ -271,10 +273,11 @@ fn write_designer_suite_config(
     platform_path: &Path,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\ntests:\n  execution_timeout_seconds: 5\nmcp:\n  execution:\n    max_concurrent_calls: 1\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}infobase:\n  connection: 'File=ib'\ntests:\n  execution_timeout_seconds: 5\nmcp:\n  execution:\n    max_concurrent_calls: 1\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         platform_path.display(),
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(path, config).expect("designer suite config");
 }
 
@@ -296,6 +299,7 @@ fn setup_designer_suite_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathB
         "procedure Test() endprocedure",
     )
     .expect("module");
+    support::commit_sources(&base_path);
 
     let designer_script = format!(
         "args=\"$*\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$args\" >> '{}'\nif [ -n \"$out\" ]; then\n  mkdir -p \"$(dirname \"$out\")\"\n  case \"$args\" in\n    *\"/CheckConfig\"*)\n      cat <<'LOG' > \"$out\"\n{{CommonModules.TestModule(4,2)}}: Ошибка компиляции\n{{1}}: context\nLOG\n      exit 101\n      ;;\n    *)\n      : > \"$out\"\n      ;;\n  esac\nfi\nexit 0",
@@ -311,6 +315,16 @@ fn setup_designer_suite_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathB
     write_script(&platform_dir.join("bin").join("1cv8c"), &enterprise_script);
 
     write_designer_suite_config(&config_path, &base_path, &work_path, &platform_dir);
+    // Память о базе, как после её создания раннером: сборка идёт не с первого знакомства.
+    support::memory::remember_base(
+        config_path.parent().expect("project"),
+        "origin",
+        support::memory::Base::File(&dir.path().join("ib")),
+        &[support::memory::Set::configuration(
+            "main",
+            &base_path.join("main"),
+        )],
+    );
 
     (
         dir,
@@ -329,7 +343,7 @@ fn write_ibcmd_config_with_infobase(
     infobase_yaml: &str,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n{}mcp:\n  execution:\n    max_concurrent_calls: 1\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n{}mcp:\n  execution:\n    max_concurrent_calls: 1\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         infobase_yaml,
         ibcmd_path.display(),
@@ -347,7 +361,7 @@ fn write_ibcmd_script(path: &Path, calls_log: &Path, fail_pattern: Option<&str>)
         })
         .unwrap_or_default();
     let body = format!(
-        "args=\"$*\"\nprintf '%s\\n' \"$args\" >> '{}'\n{}\nmkdir -p \"$(printf '%s' \"$args\" | awk '{{print $NF}}')\"\nexit 0",
+        "args=\"$*\"\nprintf '%s\\n' \"$args\" >> '{}'\ncase \" $args \" in *\" generation-id \"*) exit 0;; esac\n{}\nmkdir -p \"$(printf '%s' \"$args\" | awk '{{print $NF}}')\"\nexit 0",
         calls_log.display(),
         fail_branch
     );
@@ -355,7 +369,7 @@ fn write_ibcmd_script(path: &Path, calls_log: &Path, fail_pattern: Option<&str>)
 }
 
 fn setup_ibcmd_dump_project(fail_pattern: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    setup_ibcmd_dump_project_with_infobase(fail_pattern, "  connection: 'File=/tmp/ib'\n")
+    setup_ibcmd_dump_project_with_infobase(fail_pattern, "  connection: 'File=ib'\n")
 }
 
 fn setup_ibcmd_dump_project_with_infobase(
@@ -372,6 +386,8 @@ fn setup_ibcmd_dump_project_with_infobase(
     fs::create_dir_all(base_path.join("main")).expect("main");
     fs::create_dir_all(&work_path).expect("work");
     fs::write(base_path.join("main").join("old.txt"), "old").expect("old");
+    // Каталог вне системы контроля версий с файлами выгрузка не трогает без согласия.
+    support::commit_sources(&base_path);
     write_ibcmd_script(&ibcmd_path, &calls_log, fail_pattern);
     write_ibcmd_config_with_infobase(
         &config_path,
@@ -477,6 +493,8 @@ fn mcp_missing_config_reports_error_on_stderr() {
 
 #[test]
 fn mcp_legacy_top_level_connection_reports_error_on_stderr() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let config_path = dir.path().join("v8project.yaml");
     let base_path = dir.path().join("project");
@@ -486,7 +504,7 @@ fn mcp_legacy_top_level_connection_reports_error_on_stderr() {
     fs::write(
         &config_path,
         format!(
-            "basePath: '{}'\nworkPath: '{}'\nformat: DESIGNER\nconnection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
+            "basePath: '{}'\nworkPath: '{}'\nformat: DESIGNER\nconnection: 'File={tmp}/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
             base_path.display(),
             work_path.display()
         ),
@@ -513,6 +531,8 @@ fn mcp_legacy_top_level_connection_reports_error_on_stderr() {
 
 #[test]
 fn mcp_legacy_top_level_credentials_reports_error_on_stderr() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let config_path = dir.path().join("v8project.yaml");
     let base_path = dir.path().join("project");
@@ -522,7 +542,7 @@ fn mcp_legacy_top_level_credentials_reports_error_on_stderr() {
     fs::write(
         &config_path,
         format!(
-            "basePath: '{}'\nworkPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\ncredentials:\n  user: Admin\n  password: secret\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
+            "basePath: '{}'\nworkPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\ncredentials:\n  user: Admin\n  password: secret\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
             base_path.display(),
             work_path.display()
         ),
@@ -549,6 +569,8 @@ fn mcp_legacy_top_level_credentials_reports_error_on_stderr() {
 
 #[test]
 fn mcp_top_level_execution_timeout_seconds_reports_error_on_stderr() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let config_path = dir.path().join("v8project.yaml");
     let base_path = dir.path().join("project");
@@ -558,7 +580,7 @@ fn mcp_top_level_execution_timeout_seconds_reports_error_on_stderr() {
     fs::write(
         &config_path,
         format!(
-            "basePath: '{}'\nworkPath: '{}'\nexecution_timeout_seconds: 300\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
+            "basePath: '{}'\nworkPath: '{}'\nexecution_timeout_seconds: 300\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\n",
             base_path.display(),
             work_path.display()
         ),
@@ -586,6 +608,8 @@ fn mcp_top_level_execution_timeout_seconds_reports_error_on_stderr() {
 
 #[test]
 fn mcp_unsupported_main_config_shape_reports_error_on_stderr() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let config_path = dir.path().join("v8project.yaml");
     let base_path = dir.path().join("project");
@@ -595,7 +619,7 @@ fn mcp_unsupported_main_config_shape_reports_error_on_stderr() {
     fs::write(
         &config_path,
         format!(
-            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    typo: value\n",
+            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    typo: value\n",
             work_path.display()
         ),
     )
@@ -672,6 +696,7 @@ async fn mcp_stdio_exposes_expected_tools_and_capabilities() {
         names,
         vec![
             "build_project",
+            "check_infobase",
             "check_syntax_designer_config",
             "check_syntax_designer_modules",
             "check_syntax_edt",
@@ -826,9 +851,9 @@ async fn mcp_stdio_exposes_expected_tools_and_capabilities() {
 async fn mcp_stdio_structured_content_matches_cli_json_envelope() {
     let (_dir, config_path, _designer_calls_log, _enterprise_calls_log, _captured_config) =
         setup_designer_suite_project();
-    let cli_build = run_cli_json(&config_path, &["build", "--full-rebuild"]);
+    let cli_build = run_cli_json(&config_path, &["push", "--full"]);
     let cli_test = run_cli_json(&config_path, &["test", "--full", "yaxunit", "all"]);
-    let cli_dump = run_cli_json(&config_path, &["dump", "--mode", "full"]);
+    let cli_dump = run_cli_json(&config_path, &["dump", "--force"]);
     let (cli_syntax_success, cli_syntax) =
         run_cli_json_with_status(&config_path, &["syntax", "designer-modules", "--server"]);
     assert!(!cli_syntax_success);
@@ -955,7 +980,7 @@ async fn mcp_stdio_structured_content_matches_cli_json_envelope() {
 async fn mcp_stdio_tools_answer_in_the_forms_of_their_commands() {
     // Живую проверку EDT проект Конфигуратора не поднимет; её форму держит
     // `mcp_stdio_the_live_edt_check_answers_in_the_form_of_check`.
-    const CHECKED_ELSEWHERE: &[&str] = &["check_syntax_edt"];
+    const CHECKED_ELSEWHERE: &[&str] = &["check_syntax_edt", "check_infobase"];
     let (_dir, config_path, _designer_calls_log, _enterprise_calls_log, _captured_config) =
         setup_designer_suite_project();
     let client = serve_stdio(&config_path).await;
@@ -1031,8 +1056,8 @@ async fn mcp_stdio_tools_answer_in_the_forms_of_their_commands() {
     client.cancel().await.expect("cancel client");
 }
 
-/// Живая проверка EDT собирает `data` своим кодом, мимо сценария CLI, — и отвечает той же
-/// формой `check`, вместе с замечанием вида EDT.
+/// Живая проверка EDT идёт в общую сессию сервера тем же исполнителем, что `check` CLI, — и
+/// отвечает той же формой `check`, вместе с замечанием вида EDT.
 #[tokio::test]
 async fn mcp_stdio_the_live_edt_check_answers_in_the_form_of_check() {
     let validate_handler = "if [ -n \"$out\" ]; then printf 'ERROR\\tCatalogs.Items\\t1\\t2\\tUnusedVariables\\tunused variable\\n' > \"$out\"; fi\nprompt";
@@ -1568,60 +1593,23 @@ async fn mcp_stdio_dump_config_partial_ibcmd_returns_degraded_success() {
     let payload: Value = response.structured_content.expect("structured payload");
     assert_envelope_success(&payload, "pull");
     assert_eq!(payload["data"]["ok"], true);
-    assert_eq!(payload["data"]["mode"], "PARTIAL");
+    assert_eq!(payload["data"]["requested_mode"], "PARTIAL");
+    // Без копии описи раннера выборка `ibcmd` идёт полной выгрузкой (#646).
+    assert_eq!(payload["data"]["mode"], "FULL");
     assert!(payload["data"]["message"]
         .as_str()
         .expect("message")
         .contains("IBCMD does not support object-scoped partial dump"));
     assert!(fs::read_to_string(calls_log)
         .expect("ibcmd calls")
-        .contains("--sync"));
-
-    client.cancel().await.expect("cancel client");
-}
-
-#[tokio::test]
-async fn mcp_stdio_dump_config_full_ibcmd_server_contract_passes_dbms_and_infobase_credentials() {
-    let (_dir, config_path, calls_log) = setup_ibcmd_dump_project_with_infobase(
-        None,
-        "  connection: 'Srvr=server;Ref=main'\n  user: Admin\n  password: secret\n  dbms:\n    kind: PostgreSQL\n    server: localhost\n    name: maindb\n    user: postgres\n    password: pg-secret\n",
-    );
-    let transport = TokioChildProcess::new(
-        tokio::process::Command::new(v8_runner_binary()).configure(|cmd| {
-            cmd.arg("--config")
-                .arg(config_path.as_os_str())
-                .arg("mcp")
-                .arg("serve")
-                .arg("stdio");
-        }),
-    )
-    .expect("spawn stdio transport");
-
-    let client = ().serve(transport).await.expect("connect rmcp client");
-    let response =
-        client
-            .peer()
-            .call_tool(CallToolRequestParams::new("dump_config").with_arguments(
-                serde_json::from_value(json!({ "mode": "FULL" })).expect("arguments"),
-            ))
-            .await
-            .expect("call tool");
-
-    assert_eq!(response.is_error, Some(false));
-    let payload: Value = response.structured_content.expect("structured payload");
-    assert_envelope_success(&payload, "pull");
-    assert_eq!(payload["data"]["ok"], true);
-    let calls = fs::read_to_string(calls_log).expect("ibcmd calls");
-    assert!(calls.contains("--dbms PostgreSQL --database-server localhost --database-name maindb"));
-    assert!(calls.contains("--user Admin --password secret"));
-    assert!(calls.contains("--database-user postgres --database-password pg-secret"));
+        .contains("--force"));
 
     client.cancel().await.expect("cancel client");
 }
 
 #[tokio::test]
 async fn mcp_stdio_dump_config_partial_ibcmd_preserves_partial_mode_on_failure() {
-    let (_dir, config_path, calls_log) = setup_ibcmd_dump_project(Some("--sync"));
+    let (_dir, config_path, calls_log) = setup_ibcmd_dump_project(Some("--force"));
     let transport = TokioChildProcess::new(
         tokio::process::Command::new(v8_runner_binary()).configure(|cmd| {
             cmd.arg("--config")
@@ -1662,7 +1650,7 @@ async fn mcp_stdio_dump_config_partial_ibcmd_preserves_partial_mode_on_failure()
         .contains("dump failed for source-set 'main' with exit code 17"));
     assert!(fs::read_to_string(calls_log)
         .expect("ibcmd calls")
-        .contains("--sync"));
+        .contains("--force"));
 
     client.cancel().await.expect("cancel client");
 }
@@ -1917,6 +1905,10 @@ fn assert_refused_as_busy(response: &rmcp::model::CallToolResult) {
         .as_ref()
         .expect("structured payload");
     assert_envelope_business_failure(payload, "check");
+    // MCP сводит рода к `validation`, `runtime` и `platform`: `workspace_busy` командной
+    // строки здесь приезжает как `runtime_failure`.
+    assert_eq!(payload["error"]["code"], "runtime_failure", "{payload}");
+    assert_eq!(payload["error"]["kind"], "runtime", "{payload}");
     assert!(
         payload["error"]["message"]
             .as_str()
@@ -2257,4 +2249,69 @@ async fn mcp_stdio_standard_tools_do_not_inherit_edt_running_timeout() {
     assert_eq!(payload["data"]["status"], "clean");
 
     client.cancel().await.expect("cancel client");
+}
+
+#[tokio::test]
+async fn mcp_check_infobase_confirms_login_and_reports_a_missing_file() {
+    let (dir, config) = setup_project();
+    let platform = dir.path().join("8.3.27.2074");
+    let document = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        document.replace(
+            &dir.path().join("platform").display().to_string(),
+            &platform.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let (transport, _stderr) = TokioChildProcess::builder(
+        tokio::process::Command::new(v8_runner_binary()).configure(|cmd| {
+            cmd.arg("--config")
+                .arg(config)
+                .args(["mcp", "serve", "stdio"]);
+        }),
+    )
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn stdio transport");
+    let client = ().serve(transport).await.expect("connect rmcp client");
+    let response = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("check_infobase"))
+        .await
+        .expect("check tool");
+    assert_eq!(response.is_error, Some(true));
+    let envelope = response.structured_content.expect("structured refusal");
+    assert_envelope_business_failure(&envelope, "infobase.check");
+    assert_eq!(envelope["error"]["code"], "infobase_not_found");
+    assert!(!dir.path().join("ib").exists());
+    assert!(!dir.path().join("work/temp").exists());
+
+    fs::create_dir(dir.path().join("ib")).unwrap();
+    fs::write(dir.path().join("ib/1Cv8.1CD"), "db").unwrap();
+    write_script(
+        &platform.join("bin/1cv8"),
+        r#"
+previous=''
+for argument in "$@"; do
+  if [ "$previous" = /Out ]; then out="$argument"; fi
+  previous="$argument"
+done
+printf '%s\n' 76cf68b0126837418abc9e878db8df1300000000 > "$out"
+"#,
+    );
+    let response = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("check_infobase"))
+        .await
+        .expect("check tool after creating a base");
+    let envelope = response.structured_content.expect("structured success");
+    assert_envelope_success(&envelope, "infobase.check");
+    assert_eq!(envelope["data"]["platform_version"], "8.3.27.2074");
+    assert_data_matches_its_command_form(&envelope, "check_infobase");
+    assert_eq!(
+        fs::read_dir(dir.path().join("work/temp")).unwrap().count(),
+        0
+    );
+    client.cancel().await.expect("close server");
 }

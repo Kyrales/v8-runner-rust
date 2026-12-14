@@ -5,6 +5,10 @@
 
 mod support;
 
+/// Перечень прежних имён: отказ называет лист словаря и тогда, когда вызван прежний путь.
+#[path = "../src/cli/synonyms.rs"]
+mod synonyms;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -18,6 +22,22 @@ include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/src/cli/global_flags_expected.in"
 ));
+
+/// Ответ называет лист словаря и молчит о прежнем пути. Имя словаря даёт тот же владелец,
+/// что и коду: прежний путь (`config init`) отвечает записью словаря.
+fn assert_names_the_leaf(arguments: &[&str], leaf: &str, reported: &str) {
+    let name = synonyms::dictionary_path(leaf);
+    assert!(
+        reported.contains(&format!("`{name}`")),
+        "{arguments:?}: {reported}"
+    );
+    if name != leaf {
+        assert!(
+            !reported.contains(leaf),
+            "{arguments:?} names the previous path `{leaf}`: {reported}"
+        );
+    }
+}
 
 /// Листья без превью: минимальный вызов, доходящий до отказа, и путь листа, который
 /// отказ обязан назвать.
@@ -36,9 +56,39 @@ const WITHOUT_PREVIEW: &[(&[&str], &str)] = &[
         &["test", "yaxunit", "module", "ОбщийМодуль"],
         "test yaxunit module",
     ),
+    (
+        &["test", "yaxunit", "procedure", "ОбщийМодуль", "Метод"],
+        "test yaxunit procedure",
+    ),
+    (
+        &["test", "yaxunit", "rerun", "--test", "ОбщийМодуль.Метод"],
+        "test yaxunit rerun",
+    ),
     (&["test", "va"], "test va"),
+    (&["platforms"], "platforms"),
+    (&["status"], "status"),
+    (&["dbms", "status"], "dbms status"),
+    (&["standalone", "status"], "standalone status"),
+    (&["cluster", "status"], "cluster status"),
+    (&["web", "status"], "web status"),
+    (
+        &["debug-server", "status", "0123456789abcdef0123456789abcdef"],
+        "debug-server status",
+    ),
+    (&["diff"], "diff"),
+    (&["sessions", "list"], "sessions list"),
+    (&["sessions", "terminate", "--all"], "sessions terminate"),
+    (&["sessions", "deny"], "sessions deny"),
+    (&["sessions", "allow"], "sessions allow"),
+    (&["infobase", "check"], "infobase check"),
     (&["mcp", "serve", "stdio"], "mcp serve stdio"),
     (&["mcp", "serve", "http"], "mcp serve http"),
+    (&["agent", "hold", "--ttl", "60"], "agent hold"),
+    (&["agent", "release", "--ttl"], "agent release"),
+    (&["agent", "stop"], "agent stop"),
+    (&["agent", "status"], "agent status"),
+    (&["agent", "keeper", "--key", "00"], "agent keeper"),
+    (&["remove-backup", "--path", "missing"], "remove-backup"),
 ];
 
 /// Листья, которые базы не выбирают вовсе.
@@ -54,6 +104,14 @@ const IGNORING_THE_BASE: &[(&[&str], &str)] = &[
         ],
         "clone",
     ),
+    // `make` собирает во временной базе раннера, базу проекта не выбирает (#364).
+    (&["make", "main", "--output", "main.cf"], "make"),
+    // `convert` переводит исходники и пакеты без базы проекта (#236).
+    (&["convert", "main.cf", "--to", "xml"], "convert"),
+    // Сторож живого агента держит агента, которого ему назвали (#577).
+    (&["agent", "keeper", "--key", "00"], "agent keeper"),
+    // Фоновое удаление прежнего дерева удаляет каталог, который ему назвали (#616).
+    (&["remove-backup", "--path", "missing"], "remove-backup"),
 ];
 
 /// Листья, которые базу объявляют сами.
@@ -145,10 +203,7 @@ fn a_leaf_without_a_preview_refuses_the_key_and_names_itself() {
             "{arguments:?}: {reported}"
         );
         // Отказ называет сам лист, а не корень: вызывающий видит, о какой команде речь.
-        assert!(
-            reported.contains(&format!("`{leaf}`")),
-            "{arguments:?}: {reported}"
-        );
+        assert_names_the_leaf(arguments, leaf, &reported);
     }
 }
 
@@ -205,10 +260,7 @@ fn a_leaf_that_selects_no_base_refuses_the_base_key() {
             reported.contains("selects no infobase"),
             "{arguments:?}: {reported}"
         );
-        assert!(
-            reported.contains(&format!("`{leaf}`")),
-            "{arguments:?}: {reported}"
-        );
+        assert_names_the_leaf(arguments, leaf, &reported);
     }
 }
 
@@ -228,10 +280,7 @@ fn a_leaf_that_declares_the_base_refuses_a_name_from_the_map() {
             reported.contains("takes a connection string here, not the name `origin`"),
             "{arguments:?}: {reported}"
         );
-        assert!(
-            reported.contains(&format!("`{leaf}`")),
-            "{arguments:?}: {reported}"
-        );
+        assert_names_the_leaf(arguments, leaf, &reported);
     }
 }
 

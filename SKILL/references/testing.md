@@ -4,6 +4,10 @@ Use tests when behavior matters. Test commands run `push` first, so do not run a
 
 ## YaXUnit
 
+Use `test yaxunit --retain-junit <scope>` when you need the raw JUnit XML after a successful run.
+Keep the run directory inside the project. After the terminal response, read
+`data.retained_paths.junit_xml` and remove only `data.retained_paths.run_dir` once consumed.
+
 All tests:
 
 ```bash
@@ -20,6 +24,24 @@ v8-runner test yaxunit --full module <MODULE_NAME>
 ```
 
 Use module-level runs for narrow code changes. Use all tests for confidence before sharing broad changes.
+
+For a named file infobase and a test extension with declared source dependencies:
+
+```bash
+v8-runner --infobase <IB> --json-message push --source-set <TEST_SET> --dry-run
+v8-runner --infobase <IB> --json-message test yaxunit --source-set <TEST_SET> procedure <MODULE> <METHOD>
+v8-runner --infobase <IB> --json-message test yaxunit --source-set <TEST_SET> --debug <DBGS_URL> rerun --test <MODULE.METHOD>
+```
+
+For a new named file infobase with Designer sources, use
+`v8-runner --infobase <IB> --json-message infobase create --source-set <TEST_SET>` on Windows.
+The entire target directory must be absent. A successful reply confirms the test closure
+is applied and the infobase is published. If the caller trusts YaXUnit, pass
+`--trust-extension YaXUnit` to allow that extension to read the run configuration.
+Repeat `--trust-extension <NAME>` for other trusted extensions in the selected closure.
+Then use the regular scoped test command.
+
+Scoped tests prepare the selected dependency chain and require generation and application proof before launching. Supply the current DBGS URL from the caller's debug session when debugging. Run the same command with `all` or `module <MODULE>` to change scope. For a rerun, take the method from the reported case's `class_name` and append the case's `context` when present, falling back to the suite's `context`. Suite and case `tags` preserve their respective JUnit tags. Repeated `--test` values select multiple methods. The full report is available on test failures and errors.
 
 ## Vanessa Automation
 
@@ -41,11 +63,10 @@ When driving tests through the MCP `run_all_tests` tool, pass `runner: "vanessa"
 
 `tests.va.fail_fast` defaults to `false`.
 
-For `test va`, the runtime params set both `КаталогВыгрузкиJUnit` and
-`ОтчетJUnit.КаталогВыгрузкиJUnit` to this run's JUnit directory. A template
-with `ОтчетJUnit` as a non-object is rejected; other fields in that object are preserved.
-
 When setting `tests.va.profiles.<name>.filter_tags` or `ignore_tags`, or passing `--filter-tag` / `--ignore-tag`, a leading `@` is accepted for user convenience but the generated `СписокТеговОтбор` and `СписокТеговИсключение` in runtime `VAParams` must be written without that leading `@`.
+
+`test va` overwrites both `КаталогВыгрузкиJUnit` and `ОтчетJUnit.КаталогВыгрузкиJUnit` in runtime `VAParams` with the run's `junit` directory; look for the JUnit report in the run artifacts, not in the template's directory.
+If the run has no `report.xml`, keep a single XML report under `junit`. Multiple candidates produce `junit_malformed` and the run artifacts are retained.
 
 ## VA Debugging And Scenario Authoring
 

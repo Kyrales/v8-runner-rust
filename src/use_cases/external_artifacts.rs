@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::config::model::{AppConfig, SourceSetConfig, SourceSetPurpose};
+use crate::domain::convert::ExternalArtifactKind;
+use crate::domain::progress::ProgressPhase;
 use crate::platform::edt::EdtDsl;
 use crate::support::edt_project;
 use crate::support::error::AppError;
@@ -12,21 +14,6 @@ use crate::support::source_descriptor::{
 };
 use crate::use_cases::build_project::ensure_platform_success as ensure_build_platform_success;
 use crate::use_cases::progress::log_live_stage;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExternalArtifactKind {
-    DataProcessor,
-    Report,
-}
-
-impl ExternalArtifactKind {
-    pub const fn root_tag(self) -> &'static str {
-        match self {
-            Self::DataProcessor => "ExternalDataProcessor",
-            Self::Report => "ExternalReport",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalArtifactDescriptor {
@@ -87,18 +74,16 @@ pub fn prepare_edt_external_artifacts(
     source_set: &SourceSetConfig,
     dsl: &EdtDsl<'_>,
 ) -> Result<Vec<ExternalArtifactDescriptor>, AppError> {
-    let source_dir = resolve_source_set_path(config, source_set);
+    let source_dir = source_set.root_in(&config.base_path);
     let expected_kind = source_set_external_kind(source_set).ok_or_else(|| {
         AppError::Validation(format!("source-set '{}' is not external", source_set.name))
     })?;
     let items = discover_edt_items(&source_dir, expected_kind)?;
     let mut exported = Vec::new();
     for item in items {
-        let export_target = config
-            .work_path
-            .join("designer")
-            .join(&source_set.name)
-            .join(&item.stable_id);
+        let export_target =
+            crate::domain::source_set::designer_copy_dir(&config.work_path, None, &source_set.name)
+                .join(&item.stable_id);
         remove_path_if_exists(&export_target).map_err(|error| {
             AppError::Runtime(format!(
                 "failed to clean external export target '{}': {error}",
@@ -112,6 +97,8 @@ pub fn prepare_edt_external_artifacts(
             ))
         })?;
         log_live_stage(
+            ProgressPhase::Convert,
+            None,
             "edt: external export",
             "[EDT] exporting external project to Designer files",
         );
@@ -133,14 +120,6 @@ pub fn prepare_edt_external_artifacts(
     }
     validate_unique_publish_names(&source_set.name, &exported)?;
     Ok(exported)
-}
-
-pub fn resolve_source_set_path(config: &AppConfig, source_set: &SourceSetConfig) -> PathBuf {
-    if source_set.path.is_absolute() {
-        source_set.path.clone()
-    } else {
-        config.base_path.join(&source_set.path)
-    }
 }
 
 pub fn sanitize_file_stem(value: &str) -> String {
@@ -240,7 +219,7 @@ pub(crate) fn parse_external_descriptor(path: &Path) -> Result<ParsedExternalDes
     })
 }
 
-fn map_external_purpose(
+pub(super) fn map_external_purpose(
     purpose: SourceDescriptorPurpose,
     path: &Path,
 ) -> Result<ExternalArtifactKind, AppError> {
@@ -262,10 +241,6 @@ fn map_external_descriptor_parse_error(
     match error {
         ExternalDescriptorParseError::Xml(error) => AppError::Validation(format!(
             "failed to parse external descriptor '{}': {error}",
-            path.display()
-        )),
-        ExternalDescriptorParseError::DecodeLogicalName(error) => AppError::Validation(format!(
-            "failed to decode logical name in '{}': {error}",
             path.display()
         )),
         ExternalDescriptorParseError::MissingRootElement => {
@@ -306,8 +281,7 @@ mod tests {
         source_set_external_kind, ExternalArtifactKind,
     };
     use crate::config::model::{
-        AppConfig, BuildConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig,
-        ToolsConfig,
+        AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig, ToolsConfig,
     };
     use crate::platform::edt::EdtDsl;
     use crate::platform::process::ProcessExecutor;
@@ -317,6 +291,7 @@ mod tests {
 
     fn config(base: &Path, work: &Path, platform: &Path, format: SourceFormat) -> AppConfig {
         AppConfig {
+            local_path: base.join(".local"),
             base_path: base.to_path_buf(),
             work_path: work.to_path_buf(),
             format,
@@ -325,19 +300,22 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "external".to_owned(),
                     purpose: SourceSetPurpose::ExternalDataProcessors,
                     path: PathBuf::from("designer/external"),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "reports".to_owned(),
                     purpose: SourceSetPurpose::ExternalReports,
                     path: PathBuf::from("designer/reports"),
                 },
             ],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: crate::config::model::PlatformToolConfig {
                     path: Some(platform.to_path_buf()),
@@ -358,11 +336,13 @@ mod tests {
     #[test]
     fn source_set_external_kind_distinguishes_processors_and_reports() {
         let processor = SourceSetConfig {
+            depends_on: Vec::new(),
             name: "external".to_owned(),
             purpose: SourceSetPurpose::ExternalDataProcessors,
             path: PathBuf::from("designer/external"),
         };
         let report = SourceSetConfig {
+            depends_on: Vec::new(),
             name: "reports".to_owned(),
             purpose: SourceSetPurpose::ExternalReports,
             path: PathBuf::from("designer/reports"),

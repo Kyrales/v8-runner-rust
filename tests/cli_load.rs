@@ -80,7 +80,7 @@ fn write_config(
     format: &str,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: {}\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: {}\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         format,
         platform_path.display(),
@@ -153,6 +153,160 @@ fn load_dry_run_plans_without_probing_or_applying() {
         !calls_log.exists(),
         "preview must not dispatch the platform"
     );
+}
+
+#[test]
+fn vendor_update_preview_names_masked_argv_without_running_designer() {
+    let (dir, config, _binary, base, calls) = setup_project();
+    let yaml = fs::read_to_string(&config).expect("read config");
+    fs::write(
+        &config,
+        yaml.replace(
+            "  connection: 'File=ib'",
+            "  connection: 'File=ib'\n  user: Admin\n  password: preview-secret",
+        ),
+    )
+    .expect("config");
+    fs::write(base.join("vendor.cfu"), "update").expect("package");
+    fs::write(
+        base.join("settings.xml"),
+        r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects/></Settings>"#,
+    )
+    .expect("settings");
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config.display().to_string(),
+            "--json-message",
+            "upload",
+            "vendor.cfu",
+            "--mode",
+            "update",
+            "--settings",
+            "settings.xml",
+            "--dry-run",
+        ])
+        .output()
+        .expect("upload preview");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(answer["data"]["provider_dispatched"], false);
+    let message = answer["data"]["message"].as_str().expect("message");
+    for part in ["/UpdateCfg", "vendor.cfu", "-Settings", "settings.xml"] {
+        assert!(message.contains(part), "{message}");
+    }
+    let private_copy_root = dir.path().join("work").join("temp");
+    assert!(
+        message.contains(&private_copy_root.display().to_string()),
+        "{message}"
+    );
+    assert!(!message.contains("preview-secret"), "{message}");
+    assert!(!calls.exists());
+    assert_eq!(
+        fs::read_dir(dir.path().join("work")).expect("work").count(),
+        0
+    );
+}
+
+#[test]
+fn vendor_update_requires_a_version_change_before_updating_the_database() {
+    for (before, after, expected_steps, succeeds) in [
+        ("1.0.0.1", "1.0.0.2", "read\nupdate\nread\napply\n", true),
+        ("1.0.0.1", "1.0.0.1", "read\nupdate\nread\n", false),
+        ("1.0.0.1", "", "read\nupdate\nread\n", false),
+        ("", "1.0.0.2", "read\n", false),
+    ] {
+        let (_dir, config, binary, base, calls) = setup_project();
+        let update_marker = calls.with_extension("updated");
+        write_script(
+            &binary,
+            &format!(
+                r#"previous=''
+target=''
+list=''
+package=''
+settings=''
+step=''
+for arg do
+    case "$previous" in
+        /DumpConfigToFiles) target="$arg" ;;
+        -listFile) list="$arg" ;;
+        /UpdateCfg) package="$arg" ;;
+        -Settings) settings="$arg" ;;
+    esac
+    case "$arg" in
+        /DumpConfigToFiles) step=read ;;
+        /UpdateCfg) step=update ;;
+        /UpdateDBCfg) step=apply ;;
+        /CompareCfg|/LoadCfg|/MergeCfg) exit 51 ;;
+    esac
+    previous="$arg"
+done
+printf '%s\n' "$step" >> "{calls}"
+case "$step" in
+    read)
+        test "$(cat "$list")" = Configuration || exit 52
+        version='{before}'
+        printf 'this file changed after validation
+' > "{base}/merge settings.xml"
+        if test -f "{marker}"; then version='{after}'; fi
+        if test -n "$version"; then
+            printf '<MetaDataObject version="2.20"><Configuration><Properties><Version>%s</Version></Properties></Configuration></MetaDataObject>\n' "$version" > "$target/Configuration.xml"
+        fi
+        ;;
+    update)
+        test "$package" = "{base}/vendor update.cfu" || exit 53
+        test "$settings" != "{base}/merge settings.xml" || exit 54
+        grep -Fq '<Objects/>' "$settings" || exit 55
+        : > "{marker}"
+        ;;
+esac
+"#,
+                calls = calls.display(),
+                marker = update_marker.display(),
+                base = base
+                    .canonicalize()
+                    .expect("canonical project path")
+                    .display(),
+            ),
+        );
+        fs::write(base.join("vendor update.cfu"), "update").expect("package");
+        fs::write(
+            base.join("merge settings.xml"),
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects/></Settings>"#,
+        )
+        .expect("settings");
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config.display().to_string(),
+                "--json-message",
+                "upload",
+                "vendor update.cfu",
+                "--mode",
+                "update",
+                "--settings",
+                "merge settings.xml",
+            ])
+            .output()
+            .expect("upload");
+        let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(output.status.success(), succeeds, "{answer}");
+        assert_eq!(answer["data"]["provider_dispatched"], true, "{answer}");
+        assert_eq!(answer["data"]["mode"], "update", "{answer}");
+        assert_eq!(
+            answer["data"]["artifact_type"], "vendor_update_cfu",
+            "{answer}"
+        );
+        let result = &answer["data"]["execution"]["payload"];
+        assert_eq!(result["applied"], succeeds, "{answer}");
+        assert_eq!(result["update_db_cfg_ran"], succeeds, "{answer}");
+        assert_eq!(fs::read_to_string(calls).expect("calls"), expected_steps);
+    }
 }
 
 #[test]
@@ -240,14 +394,121 @@ fn upload_update_failure_preserves_the_completed_load_receipt() {
 }
 
 #[test]
-fn first_extension_load_json_reports_absent_and_applies_in_order() {
-    let (_dir, config_path, binary_path, base_path, calls_log) = setup_project();
-    fs::write(base_path.join("release.cfe"), "cfe").expect("artifact");
+fn upload_rejects_a_cfe_name_mismatch_before_loading_the_target() {
+    for (reference, installed, compatibility) in [
+        ("DeliberatelyOtherName", &[][..], "absent"),
+        ("DeliberatelyOtherName", &["YAXUNIT"][..], "absent"),
+        (
+            "DeliberatelyOtherName",
+            &["DeliberatelyOtherName"][..],
+            "supported",
+        ),
+        ("YAxUnit", &[][..], "absent"),
+    ] {
+        let (dir, config_path, binary, base_path, calls_log) = setup_project();
+        fs::write(base_path.join("release.cfe"), "YAXUNIT").expect("package");
+        write_extension_list_ibcmd(&dir.path().join("ibcmd"), installed);
+        write_cfe_probe_designer(&binary, &calls_log, "YAXUNIT");
+
+        let output = v8_runner_command()
+            .args(["--config"])
+            .arg(&config_path)
+            .args([
+                "--json-message",
+                "upload",
+                "release.cfe",
+                "--ref",
+                reference,
+            ])
+            .output()
+            .expect("upload");
+        let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert!(!output.status.success(), "{answer}");
+        let data = &answer["data"];
+        assert_eq!(data["compatibility_state"], compatibility);
+        assert_eq!(data["execution"]["payload"]["applied"], false);
+        assert_eq!(data["execution"]["payload"]["update_db_cfg_ran"], false);
+        let message = data["message"].as_str().expect("diagnostic");
+        assert!(
+            message.contains(reference) && message.contains("YAXUNIT"),
+            "{message}"
+        );
+        let calls = fs::read_to_string(calls_log).expect("Designer calls");
+        assert!(calls.contains("/DumpConfigToFiles"), "{calls}");
+        assert_eq!(calls.matches("/LoadCfg").count(), 1, "{calls}");
+        assert!(calls.contains("-Extension UploadPackageProbe"), "{calls}");
+        assert!(!calls.contains("/UpdateDBCfg"), "{calls}");
+        assert!(
+            !calls.contains(&format!("File={}", base_path.join("ib").display())),
+            "{calls}"
+        );
+    }
+}
+
+fn write_cfe_probe_designer(path: &Path, calls_log: &Path, internal_name: &str) {
     let body = format!(
-        "args=\"$*\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' \"$args\" >> \"{}\"\nif printf '%s' \"$args\" | grep -F -q -- '/CompareCfg'; then\n  printf \"Конфигурация 'Расширение конфигурации' недоступна\\n\" > \"$out\"\n  exit 19\nfi\nif [ -n \"$out\" ]; then : > \"$out\"; fi\nexit 0",
+        r#"printf '%s\n' "$*" >> "{}"
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    /Out) : > "$arg" ;;
+    /DumpConfigToFiles)
+      mkdir -p "$arg"
+      printf '%s\n' '<MetaDataObject><Configuration><Properties><Name>{internal_name}</Name></Properties></Configuration></MetaDataObject>' > "$arg/Configuration.xml"
+      ;;
+  esac
+  prev="$arg"
+done
+exit 0"#,
         calls_log.display()
     );
-    write_script(&binary_path, &body);
+    write_script(path, &body);
+}
+
+#[test]
+fn upload_refuses_a_cfe_when_designer_did_not_export_its_descriptor() {
+    let (_dir, config_path, _binary, base_path, calls_log) = setup_project();
+    fs::write(base_path.join("release.cfe"), "cfe").expect("package");
+
+    let output = v8_runner_command()
+        .arg("--config")
+        .arg(&config_path)
+        .args([
+            "--json-message",
+            "upload",
+            "release.cfe",
+            "--ref",
+            "FirstExt",
+        ])
+        .output()
+        .expect("upload");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert!(!output.status.success(), "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["execution"]["payload"]["applied"], false);
+    assert!(data["message"]
+        .as_str()
+        .expect("diagnostic")
+        .contains("cannot establish the CFE name before upload"));
+    let calls = fs::read_to_string(calls_log).expect("Designer calls");
+    assert!(calls.contains("/DumpConfigToFiles"), "{calls}");
+    assert_eq!(calls.matches("/LoadCfg").count(), 1, "{calls}");
+    assert!(!calls.contains("/UpdateDBCfg"), "{calls}");
+}
+
+#[test]
+fn first_extension_load_json_reports_absent_and_applies_in_order() {
+    let (dir, config_path, binary_path, base_path, calls_log) = setup_project();
+    let work_path = dir.path().join("work;part=release");
+    write_config(
+        &config_path,
+        &base_path,
+        &work_path,
+        &binary_path,
+        "DESIGNER",
+    );
+    fs::write(base_path.join("release.cfe"), "cfe").expect("artifact");
+    write_cfe_probe_designer(&binary_path, &calls_log, "FirstExt");
 
     let output = v8_runner_command()
         .args([
@@ -257,7 +518,7 @@ fn first_extension_load_json_reports_absent_and_applies_in_order() {
             "load",
             "--path",
             "release.cfe",
-            "--extension",
+            "--ref",
             "FirstExt",
         ])
         .output()
@@ -278,13 +539,35 @@ fn first_extension_load_json_reports_absent_and_applies_in_order() {
         "absent"
     );
     let calls = fs::read_to_string(calls_log).expect("calls");
+    let scratch = format!("{}/temp/upload-cfe-", work_path.display());
+    assert!(
+        calls.contains(&format!("CREATEINFOBASE File='{scratch}")),
+        "{calls}"
+    );
+    assert!(calls.contains(&format!("/F {scratch}")), "{calls}");
     assert!(
         !calls.contains("/CompareCfg"),
         "absence comes from the infobase's own list, so nothing is compared: {calls}"
     );
-    let ordered =
-        ["/LoadCfg", "/UpdateDBCfg"].map(|needle| calls.find(needle).expect("expected call"));
-    assert!(ordered[0] < ordered[1]);
+    let ordered = [
+        calls
+            .find("/DumpConfigToFiles")
+            .expect("scratch descriptor"),
+        calls.rfind("/LoadCfg").expect("target load"),
+        calls.find("/UpdateDBCfg").expect("target update"),
+    ];
+    assert!(
+        ordered[0] < ordered[1] && ordered[1] < ordered[2],
+        "{calls}"
+    );
+    let packages: Vec<_> = calls
+        .lines()
+        .filter_map(|line| line.split_once("/LoadCfg "))
+        .map(|(_, rest)| rest.split_once(" -Extension ").expect("extension flag").0)
+        .collect();
+    assert_eq!(packages.len(), 2, "{calls}");
+    assert_eq!(packages[0], packages[1], "{calls}");
+    assert!(!Path::new(packages[0]).exists(), "private copy was removed");
 }
 
 #[test]
@@ -356,7 +639,90 @@ fn merge_cfe_json_success_requires_extension_and_settings() {
 }
 
 #[test]
-fn load_update_mode_returns_validation_payload() {
+fn upload_ref_names_an_extension_set_by_the_set_name_like_push() {
+    // The set `sales` holds sources whose `Configuration.xml` names another extension;
+    // `--ref sales` still targets `sales`, as `push` does. A name that matches no set goes
+    // to the platform as given.
+    let descriptor = "<MetaDataObject><Configuration><Properties><Name>OtherExt</Name><ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose></Properties></Configuration></MetaDataObject>";
+    for (flag, reference, descriptor, target) in [
+        ("--ref", "sales", Some(descriptor), "sales"),
+        ("--extension", "sales", Some(descriptor), "sales"),
+        (
+            "--ref",
+            "sales",
+            Some("<MetaDataObject><Configuration>"),
+            "sales",
+        ),
+        ("--ref", "sales", None, "sales"),
+        ("--ref", "ExistingExt", Some(descriptor), "ExistingExt"),
+    ] {
+        let (dir, config_path, _binary_path, base_path, calls_log) = setup_project();
+        let project = fs::read_to_string(&config_path).expect("read project");
+        fs::write(
+            &config_path,
+            project.replacen(
+                "
+tools:",
+                "
+  - name: sales
+    type: EXTENSION
+    path: addon
+tools:",
+                1,
+            ),
+        )
+        .expect("declare extension source set");
+        let addon = base_path.join("addon");
+        fs::create_dir(&addon).expect("extension source directory");
+        if let Some(xml) = descriptor {
+            fs::write(addon.join("Configuration.xml"), xml).expect("extension descriptor");
+        }
+        write_extension_list_ibcmd(
+            &dir.path().join("ibcmd"),
+            &["ExistingExt", "OtherExt", "sales"],
+        );
+        fs::write(base_path.join("release.cfe"), "cfe").expect("package");
+        fs::write(base_path.join("settings.xml"), "<Settings/>").expect("settings");
+
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "upload",
+                "release.cfe",
+                "--mode",
+                "combine",
+                "--settings",
+                "settings.xml",
+                flag,
+                reference,
+            ])
+            .output()
+            .expect("upload");
+        let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert!(output.status.success(), "{flag} {reference}: {answer}");
+        assert_eq!(answer["data"]["extension"], target, "{answer}");
+        assert_eq!(
+            answer["data"]["compatibility_state"], "supported",
+            "{answer}"
+        );
+        let calls = fs::read_to_string(&calls_log).expect("Designer calls");
+        assert!(
+            calls.lines().any(|line| line.contains("/MergeCfg")
+                && line.ends_with(&format!("-Extension {target}"))),
+            "{calls}"
+        );
+        assert!(
+            calls.contains(&format!("/UpdateDBCfg -Extension {target}")),
+            "{calls}"
+        );
+        assert!(!calls.contains("OtherExt"), "{calls}");
+    }
+}
+
+#[test]
+fn upload_update_without_settings_returns_validation_payload() {
     let (_dir, config_path, _binary_path, base_path, _calls_log) = setup_project();
     fs::write(base_path.join("release.cf"), "cf").expect("artifact");
 
@@ -384,7 +750,7 @@ fn load_update_mode_returns_validation_payload() {
     assert!(payload["data"]["message"]
         .as_str()
         .expect("message")
-        .contains("not supported"));
+        .contains("requires --settings"));
 }
 
 #[test]
@@ -412,7 +778,7 @@ fn load_text_failure_surfaces_structured_error() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("✖ Artifact load failed"));
     assert!(stdout.contains("[error:artifact_load_failed]"));
-    assert!(stdout.contains("not supported"));
+    assert!(stdout.contains("requires --settings"));
 }
 
 #[test]
@@ -547,4 +913,165 @@ fn upload_mode_combine_reaches_the_platform_and_answers_under_the_new_name() {
         let calls = fs::read_to_string(&calls_log).expect("calls");
         assert!(calls.contains("/MergeCfg"), "{mode}: {calls}");
     }
+}
+
+/// #4: `upload` при `providers.push: ibcmd` и конфиге, открытом из другого каталога, отдаёт
+/// `ibcmd` и Конфигуратору пути, посчитанные от каталога `v8project.yaml`, без `.` внутри.
+#[test]
+fn upload_with_ibcmd_push_receives_config_relative_paths_resolved_from_the_config_directory() {
+    let dir = temp_workspace();
+    let project = dir.path().join("project");
+    let elsewhere = dir.path().join("elsewhere");
+    let calls_log = dir.path().join("calls.log");
+    let platform = project.join("platform");
+    fs::create_dir_all(project.join("main")).expect("main");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    fs::write(project.join("release.cfe"), "cfe").expect("artifact");
+    write_cfe_probe_designer(&platform.join("1cv8"), &calls_log, "FirstExt");
+    let records = platform.join("ibcmd.records");
+    fs::write(&records, "").expect("records");
+    write_script(
+        &platform.join("ibcmd"),
+        &format!(
+            "printf 'ibcmd %s\\n' \"$*\" >> \"{}\"\ncat \"{}\"\nexit 0",
+            calls_log.display(),
+            records.display()
+        ),
+    );
+    fs::write(
+        project.join("v8project.yaml"),
+        "workPath: ./work\nformat: DESIGNER\nproviders:\n  push: ibcmd\ninfobase:\n  connection: 'File=./ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: ./main\ntools:\n  platform:\n    path: ./platform/1cv8\n",
+    )
+    .expect("config");
+
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            "../project/v8project.yaml",
+            "--json-message",
+            "upload",
+            "--path",
+            "./release.cfe",
+            "--extension",
+            "FirstExt",
+        ])
+        .current_dir(&elsewhere)
+        .output()
+        .expect("run command");
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let project = fs::canonicalize(&project).expect("canonical project");
+    let infobase = project.join("ib");
+    let calls = fs::read_to_string(&calls_log).expect("calls");
+    assert!(
+        calls.contains(&format!(
+            "ibcmd infobase --data {} --db-path {} ",
+            project.join("work").join("ibcmd-data").display(),
+            infobase.display()
+        )),
+        "{calls}"
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(
+        answer["data"]["artifact_path"],
+        project.join("release.cfe").display().to_string()
+    );
+    assert!(
+        calls.contains(&format!("File={}", infobase.display())),
+        "{calls}"
+    );
+    assert!(!calls.contains("/./"), "{calls}");
+}
+
+/// Образ базы — не пакет: `upload ib.dt` отказывает до платформы и называет
+/// `infobase restore`. Отказ не зависит от того, есть ли такой файл.
+#[test]
+fn upload_of_a_transfer_file_names_infobase_restore() {
+    let (_dir, config_path, _binary_path, base_path, calls_log) = setup_project();
+    fs::write(base_path.join("ib.dt"), "dt").expect("transfer file");
+
+    for file in ["ib.dt", "missing.DT"] {
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "upload",
+                file,
+            ])
+            .output()
+            .expect("run command");
+
+        assert_eq!(output.status.code(), Some(2), "{file}");
+        let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(payload["command"], "upload");
+        assert_eq!(payload["error"]["kind"], "validation", "{payload}");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("`infobase restore`")),
+            "{file}: {payload}"
+        );
+        assert!(
+            !calls_log.exists(),
+            "{file}: the platform must not be started"
+        );
+    }
+}
+
+/// Секция `infobase.dbms` — доступ к СУБД. У кластера в СУБД раннер перед `upload .cfe` не
+/// ходит: список расширений спрашивает агент (#431), поэтому без секции загрузка не
+/// отказывает из-за неё и `ibcmd` не запускает. Агента в тесте нет — команда отказывает
+/// по нему, а не по секции.
+#[test]
+fn a_cluster_extension_upload_needs_no_dbms_section() {
+    let (dir, config_path, _binary_path, base_path, calls_log) = setup_project();
+    fs::write(base_path.join("release.cfe"), "cfe").expect("artifact");
+    let ibcmd_started = dir.path().join("ibcmd-started");
+    write_script(
+        &dir.path().join("ibcmd"),
+        &format!("touch '{}'\nexit 0", ibcmd_started.display()),
+    );
+    let config = fs::read_to_string(&config_path).expect("config");
+    fs::write(
+        &config_path,
+        config.replace(
+            "connection: 'File=ib'",
+            "connection: 'Srvr=127.0.0.1:1541;Ref=demo'",
+        ) + "  designer_agent:\n    startup_timeout_ms: 200\n    live: false\n",
+    )
+    .expect("server config");
+
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "upload",
+            "--path",
+            &base_path.join("release.cfe").display().to_string(),
+            "--extension",
+            "ExistingExt",
+        ])
+        .output()
+        .expect("run command");
+
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert!(!output.status.success(), "{payload}");
+    assert_eq!(payload["error"]["kind"], "environment", "{payload}");
+    assert!(
+        !payload["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("infobase.dbms"),
+        "{payload}"
+    );
+    assert!(!ibcmd_started.exists(), "ibcmd must not be started");
+    let calls = fs::read_to_string(&calls_log).unwrap_or_default();
+    assert!(!calls.contains("/LoadCfg"), "nothing is loaded: {calls}");
 }

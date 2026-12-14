@@ -3,30 +3,35 @@ use std::time::Duration;
 
 use crate::config::model::AppConfig;
 use crate::domain::launch::{
-    ExternalEpfWaitResult, LaunchMode, LaunchPlan, LaunchResult, LaunchVia, PlatformResolution,
-    PlatformResolutionSource,
+    ClientWaitResult, ExternalEpfWaitResult, LaunchMode, LaunchPlan, LaunchResult, LaunchVia,
 };
 use crate::domain::next_step::NextStep;
+use crate::domain::progress::ProgressPhase;
 use crate::domain::runner::{launch_key_alias_matches, LaunchOptions};
+use crate::platform::connection::{declared_parameters, split_arg_string, V8Connection};
 use crate::platform::enterprise::{
-    build_launch_args, normalize_launch_payload_path, LaunchAddress, LaunchClientMode,
+    build_launch_command, normalize_launch_payload_path, ClientAddress, LaunchClientMode,
+    LaunchCommand, StartupDialogs,
 };
-use crate::platform::locator::{ResolutionSource, UtilityLocation, UtilityType, UtilityVersion};
+use crate::platform::locator::UtilityType;
 use crate::platform::process::{ManagedSpawnMode, ProcessRequest};
-use crate::platform::secrets::{mask_preview_args, mask_url_userinfo};
+use crate::platform::secrets::{
+    connection_masked_key, has_url_userinfo, mask_preview_args, mask_url_userinfo,
+};
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
-use crate::support::error::CapabilityReason;
+use crate::use_cases::client_address;
 use crate::use_cases::client_mcp_readiness;
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
 use crate::use_cases::launch_keys::vanessa_enterprise_launch_keys;
+use crate::use_cases::platforms::platform_resolution;
 use crate::use_cases::progress::log_live_stage;
 use crate::use_cases::request::{
     ClientMcpAddonRequest, ClientMcpMode, ClientMcpOptionsRequest, EnterpriseLaunchTarget,
     LaunchRequest as LaunchArgs, LaunchTargetRequest,
 };
+use crate::use_cases::result::UseCaseError;
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
-use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
 use crate::use_cases::tool_extension;
 use tracing::debug;
 
@@ -78,20 +83,26 @@ fn run_launch(
         }
     };
 
-    // Прямой шлюз автономной цели раннер пока не использует (#205), поэтому её
-    // открывает только клиентский адрес — а по нему ходит только тонкий клиент.
-    // Конфигуратор, толстый и обычный отказывают здесь ровно так же, как отказывали до
-    // появления второго пути.
-    let standalone = config.target_kind() == crate::domain::capability::TargetKind::Standalone;
-    if standalone && !matches!(client_mode, LaunchClientMode::Thin) {
-        return Err(UseCaseFailure::without_payload(
-            UseCaseError::new(
-                UseCaseErrorKind::Capability(CapabilityReason::Target),
-                "a standalone server is opened by its web address: use `launch web` with infobase.web.url; a client is not launched against the gate",
-            )
-            .with_next(NextStep::command("launch web")),
-        ));
-    }
+    // Толстый клиент и обычное приложение против автономной цели не запускаются. Отказ
+    // называет выход полем: тонкий клиент того же вида запуска.
+    client_address::refuse_a_thick_client_on_a_standalone_target(config, client_mode).map_err(
+        |error| {
+            UseCaseFailure::without_payload(UseCaseError::from(error).with_next(NextStep::command(
+                match args.target {
+                    LaunchTargetRequest::Enterprise(EnterpriseLaunchTarget::ClientMcp {
+                        ..
+                    }) => "launch mcp",
+                    LaunchTargetRequest::Enterprise(
+                        EnterpriseLaunchTarget::ThickClient
+                        | EnterpriseLaunchTarget::OrdinaryApplication
+                        | EnterpriseLaunchTarget::ThinClient,
+                    )
+                    | LaunchTargetRequest::Designer
+                    | LaunchTargetRequest::Web => "launch thin",
+                },
+            )))
+        },
+    )?;
 
     if let Some(cancel) = crate::use_cases::interruption::SafePointCancel::noticed(
         context,
@@ -102,30 +113,30 @@ fn run_launch(
 
     // Путь и адрес разрешаются до поиска утилиты: искать платформу, когда адреса нет,
     // незачем, а отказ про адрес человеку понятнее отказа про платформу.
-    let via = resolve_launch_via(args.via, client_mode, standalone)
+    let address = client_address::resolve(config, client_mode, args.via)
         .map_err(UseCaseFailure::without_payload)?;
-    let web_url = match via {
-        LaunchVia::Connection => None,
-        LaunchVia::Web => Some(
-            client_address(config)
-                .map_err(UseCaseFailure::without_payload)?
-                .to_owned(),
-        ),
-    };
+    let via = address.via();
+    let web_url = address.web_url();
 
     // В ответ и в план адрес идёт без пароля из userinfo: argv несёт настоящий,
     // отчёт — замаскированный.
-    let reported_url = web_url.as_deref().map(mask_url_userinfo);
+    let reported_url = web_url.map(mask_url_userinfo);
 
     let launch = effective_launch_options(config, args).map_err(UseCaseFailure::without_payload)?;
-    let external_epf_wait =
-        external_epf_wait_plan(config, args, &launch).map_err(UseCaseFailure::without_payload)?;
+    refuse_a_second_debugger(config, &launch).map_err(UseCaseFailure::without_payload)?;
+    if launch.c.as_ref().is_some_and(|value| value.contains('\0')) {
+        return Err(UseCaseFailure::without_payload(AppError::Validation(
+            "--c must not contain NUL".to_owned(),
+        )));
+    }
+    let client_wait =
+        client_wait_plan(config, args, &launch).map_err(UseCaseFailure::without_payload)?;
     let readiness_url =
         client_mcp_readiness_url(config, args).map_err(UseCaseFailure::without_payload)?;
     if args.dry_run {
         // Both options report an outcome observed from a running client, which a preview
         // never starts; answering them with a plan would be a fabricated observation.
-        let conflicting = if external_epf_wait.is_some() {
+        let conflicting = if client_wait.is_some() {
             Some("--wait-for-exit")
         } else if readiness_url.is_some() {
             Some("--wait-ready")
@@ -142,33 +153,54 @@ fn run_launch(
     }
 
     let additional_launch_keys = effective_enterprise_launch_keys(config, args, &launch);
+    let mut connection = config.v8_connection();
+    if args.interactive_login {
+        validate_interactive_login(
+            &address,
+            &connection,
+            &additional_launch_keys,
+            &launch.raw_args,
+        )
+        .map_err(UseCaseFailure::without_payload)?;
+        connection.user = None;
+        connection.password = None;
+    }
     let mut utilities = PlatformUtilities::from_config(config);
     let location = utilities
         .locate(utility)
         .map_err(|error| UseCaseFailure::without_payload(AppError::from(error)))?;
     let platform_resolution = Some(platform_resolution(&location));
-    let connection = config.v8_connection();
-    let address = match &web_url {
-        None => LaunchAddress::Connection(&connection),
-        // У автономной цели `infobase.user`/`password` — учётные данные SSH-шлюза, а не
-        // базы: клиенту они не принадлежат и в его командную строку не попадают.
-        Some(url) => LaunchAddress::Web {
-            url,
-            credentials: (!standalone).then_some(&connection),
-        },
-    };
-    let process_request = ProcessRequest {
-        program: location.path.clone(),
-        args: build_launch_args(client_mode, address, &additional_launch_keys, &launch),
-        workdir: None,
-        stdout_log_path: None,
-        stderr_log_path: external_epf_wait
-            .as_ref()
-            .map(|plan| plan.stderr_path.clone()),
-        startup_probe: external_epf_wait
-            .as_ref()
-            .map(|_| None)
-            .unwrap_or(Some(LAUNCH_STARTUP_PROBE)),
+    let mut command = build_launch_command(
+        client_mode,
+        &address,
+        &connection,
+        &additional_launch_keys,
+        &launch,
+        startup_dialogs(args.target, client_wait.as_ref()),
+    );
+    if args.interactive_login {
+        // With no /N or /P, the default can still admit the OS account without a choice.
+        command.args.push("/WA-".to_owned());
+    }
+    let process_request =
+        client_process_request(command, location.path.clone(), client_wait.as_ref());
+
+    // Launch the bundled executable through the same owned process path so macOS
+    // associates it with the application and the caller can still cancel startup.
+    #[cfg(target_os = "macos")]
+    let process_request = {
+        let mut request = process_request;
+        let bundle = location.installation_root.join("1cv8c.app");
+        let executable = bundle.join("Contents/MacOS/1cv8c");
+        if matches!(
+            args.target,
+            LaunchTargetRequest::Enterprise(EnterpriseLaunchTarget::ThinClient)
+        ) && client_wait.is_none()
+            && executable.is_file()
+        {
+            request.program = executable;
+        }
+        request
     };
 
     if args.dry_run {
@@ -176,6 +208,8 @@ fn run_launch(
         let secrets: Vec<&str> = connection.password.as_deref().into_iter().collect();
         let masked = mask_preview_args(&process_request.args, &secrets);
         log_live_stage(
+            ProgressPhase::Preview,
+            None,
             "launch: preview",
             "[Launch] preview only, client process not dispatched",
         );
@@ -184,7 +218,7 @@ fn run_launch(
             mode,
             pid: None,
             via,
-            binary: location.path.clone(),
+            binary: process_request.program.clone(),
             platform_resolution,
             url: reported_url.clone(),
             provider_dispatched: false,
@@ -192,17 +226,24 @@ fn run_launch(
                 program: process_request.program.clone(),
                 args: masked,
             }),
-            message: Some(preview_message(config, args, &location.path)),
+            message: Some(preview_message(config, args, &process_request.program)),
             mcp_readiness: None,
             external_epf_wait: None,
+            client_wait: None,
+            debug: launch_debug(&launch, config, via),
         });
     }
 
     debug!("[Запуск] Приложение: {}", mode_label(args.target));
-    log_live_stage("launch: start", "[Launch] starting client process");
+    log_live_stage(
+        ProgressPhase::Launch,
+        None,
+        "launch: start",
+        "[Launch] starting client process",
+    );
     let runner = utilities.runner_for(utility);
 
-    if let Some(plan) = external_epf_wait {
+    if let Some(plan) = client_wait {
         let managed = runner
             .spawn_managed(
                 &process_request,
@@ -228,28 +269,35 @@ fn run_launch(
         };
         let (message, exit_code, timed_out) = match &end {
             WaitEnd::Exited(exit_code) => (
-                format!(
-                    "External EPF client exited with status {}",
-                    exit_code.unwrap_or(-1)
-                ),
+                format!("Thin client exited with status {}", exit_code.unwrap_or(-1)),
                 *exit_code,
                 false,
             ),
             WaitEnd::TimedOut(exit_code) => (
                 format!(
-                    "External EPF client timed out after {}ms and was terminated",
+                    "Thin client timed out after {}ms and was terminated",
                     plan.timeout_ms
                 ),
                 *exit_code,
                 true,
             ),
             WaitEnd::Interrupted(error) => (
-                format!(
-                    "External EPF client wait ended before the client exited on its own: {error}"
-                ),
+                format!("Thin client wait ended before the client exited on its own: {error}"),
                 None,
                 false,
             ),
+        };
+        let wait = ClientWaitResult {
+            pid,
+            exit_code,
+            timed_out,
+            output_path: plan.output_path,
+            stderr_path: plan.stderr_path.display().to_string(),
+        };
+        // Select the wire projection once for every terminal outcome.
+        let (external_epf_wait, client_wait) = match plan.execute_path {
+            Some(execute_path) => (Some(ExternalEpfWaitResult { execute_path, wait }), None),
+            None => (None, Some(Box::new(wait))),
         };
         let result = LaunchResult {
             ok: matches!(end, WaitEnd::Exited(_)),
@@ -263,14 +311,9 @@ fn run_launch(
             plan: None,
             message: Some(message.clone()),
             mcp_readiness: None,
-            external_epf_wait: Some(ExternalEpfWaitResult {
-                pid,
-                execute_path: plan.execute_path,
-                exit_code,
-                timed_out,
-                output_path: plan.output_path,
-                stderr_path: plan.stderr_path.display().to_string(),
-            }),
+            external_epf_wait,
+            client_wait,
+            debug: launch_debug(&launch, config, via),
         };
         return match end {
             WaitEnd::Exited(_) => Ok(result),
@@ -309,6 +352,8 @@ fn run_launch(
             message: Some(launch_message(config, args, &binary, pid)),
             mcp_readiness: None,
             external_epf_wait: None,
+            client_wait: None,
+            debug: launch_debug(&launch, config, via),
         };
         let required_tools = required_mcp_tools(args);
         match client_mcp_readiness::wait_for_readiness(
@@ -373,46 +418,144 @@ fn run_launch(
         message: Some(launch_message(config, args, &spawned.binary, spawned.pid)),
         mcp_readiness: None,
         external_epf_wait: None,
+        client_wait: None,
+        debug: launch_debug(&launch, config, via),
     })
 }
 
-fn platform_resolution(location: &UtilityLocation) -> PlatformResolution {
-    PlatformResolution {
-        path: location.path.clone(),
-        version: location.version.as_ref().map(utility_version_string),
-        source: match location.source {
-            ResolutionSource::Explicit => PlatformResolutionSource::Explicit,
-            ResolutionSource::DefaultRoot => PlatformResolutionSource::DefaultRoot,
-            ResolutionSource::Path => PlatformResolutionSource::Path,
+/// Reject opaque native overrides in the opt-in mode. Error messages name only their source.
+fn validate_interactive_login(
+    address: &ClientAddress,
+    connection: &V8Connection,
+    configured: &[String],
+    supplied: &[String],
+) -> Result<(), AppError> {
+    let invalid_address = match address.web_url() {
+        Some(url) => has_url_userinfo(url),
+        None => match connection.infobase_args().as_slice() {
+            [key, value] => match key.to_ascii_lowercase().as_str() {
+                "/f" | "-f" => false,
+                "/s" | "-s" => has_url_userinfo(value.split('\\').next().unwrap_or(value)),
+                "/ws" | "-ws" => has_url_userinfo(value),
+                "/ibconnectionstring" | "-ibconnectionstring" => {
+                    connection_masked_key(value).is_some()
+                        || declared_parameters(value).is_none_or(|fields| {
+                            fields
+                                .iter()
+                                .any(|(key, _)| key.eq_ignore_ascii_case("AccessToken"))
+                        })
+                }
+                _ => true,
+            },
+            _ => true,
         },
-        installation_root: location.installation_root.clone(),
+    };
+    if invalid_address {
+        return Err(AppError::Validation(
+            "--interactive-login requires a selected infobase address without inline credentials or extra startup switches".to_owned(),
+        ));
     }
-}
-
-fn utility_version_string(version: &UtilityVersion) -> String {
-    match version {
-        UtilityVersion::Platform(version) => version.to_string(),
-        UtilityVersion::Edt(version) => version
-            .parts
+    for (source, keys) in [
+        ("tools.enterprise.additional-launch-keys", configured),
+        ("--raw-key", supplied),
+    ] {
+        if keys
             .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join("."),
+            .any(|argument| raw_overrides_interactive_login(argument))
+        {
+            return Err(AppError::Validation(format!(
+                "--interactive-login cannot be combined with authentication, target, or platform overrides in {source}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn raw_overrides_interactive_login(fragment: &str) -> bool {
+    // The existing argument builder discards a leading reserved dialog switch outright.
+    let dialog_switch_is_filtered = launch_key_alias_matches(fragment, "disablestartupdialogs");
+    connection_masked_key(fragment).is_some()
+        || split_arg_string(fragment).iter().any(|arg| {
+            if !arg.starts_with(['/', '-']) {
+                return false;
+            }
+            let key = arg.trim_start_matches(['/', '-']).to_ascii_lowercase();
+            key.starts_with(['@', 'f'])
+                || (key.starts_with('s') && !key.starts_with("slev"))
+                || (!dialog_switch_is_filtered
+                    && launch_key_alias_matches(arg, "disablestartupdialogs"))
+                || [
+                    "wa",
+                    "ws",
+                    "oida",
+                    "emailauth",
+                    "authoff",
+                    "resetsavedauth",
+                    "modifypassword",
+                    "url",
+                    "ibname",
+                    "ibconnectionstring",
+                    "appautocheck",
+                    "apparch",
+                ]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        })
+}
+
+/// Окна при старте разрешены только интерактивному клиенту предприятия, которого раннер не
+/// ждёт: человек ответит на окно лицензии или входа (#784). Ожидаемый клиент, клиент MCP и
+/// Конфигуратор запускаются с `/DisableStartupDialogs`
+/// (`INV.CLI.AN-INTERACTIVE-CLIENT-MAY-SHOW-STARTUP-DIALOGS`).
+fn startup_dialogs(
+    target: LaunchTargetRequest,
+    client_wait: Option<&ClientWaitPlan>,
+) -> StartupDialogs {
+    match target {
+        LaunchTargetRequest::Enterprise(
+            EnterpriseLaunchTarget::ThinClient
+            | EnterpriseLaunchTarget::ThickClient
+            | EnterpriseLaunchTarget::OrdinaryApplication,
+        ) if client_wait.is_none() => StartupDialogs::Shown,
+        LaunchTargetRequest::Enterprise(
+            EnterpriseLaunchTarget::ThinClient
+            | EnterpriseLaunchTarget::ThickClient
+            | EnterpriseLaunchTarget::OrdinaryApplication
+            | EnterpriseLaunchTarget::ClientMcp { .. },
+        )
+        | LaunchTargetRequest::Designer
+        | LaunchTargetRequest::Web => StartupDialogs::Suppressed,
     }
 }
 
-struct ExternalEpfWaitPlan {
+/// The client request: an awaited client mirrors its stderr and skips the startup
+/// probe, a detached one is probed; the `/C` value always stays verbatim.
+fn client_process_request(
+    command: LaunchCommand,
+    program: std::path::PathBuf,
+    client_wait: Option<&ClientWaitPlan>,
+) -> ProcessRequest {
+    ProcessRequest {
+        stderr_log_path: client_wait.map(|plan| plan.stderr_path.clone()),
+        startup_probe: client_wait
+            .map(|_| None)
+            .unwrap_or(Some(LAUNCH_STARTUP_PROBE)),
+        ..command.into_request(program)
+    }
+}
+
+struct ClientWaitPlan {
     timeout_ms: u64,
-    execute_path: String,
+    execute_path: Option<String>,
     output_path: String,
     stderr_path: std::path::PathBuf,
 }
 
-fn external_epf_wait_plan(
+fn client_wait_plan(
     config: &AppConfig,
     args: &LaunchArgs,
     launch: &LaunchOptions,
-) -> Result<Option<ExternalEpfWaitPlan>, AppError> {
+) -> Result<Option<ClientWaitPlan>, AppError> {
     let Some(wait) = &launch.external_epf_wait else {
         return Ok(None);
     };
@@ -424,12 +567,14 @@ fn external_epf_wait_plan(
             "--wait-for-exit is supported only for `launch thin`".to_owned(),
         ));
     }
-    let execute = launch.execute.as_deref().ok_or_else(|| {
-        AppError::Validation(
-            "--wait-for-exit requires an explicit --execute <external.epf>".to_owned(),
-        )
-    })?;
-    if !execute.to_ascii_lowercase().ends_with(".epf") {
+    let execute = launch.execute.as_deref();
+    if execute.is_none() && launch.c.is_none() {
+        return Err(AppError::Validation(
+            "--wait-for-exit requires an explicit --execute <external.epf> or --c=<value>"
+                .to_owned(),
+        ));
+    }
+    if execute.is_some_and(|path| !path.to_ascii_lowercase().ends_with(".epf")) {
         return Err(AppError::Validation(
             "--wait-for-exit requires --execute to name an external .epf file".to_owned(),
         ));
@@ -448,9 +593,9 @@ fn external_epf_wait_plan(
             "--wait-for-exit does not support raw /C, /Execute, or /Out launch keys".to_owned(),
         ));
     }
-    Ok(Some(ExternalEpfWaitPlan {
+    Ok(Some(ClientWaitPlan {
         timeout_ms: wait.timeout_ms,
-        execute_path: normalize_launch_payload_path(Path::new(execute)),
+        execute_path: execute.map(|path| normalize_launch_payload_path(Path::new(path))),
         output_path,
         stderr_path: std::path::PathBuf::from(&wait.stderr_output),
     }))
@@ -574,7 +719,36 @@ fn execute_web(
     config: &AppConfig,
     args: &LaunchArgs,
 ) -> UseCaseResult<LaunchResult> {
-    let url = client_address(config).map_err(UseCaseFailure::without_payload)?;
+    let debugger = args.launch.debugger_url.as_ref();
+    let managed_url = if debugger.is_some() {
+        crate::use_cases::managed_stand::managed_publication_url(context, config)
+            .map_err(UseCaseFailure::without_payload)?
+    } else {
+        None
+    };
+    let address = match managed_url {
+        Some(url) => url,
+        None if debugger.is_some()
+            && crate::use_cases::managed_stand::standalone_publishes_its_own_web_client(config) =>
+        {
+            let status = crate::use_cases::managed_stand::standalone_web_status(context, config)
+                .map_err(UseCaseFailure::without_payload)?;
+            let computed = status.http.filter(|_| status.ready && status.debug_url.is_some()).ok_or_else(|| {
+                UseCaseFailure::without_payload(AppError::environment("the standalone web client is not ready for debugging: run `standalone start --debug` or `standalone restart --debug`"))
+            })?;
+            client_address::web_address(config)
+                .map(str::to_owned)
+                .unwrap_or(computed)
+        }
+        None => client_address::web_address(config)
+            .map_err(UseCaseFailure::without_payload)?
+            .to_owned(),
+    };
+    let url = match debugger {
+        Some(debugger) => crate::platform::browser::with_http_debug(&address, debugger)
+            .map_err(UseCaseFailure::without_payload)?,
+        None => address,
+    };
     if args.client_mcp.is_some() || args.launch.external_epf_wait.is_some() {
         return Err(UseCaseFailure::without_payload(AppError::Validation(
             "launch web opens a browser and takes no client launch options".to_owned(),
@@ -600,10 +774,12 @@ fn execute_web(
     plan_args.push(url.to_owned());
     // Браузеру идёт настоящий адрес, в отчёт — замаскированный. Считаем один раз:
     // четыре независимых места маскировки разъехались бы.
-    let reported_url = mask_url_userinfo(url);
+    let reported_url = mask_url_userinfo(&url);
     if args.dry_run {
         let plan_args: Vec<String> = plan_args.iter().map(|arg| mask_url_userinfo(arg)).collect();
         log_live_stage(
+            ProgressPhase::Preview,
+            None,
             "launch: preview",
             "[Launch] preview only, browser not opened",
         );
@@ -625,11 +801,18 @@ fn execute_web(
             )),
             mcp_readiness: None,
             external_epf_wait: None,
+            client_wait: None,
+            debug: launch_debug(&args.launch, config, LaunchVia::Web),
         });
     }
 
-    log_live_stage("launch: web", "[Launch] opening the published infobase");
-    let pid = crate::platform::browser::open_url(&program, &leading, url, context.work())
+    log_live_stage(
+        ProgressPhase::Launch,
+        None,
+        "launch: web",
+        "[Launch] opening the published infobase",
+    );
+    let pid = crate::platform::browser::open_url(&program, &leading, &url, context.work())
         .map_err(|error| UseCaseFailure::without_payload(AppError::from(error)))?;
     Ok(LaunchResult {
         ok: true,
@@ -644,55 +827,57 @@ fn execute_web(
         message: Some(format!("Opened веб-клиент at {reported_url} (pid {pid})")),
         mcp_readiness: None,
         external_epf_wait: None,
+        client_wait: None,
+        debug: launch_debug(&args.launch, config, LaunchVia::Web),
     })
 }
 
-/// Клиентский адрес цели. Один текст отказа на оба пути: `launch web` и тонкий клиент по
-/// вебу отказывают одинаково, потому что не хватает им одного и того же.
-fn client_address(config: &AppConfig) -> Result<&str, AppError> {
-    config
-        .infobase
-        .web
-        .as_ref()
-        .and_then(|web| web.url.as_deref())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .ok_or_else(|| {
-            AppError::Validation(
-                "infobase.web.url is not declared: the client address appears after `publish` on a web server or is set by hand in infobase.web.url"
-                    .to_owned(),
-            )
-        })
+/// `--debug` ставит `/DEBUG` и `/DEBUGGERURL` сам: такие ключи в `--raw-key` или в
+/// `tools.enterprise.additional-launch-keys` дали бы клиенту второй сервер отладки.
+pub(super) fn refuse_a_second_debugger(
+    config: &AppConfig,
+    launch: &LaunchOptions,
+) -> Result<(), AppError> {
+    if launch.debugger_url.is_none() {
+        return Ok(());
+    }
+    let configured = &config.tools.enterprise.additional_launch_keys;
+    let names_a_debugger = |key: &String| {
+        ["debug", "debuggerurl"]
+            .iter()
+            .any(|name| crate::domain::runner::launch_key_alias_matches(key, name))
+    };
+    if launch.raw_args.iter().any(names_a_debugger) {
+        return Err(AppError::Validation(
+            "--debug sets /DEBUG and /DEBUGGERURL itself: remove them from --raw-key".to_owned(),
+        ));
+    }
+    if configured.iter().any(names_a_debugger) {
+        return Err(AppError::Validation(
+            "--debug sets /DEBUG and /DEBUGGERURL itself: tools.enterprise.additional-launch-keys already names a debugger".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
-/// Каким адресом открывать базу: то, что попросили, иначе умолчание по виду цели.
-///
-/// Вид цели берётся объявленным, а не разобранным из строки подключения. Строку прямого
-/// шлюза автономной цели раннер пока не использует (#205), поэтому умолчание для неё — веб.
-fn resolve_launch_via(
-    requested: Option<LaunchVia>,
-    client_mode: LaunchClientMode,
-    standalone: bool,
-) -> Result<LaunchVia, AppError> {
-    let default = if standalone {
-        LaunchVia::Web
-    } else {
-        LaunchVia::Connection
-    };
-    let Some(requested) = requested else {
-        return Ok(default);
-    };
-    if !matches!(client_mode, LaunchClientMode::Thin) {
-        return Err(AppError::Validation(
-            "--via selects the address for the thin client; the other launch modes have only one address".to_owned(),
-        ));
-    }
-    if requested == LaunchVia::Connection && standalone {
-        return Err(AppError::Validation(
-            "the direct gate address of a standalone server is not used by the runner yet (#205): the thin client goes by infobase.web.url — use --via web or launch web".to_owned(),
-        ));
-    }
-    Ok(requested)
+/// Отладка в ответе — тот адрес, что получил клиент.
+fn launch_debug(
+    launch: &LaunchOptions,
+    config: &AppConfig,
+    via: LaunchVia,
+) -> Option<Box<crate::domain::launch::LaunchDebug>> {
+    let url = launch.debugger_url.clone()?;
+    let infobase_alias = config
+        .infobase
+        .cluster
+        .as_ref()
+        .filter(|cluster| cluster.managed.is_some() && via == LaunchVia::Connection)
+        .and_then(|_| config.v8_connection().cluster_address())
+        .map(|(_, reference)| reference);
+    Some(Box::new(crate::domain::launch::LaunchDebug {
+        url,
+        infobase_alias,
+    }))
 }
 
 fn client_mcp_launch_shape(mode: ClientMcpMode) -> (LaunchMode, UtilityType, LaunchClientMode) {
@@ -755,14 +940,16 @@ fn build_client_mcp_payload(
 
 #[cfg(test)]
 mod tests {
-    use super::{execute, platform_resolution};
+    use super::{client_process_request, execute, startup_dialogs, ClientWaitPlan};
     use crate::config::model::{
-        AppConfig, BuildConfig, EnterpriseToolConfig, PlatformToolConfig, SourceFormat,
-        SourceSetConfig, SourceSetPurpose, TestsConfig, ToolExtensionArtifactConfig,
-        ToolExtensionConfig, ToolExtensionInput, ToolsConfig,
+        AppConfig, EnterpriseToolConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
+        SourceSetPurpose, TestsConfig, ToolExtensionArtifactConfig, ToolExtensionConfig,
+        ToolExtensionInput, ToolsConfig,
     };
+    use crate::platform::enterprise::StartupDialogs;
     use crate::platform::locator::{ResolutionSource, UtilityLocation, UtilityType};
     use crate::use_cases::context::{CommandName, ExecutionContext};
+    use crate::use_cases::platforms::platform_resolution;
     use crate::use_cases::request::{
         ClientMcpMode, ClientMcpOptionsRequest, LaunchRequest, LaunchTargetRequest,
     };
@@ -770,6 +957,59 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    /// Both a detached and an awaited client keep the `/C` value verbatim.
+    #[test]
+    fn client_requests_keep_the_verbatim_launch_parameter() {
+        let command = crate::platform::enterprise::LaunchCommand {
+            args: vec!["ENTERPRISE".to_owned(), "/C".to_owned(), "\"v\"".to_owned()],
+            verbatim_args: vec![2],
+        };
+        let wait = ClientWaitPlan {
+            timeout_ms: 1,
+            execute_path: None,
+            output_path: String::new(),
+            stderr_path: PathBuf::from("client.stderr"),
+        };
+
+        let detached = client_process_request(command.clone(), PathBuf::from("1cv8c"), None);
+        assert_eq!(detached.windows_verbatim_args, vec![2]);
+        assert!(detached.startup_probe.is_some());
+        assert_eq!(detached.stderr_log_path, None);
+
+        let awaited = client_process_request(command, PathBuf::from("1cv8c"), Some(&wait));
+        assert_eq!(awaited.windows_verbatim_args, vec![2]);
+        assert_eq!(awaited.startup_probe, None);
+        assert_eq!(
+            awaited.stderr_log_path,
+            Some(PathBuf::from("client.stderr"))
+        );
+    }
+
+    #[test]
+    fn application_parameter_nul_is_refused_before_platform_lookup() {
+        let dir = tempdir().expect("tempdir");
+        let config = sample_config(dir.path(), dir.path(), &dir.path().join("missing-platform"));
+        let result = execute(
+            &ExecutionContext::cli(CommandName::Launch),
+            &config,
+            &LaunchRequest {
+                interactive_login: false,
+                via: None,
+                target: LaunchTargetRequest::Enterprise(
+                    crate::use_cases::request::EnterpriseLaunchTarget::ThinClient,
+                ),
+                launch: crate::domain::runner::LaunchOptions {
+                    c: Some("bad\0value".into()),
+                    ..Default::default()
+                },
+                client_mcp: None,
+                dry_run: false,
+            },
+        )
+        .expect_err("NUL must fail before locating or dispatching the platform");
+        assert!(result.error.to_string().contains("must not contain NUL"));
+    }
 
     #[cfg(unix)]
     fn make_executable(path: &Path) {
@@ -829,6 +1069,7 @@ mod tests {
                 version: None,
                 source,
                 installation_root: PathBuf::from("/opt/1cv8"),
+                chosen_by: crate::domain::platforms::PlatformChoice::Newest,
             });
             let json = serde_json::to_value(resolution).expect("resolution JSON");
 
@@ -839,6 +1080,7 @@ mod tests {
 
     fn sample_config(base_path: &Path, work_path: &Path, platform_path: &Path) -> AppConfig {
         AppConfig {
+            local_path: base_path.join(".local"),
             base_path: base_path.to_path_buf(),
             work_path: work_path.to_path_buf(),
             format: SourceFormat::Designer,
@@ -847,12 +1089,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: PathBuf::from("."),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(platform_path.to_path_buf()),
@@ -866,6 +1110,30 @@ mod tests {
             mcp: Default::default(),
             tests: TestsConfig::default(),
         }
+    }
+
+    #[test]
+    fn direct_managed_cluster_debug_reports_the_registered_ref() {
+        use crate::domain::launch::{DebuggerUrl, LaunchVia};
+        use crate::domain::runner::LaunchOptions;
+
+        let path = std::path::Path::new(".");
+        let mut config = sample_config(path, path, path);
+        config.infobase_name = Some("origin".to_owned());
+        config.infobase.connection = "Srvr=127.0.0.1:24141;Ref=registered-demo".to_owned();
+        config.infobase.cluster =
+            Some(serde_yaml::from_str("managed: {name: registered-demo}").unwrap());
+        let launch = LaunchOptions {
+            debugger_url: DebuggerUrl::parse("http://127.0.0.1:24150"),
+            ..Default::default()
+        };
+        let reply = super::launch_debug(&launch, &config, LaunchVia::Connection).unwrap();
+        assert_eq!(reply.infobase_alias.as_deref(), Some("registered-demo"));
+        let via_web = super::launch_debug(&launch, &config, LaunchVia::Web).unwrap();
+        assert_eq!(via_web.infobase_alias, None);
+        config.infobase.cluster = None;
+        let external = super::launch_debug(&launch, &config, LaunchVia::Connection).unwrap();
+        assert_eq!(external.infobase_alias, None);
     }
 
     #[cfg(unix)]
@@ -883,6 +1151,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::thin_client(),
                 launch: Default::default(),
@@ -913,6 +1182,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::thin_client(),
                 launch: Default::default(),
@@ -954,6 +1224,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::thin_client(),
                 launch: Default::default(),
@@ -987,6 +1258,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::client_mcp_with_mode(ClientMcpMode::Thin),
                 launch: Default::default(),
@@ -1020,6 +1292,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::designer(),
                 launch: Default::default(),
@@ -1036,6 +1309,42 @@ mod tests {
         assert!(!args.contains("/TESTMANAGER"));
     }
 
+    /// Окна при старте получает только интерактивный клиент предприятия без ожидания (#784):
+    /// Конфигуратор, клиент MCP и ожидаемый клиент остаются с `/DisableStartupDialogs`.
+    #[test]
+    fn only_an_interactive_enterprise_client_may_show_startup_dialogs() {
+        let wait = ClientWaitPlan {
+            timeout_ms: 1,
+            execute_path: None,
+            output_path: String::new(),
+            stderr_path: std::path::PathBuf::new(),
+        };
+        for target in [
+            LaunchTargetRequest::thin_client(),
+            LaunchTargetRequest::thick_client(),
+            LaunchTargetRequest::ordinary_application(),
+        ] {
+            assert_eq!(
+                startup_dialogs(target, None),
+                StartupDialogs::Shown,
+                "{target:?}"
+            );
+            assert_eq!(
+                startup_dialogs(target, Some(&wait)),
+                StartupDialogs::Suppressed,
+                "{target:?} awaited"
+            );
+        }
+        assert_eq!(
+            startup_dialogs(LaunchTargetRequest::designer(), None),
+            StartupDialogs::Suppressed
+        );
+        assert_eq!(
+            startup_dialogs(LaunchTargetRequest::client_mcp(), None),
+            StartupDialogs::Suppressed
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn ordinary_launch_app_uses_enterprise_binary_and_ordinary_mode_key() {
@@ -1050,6 +1359,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::ordinary_application(),
                 launch: Default::default(),
@@ -1063,7 +1373,7 @@ mod tests {
         let args = read_args_log(&args_log);
         assert!(args.contains("ENTERPRISE"));
         assert!(args.contains("/RunModeOrdinaryApplication"));
-        assert!(args.contains("/DisableStartupDialogs"));
+        assert!(!args.contains("/DisableStartupDialogs"));
     }
 
     #[cfg(unix)]
@@ -1087,6 +1397,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::client_mcp_with_mode(ClientMcpMode::Thin),
                 launch: Default::default(),
@@ -1104,7 +1415,10 @@ mod tests {
             .contains("v8-runner build"));
         let args = read_args_log(&args_log);
         assert!(args.contains("ENTERPRISE"));
-        assert!(args.contains("/C\nrunMcp;mcpPort=9874"));
+        assert!(args.contains(&format!(
+            "/C\n{}",
+            crate::platform::enterprise::encode_launch_parameter("runMcp;mcpPort=9874")
+        )));
         assert!(!args.contains("/LoadCfg"));
         assert!(!args.contains("-Extension"));
     }
@@ -1120,6 +1434,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::client_mcp_with_mode(ClientMcpMode::Thin),
                 launch: Default::default(),
@@ -1140,6 +1455,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::thin_client(),
                 launch: Default::default(),
@@ -1168,6 +1484,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Launch),
             &config,
             &LaunchRequest {
+                interactive_login: false,
                 via: None,
                 target: LaunchTargetRequest::client_mcp_with_mode(ClientMcpMode::Thin),
                 launch: Default::default(),

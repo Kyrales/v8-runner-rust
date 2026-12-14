@@ -1,6 +1,6 @@
 ---
 id: CTR.WIRE.INFOBASE-DUMP-DATA
-version: 5
+version: 9
 artifact: docs/schemas/command-data/infobase-dump.schema.json
 check:
   - src/command_data.rs::generated_command_data_schemas_are_current
@@ -13,11 +13,16 @@ check:
 пакета, но своим предметом: `subject.kind` здесь — вся база, а не конфигурация внутри неё.
 Формы разведены, потому что состав полей у них расходится и будет расходиться дальше.
 
-**Что изменила версия 5.** Значение `export_or_publication` ушло из общего набора фаз; эта
-форма его не давала. Каждая остановка на безопасной точке теперь пишет прерывание: статус
-`cancelled` и запись с фазой `command_boundary`, а не `failed` без записи. Процесс, которому
-отмена не дала запуститься, тоже называется `command_boundary`, а не `provider_command`:
-работы он не получил. Имена шагов в `steps[]` прежние.
+**Что изменила версия 9.** У квитанции исполнителя в `endpoint` управляемого агента новое поле `live`: взяла ли команда уже живого агента (`reused`), его держатели (`holders`), остался ли он жить (`kept`) и почему нет (`reason`) ([правило](a-receipt-says-whether-the-agent-was-live.md)).
+
+**Что изменила версия 8.** Общая квитанция `provider` получила необязательное поле `reason` (`whole` или `by_changes`) — почему цепочка умолчаний стоит в этом порядке. У этой команды поле допускается схемой, но не пишется: объём упорядочивает цепочку только у `push` и `pull` файловой базы ([правило](../use-cases/the-agent-leads-a-default-chain.md)).
+
+**Что изменила версия 7.** Квитанция `provider` получила необязательное поле
+`endpoint` — точку входа сессии агента, через которую шло исполнение: `mode`
+(`managed`, `attached` или `gate`) и `address` — `host:port` подключения без учётных
+данных. Поле есть, только когда команда открыла сессию агента; у процесса платформы,
+у превью и у отказа до подключения его нет ([правило](a-session-receipt-names-its-endpoint.md)). Прежде квитанция
+точку входа не называла.
 
 ## Пример
 
@@ -31,10 +36,10 @@ check:
   "provider": {
     "selected": null,
     "origin": {"kind": "default"},
-    "skipped": [{"provider": "designer", "reason": "file infobase is not ready: 'build/ib/1Cv8.1CD' is missing or is not a file"}]
+    "skipped": [{"provider": "designer", "reason": "file infobase is not ready: '/home/dev/project/build/ib/1Cv8.1CD' is missing or is not a file"}]
   },
   "artifact_kind": "dt",
-  "output": "build/main.dt",
+  "output": "/home/dev/project/build/main.dt",
   "published": false,
   "target_state": "unchanged",
   "execution": {
@@ -42,7 +47,7 @@ check:
     "errors": [
       {
         "code": "environment_unavailable",
-        "message": "environment unavailable: no provider is ready"
+        "message": "environment unavailable: designer: file infobase is not ready: '/home/dev/project/build/ib/1Cv8.1CD' is missing or is not a file"
       }
     ]
   }

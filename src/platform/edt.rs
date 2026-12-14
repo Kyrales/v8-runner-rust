@@ -18,6 +18,8 @@ use crate::platform::result::PlatformCommandResult;
 use crate::platform::secrets::render_masked_command;
 
 const INTERACTIVE_EDT_ERROR_MARKER: &str = "Run '$exception printStackTrace' for error details";
+// EDT 2026.2.2 uses this for command failures including a duplicate registration.
+const EDT_COMMAND_FAILED: i32 = 204;
 
 #[derive(Debug, Error)]
 pub enum EdtError {
@@ -174,6 +176,69 @@ impl<'a> EdtDsl<'a> {
         )
     }
 
+    /// Looks up the effective name of `export --project`: the source directory basename.
+    /// `project-info` returns structured fields even for a missing registered directory.
+    pub(crate) fn export_project_registration(
+        &self,
+        source: &Path,
+        target: &Path,
+        export: &PlatformCommandResult,
+    ) -> Result<Option<PathBuf>, EdtError> {
+        let process = &export.process;
+        if process.interruption.is_some() {
+            return Ok(None);
+        }
+        let should_inspect = match self.backend {
+            EdtBackend::OneShot { .. } => process.exit_code == EDT_COMMAND_FAILED,
+            _ => {
+                process.outcome().is_err()
+                    || std::fs::read_dir(target).is_ok_and(|mut entries| entries.next().is_none())
+            }
+        };
+        if !should_inspect {
+            return Ok(None);
+        }
+        let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+            return Ok(None);
+        };
+        self.registered_project_location(name)
+    }
+
+    pub(crate) fn registered_project_location(
+        &self,
+        name: &str,
+    ) -> Result<Option<PathBuf>, EdtError> {
+        if name.starts_with('-')
+            || name
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '$' | '`'))
+        {
+            return Ok(None);
+        }
+        let arguments = ["project-info".to_owned(), name.to_owned()];
+        // Gogo treats punctuation as syntax in unquoted arguments. The name check
+        // excludes characters that could escape or interpolate this quoted literal.
+        let info = self.run(
+            &process_arguments(&self.workspace, &arguments),
+            &format!("project-info \"{name}\""),
+            None,
+        )?;
+        if info.process.outcome().is_err() || info.process.interruption.is_some() {
+            return Ok(None);
+        }
+        let stdout = &info.process.stdout;
+        if project_info_field(stdout, "Name") != Some(name) {
+            return Ok(None);
+        }
+        Ok(project_info_field(stdout, "Location")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute()))
+    }
+
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     /// `-command validate --file <out_log> --project-list <source>`
     pub fn validate_project(
         &self,
@@ -251,6 +316,7 @@ impl<'a> EdtDsl<'a> {
                     stdout_log_path: None,
                     stderr_log_path: None,
                     startup_probe: None,
+                    windows_verbatim_args: Vec::new(),
                 };
                 let mut execution_policy = self.execution_policy.clone();
                 execution_policy.timeout = match (
@@ -358,25 +424,21 @@ impl<'a> EdtDsl<'a> {
                 startup_timeout,
                 command_timeout,
             } => {
-                if !manager.has_live_session() {
-                    manager
-                        .execute_blocking(
-                            EdtSessionRequest::service(
-                                render_interactive_change_dir_command(&self.workspace),
-                                Instant::now() + *startup_timeout,
-                            )
-                            .with_cancellation(self.execution_policy.cancellation.clone()),
+                manager
+                    .start_blocking(
+                        &self.workspace,
+                        *startup_timeout,
+                        self.execution_policy.cancellation.clone(),
+                    )
+                    .map_err(|error| {
+                        map_shared_session_error(
+                            &self.binary,
+                            &self.workspace,
+                            &render_interactive_change_dir_command(&self.workspace),
+                            error,
+                            *startup_timeout,
                         )
-                        .map_err(|error| {
-                            map_shared_session_error(
-                                &self.binary,
-                                &self.workspace,
-                                &render_interactive_change_dir_command(&self.workspace),
-                                error,
-                                *startup_timeout,
-                            )
-                        })?;
-                }
+                    })?;
                 let effective_timeout = match (
                     self.remaining_budget_cap(self.timeout),
                     self.remaining_budget_cap(self.execution_policy.timeout),
@@ -394,11 +456,18 @@ impl<'a> EdtDsl<'a> {
                 );
                 let deadline = Instant::now() + effective_timeout;
                 // Политика DSL без отметки — шаг самой платформы: его команда служебная.
+                // Класс шага сессия соблюдает: критический она доводит до исхода.
+                let safety = self.execution_policy.safety;
                 let request = match self.execution_policy.work.clone() {
-                    Some(work) => {
-                        EdtSessionRequest::new(interactive_command.to_owned(), deadline, work)
+                    Some(work) => EdtSessionRequest::new(
+                        interactive_command.to_owned(),
+                        deadline,
+                        work,
+                        safety,
+                    ),
+                    None => {
+                        EdtSessionRequest::service(interactive_command.to_owned(), deadline, safety)
                     }
-                    None => EdtSessionRequest::service(interactive_command.to_owned(), deadline),
                 };
                 let output = manager
                     .execute_blocking(
@@ -430,7 +499,7 @@ impl<'a> EdtDsl<'a> {
                     exit_code,
                     stdout: output.stdout,
                     stderr: output.stderr,
-                    interruption: None,
+                    interruption: output.interruption,
                 }
             }
         };
@@ -659,7 +728,7 @@ fn render_interactive_output_for_log(output: &str) -> String {
 
     let mut rendered = trimmed.replace('\n', "\\n");
     if rendered.len() > MAX_LEN {
-        rendered.truncate(MAX_LEN);
+        rendered.truncate(rendered.floor_char_boundary(MAX_LEN));
         rendered.push_str("...");
     }
     rendered
@@ -667,6 +736,17 @@ fn render_interactive_output_for_log(output: &str) -> String {
 
 fn output_indicates_interactive_command_error(stdout: &str, stderr: &str) -> bool {
     stdout.contains(INTERACTIVE_EDT_ERROR_MARKER) || stderr.contains(INTERACTIVE_EDT_ERROR_MARKER)
+}
+
+fn project_info_field<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
+    let mut values = stdout.lines().filter_map(|line| {
+        let value = line.trim_start().strip_prefix(key)?;
+        value
+            .starts_with(char::is_whitespace)
+            .then(|| value.trim_start())
+    });
+    let value = values.next()?;
+    (values.next().is_none() && !value.is_empty()).then_some(value)
 }
 
 fn export_command_arguments(project_name: &str, target: &Path) -> Vec<String> {
@@ -768,9 +848,17 @@ mod tests {
         render_interactive_validate_command, EdtDsl, EdtError, INTERACTIVE_EDT_ERROR_MARKER,
     };
     use crate::config::model::{
-        AppConfig, BuildConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig,
-        ToolsConfig,
+        AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig, ToolsConfig,
     };
+
+    #[test]
+    fn project_info_requires_unambiguous_structured_fields() {
+        let path = "/sample with spaces/configuration";
+        let info = format!("Name                Продажи (2026)+\nLocation            {path}\n");
+        assert_eq!(super::project_info_field(&info, "Location"), Some(path));
+        let ambiguous = format!("{info}Location            /another");
+        assert_eq!(super::project_info_field(&ambiguous, "Location"), None);
+    }
     use crate::platform::edt_session::{EdtSessionHostOptions, EdtSessionManager};
     use crate::platform::process::{
         ProcessError, ProcessExecutionPolicy, ProcessExecutor, ProcessInterruptionAction,
@@ -851,6 +939,7 @@ mod tests {
 
     fn sample_shared_config(base_path: &Path, work_path: &Path, edt_cli_path: &Path) -> AppConfig {
         AppConfig {
+            local_path: base_path.join(".local"),
             base_path: base_path.to_path_buf(),
             work_path: work_path.to_path_buf(),
             format: SourceFormat::Edt,
@@ -859,12 +948,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: PathBuf::from("main"),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: Default::default(),
                 enterprise: Default::default(),
@@ -1360,6 +1451,119 @@ mod tests {
         assert!(commands.contains("import --project /tmp/second-project"));
     }
 
+    /// Общая сессия соблюдает класс шага, как одноразовый EDT: отмену и истёкший предел
+    /// критического шага она откладывает до его исхода — команда доводится до подсказки, а
+    /// ответ называет отложенное прерывание.
+    #[cfg(unix)]
+    #[test]
+    fn shared_session_defers_the_interruption_of_a_critical_step() {
+        for reason in [
+            ProcessInterruptionReason::Cancelled,
+            ProcessInterruptionReason::TimedOut,
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let script = dir.path().join("1cedtcli");
+            let started = dir.path().join("export-started");
+            let finished = dir.path().join("export-finished");
+            let base = dir.path().join("base");
+            let work = dir.path().join("work");
+            fs::create_dir_all(base.join("main")).expect("source dir");
+            write_script(
+                &script,
+                &format!(
+                    "set -eu\n\
+                     prompt() {{ printf '1C:EDT>'; }}\n\
+                     current_dir=\"\"\n\
+                     prev=\"\"\n\
+                     for arg in \"$@\"; do\n\
+                       if [ \"$prev\" = \"-data\" ]; then current_dir=\"$arg\"; fi\n\
+                       prev=\"$arg\"\n\
+                     done\n\
+                     prompt\n\
+                     while IFS= read -r line; do\n\
+                       eval \"set -- $line\"\n\
+                       cmd=\"${{1:-}}\"\n\
+                       if [ \"$#\" -gt 0 ]; then shift; fi\n\
+                       case \"$cmd\" in\n\
+                         cd)\n\
+                           if [ \"$#\" -eq 0 ]; then\n\
+                             printf '%s\\n' \"$current_dir\"\n\
+                           else\n\
+                             current_dir=\"$1\"\n\
+                           fi\n\
+                           prompt\n\
+                           ;;\n\
+                         export)\n\
+                           : > '{started}'\n\
+                           sleep 2.5\n\
+                           : > '{finished}'\n\
+                           prompt\n\
+                           ;;\n\
+                         *)\n\
+                           prompt\n\
+                           ;;\n\
+                       esac\n\
+                     done\n",
+                    started = started.display(),
+                    finished = finished.display(),
+                ),
+            );
+            let config = sample_shared_config(&base, &work, &script);
+            let manager = Arc::new(
+                EdtSessionManager::for_config(
+                    &config,
+                    EdtSessionHostOptions::for_cli_command(&config),
+                )
+                .expect("manager"),
+            );
+            let cancellation = CancellationToken::new();
+            let by_timeout = reason == ProcessInterruptionReason::TimedOut;
+            let operator = (!by_timeout).then(|| {
+                crate::platform::process::cancel_when_started(&started, cancellation.clone())
+            });
+            let dsl = EdtDsl::new_shared_session(
+                script,
+                work.join("edt-workspace"),
+                manager.clone(),
+                Duration::from_millis(config.tools.edt_cli.startup_timeout_ms),
+                Duration::from_millis(config.tools.edt_cli.command_timeout_ms),
+                ProcessExecutionPolicy::new(
+                    by_timeout.then_some(Duration::from_millis(1500)),
+                    cancellation,
+                    ProcessInterruptionSafety::CriticalNonAbortable,
+                    WorkGiven::for_command(),
+                ),
+            )
+            .expect("shared dsl");
+
+            let result = dsl
+                .export_project("project", Path::new("/tmp/out"))
+                .unwrap_or_else(|error| panic!("{reason:?}: the step is deferred: {error:?}"));
+            if let Some(operator) = operator {
+                assert!(
+                    operator.join().expect("operator"),
+                    "the export never marked its start"
+                );
+            }
+
+            assert!(
+                finished.exists(),
+                "{reason:?}: the critical command ran to its end"
+            );
+            assert_eq!(result.process.exit_code, 0);
+            assert_eq!(
+                result.process.interruption,
+                Some(crate::platform::process::ProcessInterruption {
+                    reason,
+                    action: ProcessInterruptionAction::Deferred,
+                }),
+                "{reason:?}"
+            );
+            drop(dsl);
+            manager.shutdown().expect("shutdown");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn interactive_dsl_treats_exception_marker_as_command_failure() {
@@ -1681,21 +1885,13 @@ OUT\n\
             );
             let cancellation = CancellationToken::new();
             let work = WorkGiven::for_command();
-            let operator = {
-                let cancellation = cancellation.clone();
-                let marker = if cancel_during_cd {
-                    cd_marker.clone()
-                } else {
-                    export_marker.clone()
-                };
-                thread::spawn(move || {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                    while !marker.exists() && std::time::Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    cancellation.cancel();
-                })
+            let marker = if cancel_during_cd {
+                &cd_marker
+            } else {
+                &export_marker
             };
+            let operator =
+                crate::platform::process::cancel_when_started(marker, cancellation.clone());
             let dsl = EdtDsl::new_interactive(
                 script,
                 dir.path().join("ws"),
@@ -1713,7 +1909,10 @@ OUT\n\
             let error = dsl
                 .export_project("project", Path::new("/tmp/out"))
                 .expect_err("cancelled error");
-            operator.join().expect("operator");
+            assert!(
+                operator.join().expect("operator"),
+                "the command never marked its start"
+            );
 
             let delivered = !cancel_during_cd;
             assert!(

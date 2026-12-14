@@ -11,12 +11,12 @@ use crate::platform::connection::V8Connection;
 use crate::support::error::AppError;
 use crate::use_cases::context::ExecutionContext;
 use crate::use_cases::dump_config;
-use crate::use_cases::request::{DumpModeRequest, DumpRequest};
-use crate::use_cases::result::{stamp_dispatch, UseCaseError, UseCaseFailure, UseCaseResult};
+use crate::use_cases::ignored_files::{ProjectGitignore, LOCAL_CONFIG_FILE_NAME};
+use crate::use_cases::request::{DumpModeRequest, DumpRequest, ForceWayOut};
+use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
+use crate::use_cases::workspace_lock::is_workspace_lock_file;
 
 const CONFIG_FILE_NAME: &str = "v8project.yaml";
-const LOCAL_CONFIG_FILE_NAME: &str = "v8project.local.yaml";
-const GITIGNORE_FILE_NAME: &str = ".gitignore";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapRequest {
@@ -148,16 +148,21 @@ fn run_bootstrap(context: &ExecutionContext, plan: &ClonePlan) -> UseCaseResult<
     let request = &plan.request;
     let written;
     let LoadedConfig { config, warnings } = if plan.is_preview() {
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), request.force)
+            .map_err(UseCaseFailure::without_payload)?;
         &plan.settings
     } else {
         // Под замком файлы проекта проверяются заново: другой клон мог написать их между
-        // планом и замком. Каталог исходников — нет: его мог завести сам замок, если он
+        // планом и замком. Пустоту каталога спрашивают только здесь: занятый замок — свой
+        // отказ, и он приходит раньше отказа «каталог не пуст». Каталог исходников — нет: его мог завести сам замок, если он
         // совпадает с `workPath`. Отмена, пришедшая до записи, не оставляет полупроекта.
         refuse_existing(
             &[&plan.paths.config_path, &plan.paths.local_config_path],
             request.force,
         )
         .map_err(UseCaseFailure::without_payload)?;
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), request.force)
+            .map_err(UseCaseFailure::without_payload)?;
         if let Some(error) = crate::use_cases::interruption::pending_interruption_error(
             context,
             "before the project was written",
@@ -194,6 +199,8 @@ fn run_bootstrap(context: &ExecutionContext, plan: &ClonePlan) -> UseCaseResult<
         extension: None,
         objects: Vec::new(),
         discard_uncommitted: false,
+        // Клонирование не отправляет к замене каталога: выход из отказа — сохранить работу.
+        force_way_out: ForceWayOut::Withheld,
     };
     match dump_config::execute(context, config, &dump_request) {
         Ok(dump) => Ok(bootstrap_result(
@@ -205,7 +212,7 @@ fn run_bootstrap(context: &ExecutionContext, plan: &ClonePlan) -> UseCaseResult<
         Err(failure) => {
             let error = failure.error;
             let message = redact_message(error.message(), request);
-            let redacted_error = UseCaseError::new(error.kind(), message.clone());
+            let redacted_error = error.with_message(message.clone());
             let payload_message = failure
                 .payload
                 .as_ref()
@@ -252,25 +259,44 @@ fn written_settings(paths: &BootstrapPaths) -> Result<LoadedConfig, AppError> {
 
 #[derive(Debug, Clone)]
 struct BootstrapPaths {
+    /// Каталог проекта, разрешённый от написания пользователя.
+    project_dir: PathBuf,
     config_path: PathBuf,
     local_config_path: PathBuf,
-    gitignore_path: PathBuf,
+    gitignore: ProjectGitignore,
+    /// Каталог исходников, разрешённый от каталога проекта: его создаёт клон и в него
+    /// выгружает платформа.
     source_dir: PathBuf,
+    /// Тот же каталог, как его запишет `v8project.yaml`: относительный — в написании
+    /// пользователя, чтобы закоммиченный файл не получил родных разделителей одной ОС.
+    source_path_in_config: String,
 }
 
 impl BootstrapPaths {
     fn new(project_dir: &Path, source_dir: &Path) -> Self {
+        let resolved = crate::support::path::resolve_from(project_dir, source_dir);
         Self {
+            project_dir: project_dir.to_path_buf(),
             config_path: project_dir.join(CONFIG_FILE_NAME),
             local_config_path: project_dir.join(LOCAL_CONFIG_FILE_NAME),
-            gitignore_path: project_dir.join(GITIGNORE_FILE_NAME),
-            source_dir: if source_dir.is_absolute() {
-                source_dir.to_path_buf()
-            } else {
-                project_dir.join(source_dir)
-            },
+            gitignore: ProjectGitignore::locate(project_dir, project_dir),
+            source_path_in_config: source_path_in_config(project_dir, source_dir, &resolved),
+            source_dir: resolved,
         }
     }
+}
+
+/// Относительный каталог записывается как его написал пользователь; абсолютный внутри
+/// проекта — относительным к проекту, вне его — целиком.
+fn source_path_in_config(project_dir: &Path, spelled: &Path, resolved: &Path) -> String {
+    if spelled.is_relative() {
+        return spelled.display().to_string();
+    }
+    resolved
+        .strip_prefix(project_dir)
+        .unwrap_or(resolved)
+        .display()
+        .to_string()
 }
 
 /// Каталог проекта разрешается, но не создаётся: боевой прогон заводит его замком
@@ -321,8 +347,113 @@ fn refuse_existing(targets: &[&Path], force: bool) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Каталог журналов под `workPath`. Проверка пустоты его не читает: в нём может лежать и
+/// журнал прежних запусков.
+const WORK_PATH_LOGS_DIR: &str = "logs";
+
+/// Клон пишет проект только в пустой каталог: пустым считается каталог, где нет ничего,
+/// кроме `.git`. Проверка идёт после замков, а замок и журнал уже могут лежать в `workPath`
+/// нового проекта, а признак нового владельца и замок памяти — в `localPath`. Поэтому они не
+/// в счёт, только пока в них нет ничего, кроме того, что называет [`foreign_in`]; любой другой
+/// файл или каталог — «не пуст».
+/// `--force` снимает отказ, как и запрет перезаписи. Каталога ещё нет — он пуст.
+fn refuse_a_non_empty_project_dir(
+    paths: &BootstrapPaths,
+    config: &AppConfig,
+    force: bool,
+) -> Result<(), AppError> {
+    let work_path = config.work_path.as_path();
+    let local_path = config.local_path.as_path();
+    if force {
+        return Ok(());
+    }
+    let project_dir = &paths.project_dir;
+    let refuse = |path: PathBuf| {
+        AppError::Validation(format!(
+            "clone target is not empty: {} holds {} (clone writes into an empty directory; use --force to clone into this one)",
+            project_dir.display(),
+            path.display()
+        ))
+    };
+    for entry in directory_entries(project_dir)? {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        if let Some(foreign) = foreign_in(&entry.path(), work_path, local_path)? {
+            return Err(refuse(foreign));
+        }
+    }
+    Ok(())
+}
+
+/// Первое чужое под `path`. Сам `workPath` держит только файлы замка, каталог журналов `logs/`
+/// целиком и свой `.gitignore`; `localPath` — то, что заводит подготовка каталога (`.gitignore`
+/// и файлы замков), и память о базах, в которой граница записала только признак нового
+/// владельца и замок памяти. Каталоги на пути к ним не держат ничего другого; на пути к
+/// `workPath` лежит и `.gitignore` со строкой `*` родителя `.build`, которого раннер завёл сам.
+fn foreign_in(
+    path: &Path,
+    work_path: &Path,
+    local_path: &Path,
+) -> Result<Option<PathBuf>, AppError> {
+    let entries = if path == work_path || path == local_path {
+        directory_entries(path)?
+    } else if work_path.starts_with(path) || local_path.starts_with(path) {
+        if !path.is_dir() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        directory_entries(path)?
+    } else {
+        return Ok(Some(path.to_path_buf()));
+    };
+    for inner in entries {
+        let name = inner.file_name();
+        let inner_path = inner.path();
+        let prepared = if path == work_path {
+            is_workspace_lock_file(&name)
+                || (name == WORK_PATH_LOGS_DIR && inner_path.is_dir())
+                || (name == crate::support::local_dir::LOCAL_DIR_GITIGNORE && inner_path.is_file())
+        } else if path == local_path {
+            (inner_path.is_file()
+                && (crate::support::local_dir::is_own_file(&name)
+                    || crate::use_cases::infobase_lock::is_infobase_lock_file(&name)))
+                || (name == "infobases"
+                    && crate::use_cases::exchange_guard::holds_only_new_owner_marks(&inner_path))
+        } else {
+            work_path.starts_with(path)
+                && name == crate::support::local_dir::LOCAL_DIR_GITIGNORE
+                && crate::support::local_dir::is_ignore_everything(&inner_path)
+        };
+        if prepared {
+            continue;
+        }
+        if path == work_path || path == local_path {
+            return Ok(Some(inner_path));
+        }
+        if let Some(foreign) = foreign_in(&inner_path, work_path, local_path)? {
+            return Ok(Some(foreign));
+        }
+    }
+    Ok(None)
+}
+
+/// Записи каталога; каталога нет — записей нет.
+fn directory_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, AppError> {
+    let read_error = |error: std::io::Error| {
+        AppError::Runtime(format!(
+            "failed to read directory '{}': {error}",
+            dir.display()
+        ))
+    };
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>().map_err(read_error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(read_error(error)),
+    }
+}
+
 fn write_bootstrap_files(paths: &BootstrapPaths, text: &ProjectText<'_>) -> Result<(), AppError> {
-    let project_dir = paths.config_path.parent().unwrap_or(Path::new("."));
+    let project_dir = &paths.project_dir;
     // Каталог проекта создаётся не при разрешении пути: план ничего не пишет. Боевой
     // прогон заводит его уже замком `workPath` внутри проекта, здесь он лишь гарантирован.
     std::fs::create_dir_all(project_dir).map_err(|error| {
@@ -337,7 +468,7 @@ fn write_bootstrap_files(paths: &BootstrapPaths, text: &ProjectText<'_>) -> Resu
             paths.config_path.display()
         ))
     })?;
-    ensure_gitignore(paths)?;
+    paths.gitignore.ensure()?;
     std::fs::write(&paths.local_config_path, text.local_overlay).map_err(|error| {
         AppError::Runtime(format!(
             "failed to write local config file '{}': {error}",
@@ -353,11 +484,10 @@ fn write_bootstrap_files(paths: &BootstrapPaths, text: &ProjectText<'_>) -> Resu
 }
 
 fn render_main_config(paths: &BootstrapPaths, request: &BootstrapRequest) -> String {
-    let source_path = relative_to_project(&paths.config_path, &paths.source_dir);
     format!(
-        "# yaml-language-server: $schema={}\n# Generated by v8-runner clone\nworkPath: 'build'\nformat: DESIGNER\nsource-set:\n  - name: 'main'\n    type: CONFIGURATION\n    path: '{}'\ntools:\n  platform:\n    version: '{}'\npush:\n  partialLoadThreshold: 20\n",
+        "# yaml-language-server: $schema={}\n# Generated by v8-runner clone\nformat: DESIGNER\nsource-set:\n  - name: 'main'\n    type: CONFIGURATION\n    path: '{}'\ntools:\n  platform:\n    version: '{}'\n",
         main_config_schema_url(),
-        escape_yaml(&source_path),
+        escape_yaml(&paths.source_path_in_config),
         escape_yaml(&request.platform_version),
     )
 }
@@ -387,60 +517,6 @@ fn render_local_config(request: &BootstrapRequest) -> String {
         ));
     }
     yaml
-}
-
-fn ensure_gitignore(paths: &BootstrapPaths) -> Result<(), AppError> {
-    let pattern = LOCAL_CONFIG_FILE_NAME;
-    if paths.gitignore_path.exists() {
-        let mut content = std::fs::read_to_string(&paths.gitignore_path).map_err(|error| {
-            AppError::Runtime(format!(
-                "failed to read gitignore file '{}': {error}",
-                paths.gitignore_path.display()
-            ))
-        })?;
-        if gitignore_mentions_local_config(&content) {
-            return Ok(());
-        }
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(pattern);
-        content.push('\n');
-        std::fs::write(&paths.gitignore_path, content).map_err(|error| {
-            AppError::Runtime(format!(
-                "failed to write gitignore file '{}': {error}",
-                paths.gitignore_path.display()
-            ))
-        })?;
-        return Ok(());
-    }
-    std::fs::write(&paths.gitignore_path, format!("{pattern}\n")).map_err(|error| {
-        AppError::Runtime(format!(
-            "failed to write gitignore file '{}': {error}",
-            paths.gitignore_path.display()
-        ))
-    })
-}
-
-fn gitignore_mentions_local_config(content: &str) -> bool {
-    content.lines().any(|line| {
-        let line = line.trim();
-        !line.is_empty()
-            && !line.starts_with('#')
-            && !line.starts_with('!')
-            && matches!(
-                line,
-                LOCAL_CONFIG_FILE_NAME | "/v8project.local.yaml" | "**/v8project.local.yaml"
-            )
-    })
-}
-
-fn relative_to_project(config_path: &Path, path: &Path) -> String {
-    let project_dir = config_path.parent().unwrap_or(Path::new("."));
-    path.strip_prefix(project_dir)
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }
 
 fn render_bootstrap_connection(connection: &str) -> String {
@@ -530,7 +606,7 @@ fn bootstrap_result(
         ok: outcome.ok,
         path: paths.config_path.clone(),
         local_path: paths.local_config_path.clone(),
-        gitignore_path: paths.gitignore_path.clone(),
+        gitignore_path: paths.gitignore.path().to_path_buf(),
         source_dir: paths.source_dir.clone(),
         dump_target_path: paths.source_dir.clone(),
         dumped: outcome.dumped,
@@ -613,6 +689,20 @@ mod tests {
         );
     }
 
+    /// `clone` не пишет ключ порога частичной загрузки: валидация его отвергает
+    /// (`INV.CONFIG.PARTIAL-LOAD-THRESHOLD-KEY-IS-REJECTED`).
+    #[test]
+    fn a_cloned_project_carries_no_partial_load_threshold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = std::fs::canonicalize(dir.path()).expect("canonical");
+        let request = request(&project_dir, "File=/tmp/source ib");
+        let paths = BootstrapPaths::new(&project_dir, &request.source_dir);
+
+        let main = render_main_config(&paths, &request);
+
+        assert!(!main.contains("partialLoadThreshold"), "{main}");
+    }
+
     /// Боевой план клона во временном каталоге: запись и выгрузка ещё впереди.
     fn written_plan(dir: &Path) -> ClonePlan {
         let project_dir = std::fs::canonicalize(dir).expect("canonical");
@@ -661,6 +751,48 @@ mod tests {
         assert!(!plan.paths.local_config_path.exists());
     }
 
+    /// Повторный клон не спотыкается о `localPath`, который завёл замок прежнего: в нём лишь
+    /// `.gitignore` и файлы замков. Любой другой файл в нём — непустой каталог.
+    #[test]
+    fn a_local_path_holding_only_its_preparation_does_not_make_the_directory_non_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = written_plan(dir.path());
+        let local = plan.config().local_dir();
+        local.prepare().expect("prepared");
+        for lock in [".lock", ".lock.json", ".db.v8-runner.infobase.lock"] {
+            std::fs::write(local.path().join(lock), "").expect("lock file");
+        }
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), false)
+            .expect("only the preparation lies there");
+
+        std::fs::create_dir_all(local.path().join("db")).expect("a base");
+        let refused = refuse_a_non_empty_project_dir(&plan.paths, plan.config(), false)
+            .expect_err("a base is not a preparation");
+        assert!(refused.to_string().contains("is not empty"), "{refused}");
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), true).expect("forced");
+    }
+
+    /// Вложенный `localPath` тоже не в счёт: каталоги над ним держат только путь к нему.
+    #[test]
+    fn a_nested_local_path_holding_only_its_preparation_does_not_make_the_directory_non_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut plan = written_plan(dir.path());
+        plan.settings.config.local_path = plan.paths.project_dir.join("state").join("personal");
+        let local = plan.config().local_dir();
+        local.prepare().expect("prepared");
+        std::fs::write(local.path().join(".lock"), "").expect("lock file");
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), false)
+            .expect("only the way to the prepared localPath");
+
+        std::fs::write(local.path().join(".lockdown"), "").expect("not a lock");
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), false)
+            .expect_err("a file that only looks like a lock");
+        std::fs::remove_file(local.path().join(".lockdown")).expect("removed");
+        std::fs::write(plan.paths.project_dir.join("state").join("notes.txt"), "").expect("beside");
+        refuse_a_non_empty_project_dir(&plan.paths, plan.config(), false)
+            .expect_err("a file beside the way to localPath");
+    }
+
     /// Замок взят по настройкам плана, и написанный проект обязан назвать тот же
     /// `workPath`: иначе выгрузка шла бы под замком чужого каталога.
     #[test]
@@ -690,10 +822,11 @@ mod tests {
         assert!(!project_dir.exists());
         assert_eq!(
             resolved,
-            std::fs::canonicalize(dir.path())
-                .expect("canonical root")
-                .join("nested")
-                .join("project")
+            crate::support::path::normalize_windows_verbatim_path(
+                &dir.path().canonicalize().expect("canonical root"),
+            )
+            .join("nested")
+            .join("project")
         );
     }
 }

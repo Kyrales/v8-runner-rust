@@ -12,13 +12,13 @@ const V8_CONFIGURATION_NATURE: &str = "com._1c.g5.v8.dt.core.V8ConfigurationNatu
 const V8_EXTENSION_NATURE: &str = "com._1c.g5.v8.dt.core.V8ExtensionNature";
 const EDT_RUNTIME_VERSION: &str = "8.3.27";
 
-/// Прежний глобальный `builder` в тестовых конфигах: `DESIGNER` — умолчания матрицы,
+/// Прежний глобальный `builder` в тестовых конфигах: `DESIGNER` — Конфигуратор первым,
 /// `IBCMD` — `ibcmd` всюду, где у операции есть развилка.
 fn providers_yaml(builder: &str) -> &'static str {
     if builder == "IBCMD" {
-        "providers:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\n"
+        "providers:\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\n"
     } else {
-        ""
+        support::DESIGNER_LEADS
     }
 }
 
@@ -109,7 +109,7 @@ fn write_config(path: &Path, base_path: &Path, work_path: &Path, platform_path: 
         work_path,
         platform_path,
         "DESIGNER",
-        "File=/tmp/ib",
+        "File=ib",
     );
 }
 
@@ -141,7 +141,7 @@ fn write_config_with_builder_and_infobase(
     infobase_yaml: &str,
 ) {
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\n{}infobase:\n{}build:\n  partialLoadThreshold: 20\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\n  - name: ext\n    type: EXTENSION\n    path: project/ext\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\n{}infobase:\n{}source-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\n  - name: ext\n    type: EXTENSION\n    path: project/ext\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         providers_yaml(builder),
         infobase_yaml,
@@ -181,6 +181,17 @@ fn write_live_workspace_lock(work_path: &Path, command: &str) {
     .expect("workspace lock sidecar");
 }
 
+/// Память о базе `File=ib` проекта в `dir`, как после её создания раннером: тесты ниже
+/// начинают не с первого знакомства.
+fn remember(dir: &Path, sets: &[support::memory::Set<'_>]) {
+    support::memory::remember_base(
+        dir,
+        "origin",
+        support::memory::Base::File(&dir.join("ib")),
+        sets,
+    );
+}
+
 fn setup_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
@@ -218,6 +229,13 @@ fn setup_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 
     write_build_script(&binary_path, None);
     write_config(&config_path, &base_path, &work_path, &binary_path);
+    remember(
+        dir.path(),
+        &[
+            support::memory::Set::configuration("main", &base_path.join("main")),
+            support::memory::Set::extension("ext", &base_path.join("ext")),
+        ],
+    );
 
     (dir, config_path, binary_path, work_path)
 }
@@ -272,7 +290,14 @@ fn setup_ibcmd_project() -> (
         &work_path,
         &binary_path,
         "IBCMD",
-        "File=/tmp/ib",
+        "File=ib",
+    );
+    remember(
+        dir.path(),
+        &[
+            support::memory::Set::configuration("main", &base_path.join("main")),
+            support::memory::Set::extension("ext", &base_path.join("ext")),
+        ],
     );
 
     (
@@ -316,12 +341,19 @@ fn setup_edt_ibcmd_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     write_edt_script(&edt_cli_path, &edt_calls_log);
 
     let config = format!(
-        "workPath: '{}'\nformat: EDT\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n  connection: 'File=/tmp/ib'\nbuild:\n  partialLoadThreshold: 20\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: EDT\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
         work_path.display(),
         ibcmd_path.display(),
         edt_cli_path.display(),
     );
     fs::write(&config_path, config).expect("config");
+    remember(
+        dir.path(),
+        &[support::memory::Set::configuration(
+            "configuration",
+            &base_path.join("configuration"),
+        )],
+    );
 
     (dir, config_path, ibcmd_calls_log, edt_calls_log)
 }
@@ -376,18 +408,59 @@ fn setup_edt_extension_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
     write_edt_script(&edt_cli_path, &edt_calls_log);
 
     let config = format!(
-        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nbuild:\n  partialLoadThreshold: 20\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\n  - name: client_mcp\n    type: EXTENSION\n    path: project/exts/client-mcp\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\n  - name: client_mcp\n    type: EXTENSION\n    path: project/exts/client-mcp\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
         work_path.display(),
         platform_path.display(),
         edt_cli_path.display(),
     );
     fs::write(&config_path, config).expect("config");
+    remember(
+        dir.path(),
+        &[
+            support::memory::Set::configuration("configuration", &base_path.join("configuration")),
+            support::memory::Set::extension("client_mcp", &base_path.join("exts/client-mcp")),
+        ],
+    );
 
     (dir, config_path, work_path)
 }
 
 /// Всё, что лежит в рабочем каталоге после превью. Пусто оно быть обязано целиком:
 /// `DEC.2026-09-23.A-PREVIEW-LEAVES-NO-TRACE` не оставляет превью и журнала.
+/// Память о базе `File=<tmp>/ib` (`infobase:` — база `origin`) у набора EDT `configuration`.
+fn remember_edt_configuration(work_path: &Path, tmp: &str, base_path: &Path) {
+    support::memory::remember_base(
+        work_path.parent().expect("project"),
+        "origin",
+        support::memory::Base::File(&Path::new(tmp).join("ib")),
+        &[support::memory::Set::configuration(
+            "configuration",
+            &base_path.join("configuration"),
+        )],
+    );
+}
+
+/// Память о базе публичным путём — перезаписью `push --force`: тест дальше проверяет полную
+/// загрузку `--full`, которая проверки памяти проходит.
+fn force_push(config_path: &Path, current_dir: &Path) {
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "--force",
+        ])
+        .current_dir(current_dir)
+        .output()
+        .expect("run command");
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn left_in_work_path(work_path: &Path) -> Vec<String> {
     fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
         let Ok(read) = fs::read_dir(dir) else {
@@ -444,6 +517,8 @@ fn write_edt_external_project(path: &Path, name: &str) {
 /// пропажа поиска у одного из них прошла бы молча.
 #[test]
 fn a_planned_edt_build_refuses_when_the_utility_that_would_load_it_is_missing() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     for (providers, missing) in [("", "1cv8"), ("providers:\n  build: ibcmd\n", "ibcmd")] {
         let dir = temp_workspace();
         let base_path = dir.path().join("project");
@@ -468,13 +543,15 @@ fn a_planned_edt_build_refuses_when_the_utility_that_would_load_it_is_missing() 
         fs::write(
             &config_path,
             format!(
-                "workPath: '{}'\nformat: EDT\n{providers}infobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n    strict: true\n    version: '8.3.27'\n  edt_cli:\n    path: '{}'\n",
+                "workPath: '{}'\nformat: EDT\n{providers}infobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n    strict: true\n    version: '8.3.27'\n  edt_cli:\n    path: '{}'\n",
                 work_path.display(),
                 empty_platform.display(),
                 edt_cli_path.display()
             ),
         )
         .expect("config");
+        // Превью без памяти о базе отказало бы `untracked_base` раньше поиска утилит.
+        remember_edt_configuration(&work_path, &tmp, &base_path);
 
         let output = v8_runner_command()
             .args([
@@ -520,6 +597,8 @@ fn a_planned_edt_build_refuses_when_the_utility_that_would_load_it_is_missing() 
 /// нарушение здесь дороже прочих.
 #[test]
 fn a_planned_edt_build_does_not_load_the_generated_designer_files() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -557,7 +636,7 @@ fn a_planned_edt_build_does_not_load_the_generated_designer_files() {
     fs::write(
         &config_path,
         format!(
-            "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
+            "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
             work_path.display(),
             platform_path.display(),
             edt_cli_path.display()
@@ -566,7 +645,12 @@ fn a_planned_edt_build_does_not_load_the_generated_designer_files() {
     .expect("config");
 
     let seed = v8_runner_command()
-        .args(["--config", &config_path.display().to_string(), "build"])
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "--force",
+        ])
         .output()
         .expect("seed build");
     assert!(
@@ -578,10 +662,14 @@ fn a_planned_edt_build_does_not_load_the_generated_designer_files() {
     // Состояние Конфигуратора теряется — так выглядит база после оборванного прогона.
     // Этап EDT при этом остаётся пройденным, и загрузка планируется заново.
     let designer_state = work_path
-        .join("hash-storages")
-        .join("designer-configuration.redb");
+        .with_file_name(".local")
+        .join("infobases/origin/hashes")
+        .join("configuration.redb");
     fs::remove_file(&designer_state).expect("drop designer state");
     fs::remove_file(&v8_calls_log).expect("drop calls log");
+    // Без хеш-памяти и без ответа о поколении превью отказало бы `untracked_base`: база здесь
+    // помнится записью поколения, как после её создания раннером.
+    remember_edt_configuration(&work_path, &tmp, &base_path);
 
     let output = v8_runner_command()
         .args([
@@ -633,6 +721,8 @@ fn a_planned_edt_build_does_not_load_the_generated_designer_files() {
 /// превью не делает ничего из этого (`INV.CLI.PREVIEW-DISPATCHES-NOTHING`).
 #[test]
 fn a_planned_edt_build_does_not_export_the_external_artifacts() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -659,13 +749,16 @@ fn a_planned_edt_build_does_not_export_the_external_artifacts() {
     fs::write(
         &config_path,
         format!(
-            "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\n  - name: processors\n    type: EXTERNAL_DATA_PROCESSORS\n    path: project/processors\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
+            "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\n  - name: processors\n    type: EXTERNAL_DATA_PROCESSORS\n    path: project/processors\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n",
             work_path.display(),
             platform_path.display(),
             edt_cli_path.display()
         ),
     )
     .expect("config");
+    // Превью без памяти о базе отказало бы `untracked_base`; сама память — не след превью.
+    remember_edt_configuration(&work_path, &tmp, &base_path);
+    let remembered = left_in_work_path(&work_path);
 
     let output = v8_runner_command()
         .args([
@@ -687,7 +780,10 @@ fn a_planned_edt_build_does_not_export_the_external_artifacts() {
     );
     // Подметается весь рабочий каталог, а не три имени: перечень пропустил бы и журнал
     // платформы, и staging, и всякий новый каталог.
-    let left = left_in_work_path(&work_path);
+    let left: Vec<String> = left_in_work_path(&work_path)
+        .into_iter()
+        .filter(|path| !remembered.contains(path))
+        .collect();
     assert!(
         left.is_empty(),
         "превью оставило в рабочем каталоге: {left:?}"
@@ -736,7 +832,7 @@ fn build_dry_run_plans_every_source_set_without_dispatching_designer() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
-            "--full-rebuild",
+            "--full",
             "--dry-run",
         ])
         .output()
@@ -770,6 +866,122 @@ fn build_dry_run_plans_every_source_set_without_dispatching_designer() {
         !work_path.join("hash-storages").exists(),
         "preview committed change-detection state"
     );
+    assert!(
+        !work_path
+            .with_file_name(".local")
+            .join("infobases/origin/hashes")
+            .exists(),
+        "preview committed infobase change-detection state"
+    );
+}
+
+fn configure_extension_dependency(config_path: &Path) {
+    let mut config: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(config_path).expect("read config"))
+            .expect("parse config");
+    let sets = config["source-set"].as_sequence_mut().expect("source sets");
+    assert_eq!(sets[1]["name"].as_str(), Some("ext"));
+    sets[1]["dependsOn"] = serde_yaml::to_value(["main"]).expect("dependency sequence");
+    sets.swap(0, 1);
+    fs::write(config_path, serde_yaml::to_string(&config).expect("yaml")).expect("write config");
+}
+
+#[test]
+fn scoped_push_preview_includes_the_declared_base_before_its_extension() {
+    let (dir, config_path, binary_path, _) = setup_project();
+    let marker = dir.path().join("designer-ran.marker");
+    write_script(
+        &binary_path,
+        &format!("printf 'ran' > '{}'\nexit 0", marker.display()),
+    );
+    configure_extension_dependency(&config_path);
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "push",
+            "ext",
+            "--full",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run command");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+    let steps = payload["data"]["steps"].as_array().expect("steps");
+    let planned: Vec<_> = steps
+        .iter()
+        .map(|step| step["source_set"].as_str().expect("source set"))
+        .collect();
+    assert_eq!(planned, ["main", "ext"]);
+    assert_eq!(payload["data"]["provider_dispatched"], false);
+    assert!(!marker.exists(), "preview must not dispatch Designer");
+}
+
+#[test]
+fn push_refuses_to_defer_application_of_a_dependency_plan() {
+    let (dir, config_path, binary_path, _) = setup_project();
+    let marker = dir.path().join("designer-ran.marker");
+    write_script(
+        &binary_path,
+        &format!("printf 'ran' > '{}'\nexit 0", marker.display()),
+    );
+    configure_extension_dependency(&config_path);
+
+    for scope in [Some("ext"), None] {
+        let output = v8_runner_command()
+            .arg("--config")
+            .arg(&config_path)
+            .args(["--json-message", "push"])
+            .args(scope)
+            .args(["--force", "--no-apply"])
+            .output()
+            .expect("run command");
+        let receipt: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert!(!output.status.success(), "{receipt}");
+        assert_eq!(receipt["data"]["provider_dispatched"], false, "{receipt}");
+        assert!(
+            receipt["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--no-apply is unavailable")),
+            "{receipt}"
+        );
+    }
+
+    let output = v8_runner_command()
+        .arg("--config")
+        .arg(&config_path)
+        .args([
+            "--json-message",
+            "push",
+            "main",
+            "--full",
+            "--no-apply",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run command");
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert!(output.status.success(), "{receipt}");
+    assert_eq!(
+        receipt["data"]["steps"][0]["source_set"], "main",
+        "{receipt}"
+    );
+    assert_eq!(
+        receipt["data"]["steps"].as_array().expect("steps").len(),
+        1,
+        "{receipt}"
+    );
+    assert!(
+        !marker.exists(),
+        "neither refusal nor preview may dispatch Designer"
+    );
 }
 
 #[test]
@@ -783,7 +995,8 @@ fn build_json_failure_returns_step_payload() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
-            "--full-rebuild",
+            "--force",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -818,7 +1031,8 @@ fn build_ibcmd_json_failure_reports_operation_target_and_exit_code() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
-            "--full-rebuild",
+            "main",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -844,7 +1058,8 @@ fn build_text_failure_does_not_print_success_footer() {
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "--force",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -855,9 +1070,30 @@ fn build_text_failure_does_not_print_success_footer() {
     assert!(!stdout.contains("Build completed successfully"));
 }
 
+fn seed_and_edit_main(config: &Path, workspace: &Path) {
+    let initial = v8_runner_command()
+        .arg("--config")
+        .arg(config)
+        .args(["push", "main", "--full"])
+        .output()
+        .expect("seed the main source snapshot");
+    assert!(
+        initial.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&initial.stdout),
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    fs::write(
+        workspace.join("project/main/Catalogs.Items/ObjectModule.bsl"),
+        "procedure Test() // changed\nendprocedure",
+    )
+    .expect("edit the remembered module");
+}
+
 #[test]
 fn build_text_stdout_includes_action_logs() {
-    let (_dir, config_path, _binary_path, _work_path) = setup_project();
+    let (dir, config_path, _binary_path, _work_path) = setup_project();
+    seed_and_edit_main(&config_path, dir.path());
 
     let output = v8_runner_command()
         .args([
@@ -865,6 +1101,7 @@ fn build_text_stdout_includes_action_logs() {
             "--config",
             &config_path.display().to_string(),
             "build",
+            "main",
         ])
         .output()
         .expect("run command");
@@ -883,13 +1120,19 @@ fn build_text_stdout_includes_action_logs() {
 
 #[test]
 fn build_text_highlights_timeline_detail_prefixes() {
-    let (_dir, config_path, _binary_path, _work_path) = setup_project();
+    let (dir, config_path, _binary_path, _work_path) = setup_project();
+    seed_and_edit_main(&config_path, dir.path());
 
     // Вывод теста перенаправлен, а цвет включается только там, где его увидят.
     // `FORCE_COLOR` — тот же способ, которым его включает CI.
     let output = v8_runner_command()
         .env("FORCE_COLOR", "1")
-        .args(["--config", &config_path.display().to_string(), "build"])
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "main",
+        ])
         .output()
         .expect("run designer build");
 
@@ -933,7 +1176,7 @@ fn build_text_workspace_lock_conflict_prints_single_error() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let error_prefix = "runtime error: cannot start push";
+    let error_prefix = "workspace busy: cannot start push";
     let combined = format!("{stdout}{stderr}");
 
     assert_eq!(
@@ -942,13 +1185,58 @@ fn build_text_workspace_lock_conflict_prints_single_error() {
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("ERROR: runtime error: cannot start push"),
+        stderr.contains("ERROR: workspace busy: cannot start push"),
         "stderr:\n{stderr}"
     );
     assert!(
         !stdout.contains(error_prefix),
         "stdout should not contain duplicate error log:\n{stdout}"
     );
+}
+
+/// Сбой `--clean-before-execution` у общей команды, как у infobase-команд, назван шагом
+/// `workspace preparation`: замок уже взят, не подготовлен каталог, и до платформы
+/// команда не доходит.
+#[test]
+fn build_clean_before_failure_is_reported_as_workspace_preparation() {
+    let (dir, config_path, binary_path, work_path) = setup_project();
+    // Журнал действий живёт в `logs/mcp`, поэтому блокируется только каталог журналов
+    // платформы, который чистит `--clean-before-execution`.
+    fs::create_dir_all(work_path.join("logs")).expect("logs");
+    fs::write(
+        work_path.join("logs").join("platform"),
+        "blocks platform logs",
+    )
+    .expect("platform log blocker");
+    let dispatched = dir.path().join("designer-dispatched");
+    write_script(
+        &binary_path,
+        &format!(": > '{}'\nexit 0", dispatched.display()),
+    );
+
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "--clean-before-execution",
+            "build",
+        ])
+        .output()
+        .expect("run command");
+
+    assert_eq!(output.status.code(), Some(3));
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["command"], "push");
+    assert_eq!(payload["error"]["code"], "runtime_failure");
+    assert_eq!(
+        payload["steps"][0]["name"], "workspace preparation",
+        "{payload}"
+    );
+    assert_eq!(payload["steps"][0]["kind"], "prepare_workspace");
+    assert_eq!(payload["steps"][0]["status"], "failed");
+    assert!(!dispatched.exists(), "designer must not run");
 }
 
 #[test]
@@ -961,6 +1249,7 @@ fn build_text_no_changes_collapses_per_source_set_noise() {
             "--config",
             &config_path.display().to_string(),
             "build",
+            "--force",
         ])
         .output()
         .expect("first build");
@@ -1003,9 +1292,10 @@ fn build_source_set_json_limits_steps_to_requested_source_set() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
+            "--force",
             "--source-set",
             "ext",
-            "--full-rebuild",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -1076,23 +1366,15 @@ fn build_edt_text_interleaves_export_stage_after_edt_log() {
 
     let ibcmd_calls = fs::read_to_string(ibcmd_calls_log).expect("ibcmd calls");
     let edt_calls = fs::read_to_string(edt_calls_log).expect("edt calls");
-    let source = config_path
-        .parent()
-        .expect("config dir")
-        .join("project/configuration")
-        .canonicalize()
-        .expect("source path");
-    assert!(
-        edt_calls.contains(&format!("export --project {}", source.display())),
-        "{edt_calls}"
-    );
-    assert!(!edt_calls.contains("export --project-name"));
+    assert!(edt_calls.contains("export --project-name configuration"));
     assert!(ibcmd_calls.contains("config import"));
     assert!(ibcmd_calls.contains("config apply"));
 }
 
 #[test]
 fn build_text_groups_tool_extension_stages_under_single_build_node() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -1119,13 +1401,14 @@ fn build_text_groups_tool_extension_stages_under_single_build_node() {
     write_edt_script(&edt_cli_path, &edt_calls_log);
 
     let config = format!(
-        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n  client_mcp:\n    extension:\n      name: client_mcp\n      source:\n        path: '{}'\n        format: EDT\n",
+        "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: configuration\n    type: CONFIGURATION\n    path: project/configuration\ntools:\n  platform:\n    path: '{}'\n  edt_cli:\n    path: '{}'\n  client_mcp:\n    extension:\n      name: client_mcp\n      source:\n        path: '{}'\n        format: EDT\n",
         work_path.display(),
         platform_path.display(),
         edt_cli_path.display(),
         tool_source.display(),
     );
     fs::write(&config_path, config).expect("config");
+    force_push(&config_path, dir.path());
 
     let output = v8_runner_command()
         .args([
@@ -1133,7 +1416,7 @@ fn build_text_groups_tool_extension_stages_under_single_build_node() {
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -1157,7 +1440,8 @@ fn build_text_groups_tool_extension_stages_under_single_build_node() {
 
 #[test]
 fn build_json_writes_action_log_file_without_polluting_stdout() {
-    let (_dir, config_path, _binary_path, work_path) = setup_project();
+    let (dir, config_path, _binary_path, work_path) = setup_project();
+    seed_and_edit_main(&config_path, dir.path());
 
     let output = v8_runner_command()
         .args([
@@ -1165,6 +1449,7 @@ fn build_json_writes_action_log_file_without_polluting_stdout() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
+            "main",
         ])
         .output()
         .expect("run command");
@@ -1235,7 +1520,7 @@ fn write_client_mcp_config(
     fs::write(
         path,
         format!(
-            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n{platform_extra}  client_mcp:\n    extension:\n      name: client_mcp\n      source:\n        path: '{}'\n",
+            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n{platform_extra}  client_mcp:\n    extension:\n      name: client_mcp\n      source:\n        path: '{}'\n",
             work_path.display(),
             platform_path.display(),
             tool_source.display()
@@ -1377,6 +1662,7 @@ fn build_json_edt_extension_uses_full_load_and_writes_platform_log() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
+            "--force",
         ])
         .output()
         .expect("prime build");
@@ -1400,6 +1686,7 @@ fn build_json_edt_extension_uses_full_load_and_writes_platform_log() {
             &config_path.display().to_string(),
             "--json-message",
             "build",
+            "--force",
         ])
         .output()
         .expect("run command");
@@ -1430,7 +1717,8 @@ fn build_ibcmd_full_rebuild_invokes_import_and_apply() {
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "main",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -1448,20 +1736,24 @@ fn build_ibcmd_full_rebuild_invokes_import_and_apply() {
 
 #[test]
 fn build_ibcmd_passes_credentials_to_import_and_apply() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let (dir, config_path, binary_path, work_path, _base_path, calls_log) = setup_ibcmd_project();
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n  connection: 'File=/tmp/ib'\n  user: Admin\n  password: secret\nbuild:\n  partialLoadThreshold: 20\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n  connection: 'File={tmp}/ib'\n  user: Admin\n  password: secret\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project/main\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         binary_path.display(),
     );
     fs::write(&config_path, config).expect("config");
+    force_push(&config_path, dir.path());
+    fs::remove_file(&calls_log).expect("calls of the forced push");
 
     let output = v8_runner_command()
         .args([
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "--full",
         ])
         .current_dir(dir.path())
         .output()
@@ -1469,12 +1761,14 @@ fn build_ibcmd_passes_credentials_to_import_and_apply() {
 
     assert!(output.status.success());
     let calls = fs::read_to_string(calls_log).expect("calls");
-    assert!(
-        calls.contains("infobase --db-path /tmp/ib config import --user Admin --password secret")
-    );
-    assert!(
-        calls.contains("infobase --db-path /tmp/ib config apply --user Admin --password secret")
-    );
+    assert!(calls.contains(&format!(
+        "infobase --data {} --db-path {tmp}/ib config import --user Admin --password secret",
+        work_path.join("ibcmd-data").display()
+    )));
+    assert!(calls.contains(&format!(
+        "infobase --data {} --db-path {tmp}/ib config apply --user Admin --password secret",
+        work_path.join("ibcmd-data").display()
+    )));
     assert!(calls.contains("--user Admin"));
     assert!(calls.contains("--password secret"));
 }
@@ -1488,7 +1782,8 @@ fn build_ibcmd_partial_uses_relative_positional_args_and_base_dir() {
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "main",
+            "--full",
         ])
         .output()
         .expect("run command");
@@ -1501,7 +1796,12 @@ fn build_ibcmd_partial_uses_relative_positional_args_and_base_dir() {
     fs::write(&changed_file, "procedure Test() // changed endprocedure").expect("change");
 
     let output = v8_runner_command()
-        .args(["--config", &config_path.display().to_string(), "build"])
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "main",
+        ])
         .output()
         .expect("run command");
 
@@ -1526,7 +1826,12 @@ fn build_ibcmd_server_connection_fails_at_config_load() {
     );
 
     let output = v8_runner_command()
-        .args(["--config", &config_path.display().to_string(), "build"])
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "--force",
+        ])
         .output()
         .expect("run command");
 
@@ -1535,7 +1840,9 @@ fn build_ibcmd_server_connection_fails_at_config_load() {
 }
 
 #[test]
-fn build_ibcmd_server_connection_passes_dbms_and_infobase_credentials() {
+fn a_cluster_infobase_refuses_providers_push_ibcmd_before_the_platform() {
+    // У кластера `ibcmd` в строке `push` нет (#206): ключ отказывает при проверке настроек
+    // и называет тех, кого можно назначить, — даже при полной секции `dbms`.
     let (dir, config_path, binary_path, _work_path, _base_path, calls_log) = setup_ibcmd_project();
     write_config_with_builder_and_infobase(
         &config_path,
@@ -1551,22 +1858,26 @@ fn build_ibcmd_server_connection_passes_dbms_and_infobase_credentials() {
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "--full",
         ])
         .output()
         .expect("run command");
 
-    assert!(output.status.success());
-    let calls = fs::read_to_string(calls_log).expect("calls");
-    assert!(calls.contains("--dbms PostgreSQL --database-server localhost --database-name maindb"));
-    assert!(calls.contains("--user Admin --password secret"));
-    assert!(calls.contains("--database-user postgres --database-password pg-secret"));
-    assert!(calls.contains("config import"));
-    assert!(calls.contains("config apply"));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "providers.push: 'ibcmd' does not implement this operation on a cluster infobase; implemented: agent, designer"
+        ),
+        "{stderr}"
+    );
+    assert!(!calls_log.exists(), "ibcmd must not run");
 }
 
 #[test]
 fn build_ibcmd_accepts_raw_f_connection() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let (dir, config_path, binary_path, _work_path, _base_path, calls_log) = setup_ibcmd_project();
     write_config_with_builder(
         &config_path,
@@ -1574,21 +1885,226 @@ fn build_ibcmd_accepts_raw_f_connection() {
         &dir.path().join("work"),
         &binary_path,
         "IBCMD",
-        "/F /tmp/ib",
+        &format!("/F {tmp}/ib"),
     );
+    force_push(&config_path, dir.path());
+    fs::remove_file(&calls_log).expect("calls of the forced push");
 
     let output = v8_runner_command()
         .args([
             "--config",
             &config_path.display().to_string(),
             "build",
-            "--full-rebuild",
+            "main",
+            "--full",
         ])
         .output()
         .expect("run command");
 
     assert!(output.status.success());
     let calls = fs::read_to_string(calls_log).expect("calls");
-    assert!(calls.contains("--db-path /tmp/ib"));
+    assert!(calls.contains(&format!("--db-path {tmp}/ib")));
     assert!(calls.contains("config apply"));
+}
+
+/// #4: относительные пути конфига считаются от каталога основного `v8project.yaml`, а не от
+/// рабочего каталога процесса, и в argv `ibcmd` уходят абсолютными и без `.` внутри:
+/// `E:\proj\./src/cf` `ibcmd` не прочёл, хотя тот же путь абсолютным проходил.
+#[test]
+fn ibcmd_push_receives_config_relative_paths_resolved_from_the_config_directory() {
+    let dir = temp_workspace();
+    let project = dir.path().join("project");
+    let elsewhere = dir.path().join("elsewhere");
+    let calls_log = dir.path().join("calls.log");
+    let module = project
+        .join("src")
+        .join("cf")
+        .join("Catalogs.Items")
+        .join("ObjectModule.bsl");
+    fs::create_dir_all(module.parent().expect("module dir")).expect("source");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    fs::write(&module, "procedure Test() endprocedure").expect("module");
+    write_ibcmd_script(&project.join("ibcmd"), &calls_log, None);
+    fs::write(
+        project.join("v8project.yaml"),
+        "workPath: ./work\nformat: DESIGNER\nproviders:\n  push: ibcmd\ninfobase:\n  connection: 'File=./ib'\nsource-set:\n  - name: cf\n    type: CONFIGURATION\n    path: ./src/cf\ntools:\n  platform:\n    path: ./ibcmd\n",
+    )
+    .expect("config");
+
+    let push = |extra: &[&str]| {
+        let output = v8_runner_command()
+            .args([
+                "--no-color",
+                "--config",
+                "../project/v8project.yaml",
+                "push",
+            ])
+            .args(extra)
+            .current_dir(&elsewhere)
+            .output()
+            .expect("run command");
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    push(&["--force"]);
+    push(&["--full"]);
+    fs::write(&module, "procedure Test() // changed endprocedure").expect("change");
+    push(&[]);
+
+    let project = fs::canonicalize(&project).expect("canonical project");
+    let source = project.join("src").join("cf");
+    let calls = fs::read_to_string(&calls_log).expect("calls");
+    assert!(
+        calls.contains(&format!(
+            "infobase --data {} --db-path {} config import {}\n",
+            project.join("work").join("ibcmd-data").display(),
+            project.join("ib").display(),
+            source.display()
+        )),
+        "{calls}"
+    );
+    assert!(
+        calls.contains(&format!("--base-dir {} ", source.display())),
+        "{calls}"
+    );
+    assert!(!calls.contains("/./"), "{calls}");
+    assert!(!elsewhere.join("work").exists());
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+/// Опись версий в каталоге набора раннер больше не читает и не пишет (#646): файл, оставшийся
+/// там от прежних версий, даже в индексе гита, отправку не останавливает — ни превью, ни
+/// боевой прогон — и остаётся как был.
+#[test]
+fn a_push_does_not_refuse_a_version_file_tracked_by_git() {
+    let (dir, config_path, binary_path, _work_path) = setup_project();
+    let marker = dir.path().join("designer-ran.marker");
+    write_script(
+        &binary_path,
+        &format!("printf 'ran' > '{}'\nexit 0", marker.display()),
+    );
+    let project = dir.path().join("project");
+    let version_file = project.join("main").join("ConfigDumpInfo.xml");
+    fs::write(&version_file, "<ConfigDumpInfo/>\n").expect("version file");
+    git(&project, &["init", "-q", "-b", "main", "."]);
+    git(&project, &["config", "user.email", "test@example.com"]);
+    git(&project, &["config", "user.name", "Test"]);
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-qm", "committed sources"]);
+
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let config = config_path.display().to_string();
+        let mut args = vec!["--config", config.as_str(), "push", "--force"];
+        args.extend_from_slice(extra);
+        let output = v8_runner_command().args(&args).output().expect("run push");
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !rendered.contains("git rm --cached") && !rendered.contains("is tracked by git"),
+            "a tracked version file is not refused ({extra:?}): {rendered}"
+        );
+    }
+    assert!(marker.exists(), "the platform ran");
+    assert_eq!(
+        fs::read_to_string(&version_file).expect("left in place"),
+        "<ConfigDumpInfo/>\n"
+    );
+}
+
+/// Набор EDT, чей этап EDT пропущен, а копия Конфигуратора изменилась и потому грузится,
+/// сверяется до первой загрузки команды вместе с остальными: отказ по нему приходит раньше,
+/// чем основная конфигурация легла в базу.
+#[test]
+fn an_edt_set_with_a_skipped_export_is_checked_before_the_first_load() {
+    let (dir, config_path, work_path) = setup_edt_extension_project();
+    let platform_path = dir.path().join("platform").join("bin").join("1cv8");
+    let calls_log = dir.path().join("v8-calls.log");
+    write_script(
+        &platform_path,
+        &format!(
+            r#"printf '%s\n' "$*" >> '{calls}'
+out=''
+previous=''
+for arg in "$@"; do
+  if [ "$previous" = '/Out' ]; then out="$arg"; fi
+  previous="$arg"
+done
+case "$*" in
+  *'/GetConfigGenerationID'*) printf '{zero}\n' > "$out"; exit 0 ;;
+esac
+if [ -n "$out" ]; then : > "$out"; fi
+exit 0"#,
+            calls = calls_log.display(),
+            zero = "0".repeat(40),
+        ),
+    );
+    let push = |extra: &[&str]| {
+        v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "push",
+            ])
+            .args(extra)
+            .output()
+            .expect("run command")
+    };
+    let first = push(&["--force"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    // Копии Конфигуратора обоих наборов изменились сами (оборванный прогон), исходники
+    // EDT — нет: этапы EDT пропускаются, а копии грузятся.
+    for set in ["configuration", "client_mcp"] {
+        let copy = work_path
+            .join("infobases")
+            .join("origin")
+            .join("designer")
+            .join(set);
+        assert!(copy.is_dir(), "the Designer copy of {set}");
+        fs::write(copy.join("Changed.bsl"), "procedure Changed() endprocedure").expect("copy");
+    }
+    fs::remove_file(&calls_log).expect("calls of the first push");
+
+    let refused = push(&[]);
+
+    let payload: Value = serde_json::from_slice(&refused.stdout).expect("json");
+    assert_eq!(payload["error"]["code"], "non_fast_forward", "{payload}");
+    assert_eq!(
+        payload["error"]["next"]["source_set"], "client_mcp",
+        "{payload}"
+    );
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .expect("refusal reason")
+            .contains("extension loads with this provider require --force"),
+        "{payload}"
+    );
+    let calls = fs::read_to_string(&calls_log).unwrap_or_default();
+    assert!(
+        !calls.contains("/LoadConfigFromFiles"),
+        "nothing is loaded before the refusal: {calls}"
+    );
 }

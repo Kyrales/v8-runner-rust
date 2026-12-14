@@ -1,21 +1,25 @@
 //! Reads and changes the extension composition of the configured infobase.
 //!
-//! Provider selection chooses the standalone agent or IBCMD. Designer has no
-//! batch key for installed extensions, so it cannot serve this family.
+//! Batch Designer can list extension names on a cluster. The agent and IBCMD
+//! also read properties and change extensions.
 
+use crate::use_cases::provider_selection::stamp_session;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::config::model::AppConfig;
-use crate::domain::capability::Provider;
-use crate::domain::extensions::{
-    ExtensionInventoryResult, ExtensionsResult, ExtensionsStep, InstalledExtension,
-    RequestedInventory,
+use crate::domain::capability::{
+    Operation, Provider, ProviderPlan, ProviderReceipt, SkippedProvider,
 };
+use crate::domain::extensions::{
+    ExtensionInventoryEntry, ExtensionInventoryResult, ExtensionsResult, ExtensionsStep,
+    InstalledExtension, RequestedInventory,
+};
+use crate::platform::agent::WaitPolicy;
 use crate::platform::extension_inventory::{
-    parse_extension_inventory, read_applied_extension_descriptor,
+    is_extension_identifier, parse_extension_inventory, read_applied_extension_descriptor,
 };
 use crate::platform::ibcmd::{IbcmdConnection, IbcmdDsl, IbcmdError};
 use crate::platform::locator::UtilityType;
@@ -23,9 +27,14 @@ use crate::platform::process::ProcessError;
 use crate::platform::result::PlatformCommandResult;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
+use crate::use_cases::agent_session::AgentHandle;
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
+use crate::use_cases::dump_config::helpers::build_ibcmd_dsl;
 use crate::use_cases::extension_agent::ExtensionAgent;
-use crate::use_cases::interruption;
+use crate::use_cases::generation_reader::LocatedTool;
+use crate::use_cases::installed_extensions::{read_installed_extensions, InventorySource};
+use crate::use_cases::interruption::{self, append_warnings, collecting_deferrals};
+use crate::use_cases::provider_selection::{self, SelectedProvider};
 use crate::use_cases::request::{ExtensionInventoryRequest, ExtensionInventoryScope};
 use crate::use_cases::result::{stamp_dispatch, UseCaseError, UseCaseFailure, UseCaseResult};
 use tracing::debug;
@@ -36,7 +45,10 @@ pub fn execute(
     config: &AppConfig,
     request: &ExtensionInventoryRequest,
 ) -> UseCaseResult<ExtensionInventoryResult> {
-    stamp_dispatch(run_read(context, config, request), context.work())
+    stamp_dispatch(
+        stamp_session(run_read(context, config, request), context),
+        context.work(),
+    )
 }
 
 fn run_read(
@@ -53,19 +65,19 @@ fn run_read(
     // Имя проверяется до подключения и до запуска утилиты: иначе пустое имя доходило
     // до платформы и возвращалось жалобой на перечень, в котором его нет.
     if let ExtensionInventoryScope::Named { name } = &request.scope {
-        if !valid_extension_name(name) {
+        if !is_extension_identifier(name) {
             return Err(UseCaseFailure::without_payload(AppError::Validation(
                 "--name must be a non-empty 1C identifier".to_owned(),
             )));
         }
     }
     let mut utilities = PlatformUtilities::from_config(config);
-    let selected = crate::use_cases::provider_selection::select(
-        config,
-        &mut utilities,
-        crate::domain::capability::Operation::Extensions,
-    )
-    .map_err(|(error, _receipt)| UseCaseFailure::without_payload(error))?;
+    let action = match request.scope {
+        ExtensionInventoryScope::All => ExtensionAction::ListWithTheLiveAgent,
+        ExtensionInventoryScope::Named { .. } => ExtensionAction::RequiresAgentOrIbcmd("info"),
+    };
+    let selected = select_executor(config, &mut utilities, action)
+        .map_err(|(error, _receipt)| UseCaseFailure::without_payload(error))?;
     let receipt = selected.receipt;
     let executor = Executor::of(selected.provider, selected.location, config)
         .map_err(UseCaseFailure::without_payload)?;
@@ -95,11 +107,17 @@ fn run_read(
     // Открытие сессии и отказ до запуска `ibcmd` работы не дают и отвечают общей формой
     // отказа; всё, что случилось после, отвечает формой чтения: вызывающий узнаёт из неё,
     // что платформа запрос получила.
-    let (extensions, failure) =
-        match read_extensions(context, config, request, executor, &utilities) {
-            Ok(extensions) => (extensions, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
+    let (extensions, failure) = match read_extensions(
+        context,
+        config,
+        request,
+        executor,
+        &utilities,
+        Prefixes::Attest,
+    ) {
+        Ok(extensions) => (extensions, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let result = ExtensionInventoryResult {
         provider: Some(receipt),
         ok: failure.is_none(),
@@ -119,6 +137,107 @@ fn run_read(
     }
 }
 
+/// Состав расширений базы — для `status --deep` и `upload .cfe`; у имён от Конфигуратора нет
+/// активности: тот же выбор исполнителя и то
+/// же чтение, что у `extensions list`, без снимков ради префиксов. Квитанция — `None`, если
+/// выбор не начинался.
+pub(crate) fn read_installed(
+    context: &ExecutionContext,
+    config: &AppConfig,
+) -> (
+    Option<ProviderReceipt>,
+    Result<Vec<ExtensionInventoryEntry>, AppError>,
+) {
+    let mut utilities = PlatformUtilities::from_config(config);
+    let selected = match select_executor(config, &mut utilities, ExtensionAction::List) {
+        Ok(selected) => selected,
+        Err((error, receipt)) => return (Some(receipt), Err(error)),
+    };
+    let read = Executor::of(selected.provider, selected.location, config).and_then(|executor| {
+        read_extensions(
+            context,
+            config,
+            &ExtensionInventoryRequest {
+                scope: ExtensionInventoryScope::All,
+                dry_run: false,
+            },
+            executor,
+            &utilities,
+            Prefixes::Skip,
+        )
+    });
+    (Some(selected.receipt), read)
+}
+
+/// Состав, прочитанный в сессии агента, которую команда уже держит.
+pub(crate) struct InventoryInSession {
+    /// Квитанция агента; точку входа ставит вызывающий, когда сессия закрыта.
+    pub receipt: ProviderReceipt,
+    pub read: Result<Vec<ExtensionInventoryEntry>, AppError>,
+}
+
+/// Причина, по которой исполнитель цепочки `extensions` до агента не спрошен: состав отдала
+/// сессия агента, которую команда уже держит.
+const READ_IN_THE_OPEN_SESSION: &str =
+    "the agent session the command already holds lists the extensions";
+
+/// Состав расширений в сессии агента, которую команда уже держит (#631): тем же агентом и
+/// без второго процесса платформы, если план `extensions` берёт агента. `None` — не берёт
+/// (ключ `providers.extensions` назначил другого), и состав читает свой исполнитель
+/// ([`read_installed`]).
+pub(crate) fn read_in_agent_session(
+    config: &AppConfig,
+    handle: &mut AgentHandle,
+    wait: &WaitPolicy,
+) -> Option<InventoryInSession> {
+    let plan = config.provider_plan(Operation::Extensions);
+    let skipped = skipped_for_the_open_session(&plan)?;
+    let read = ExtensionAgent::inventory_on(handle, wait, None).map(|extensions| {
+        extensions
+            .into_iter()
+            .map(ExtensionInventoryEntry::Full)
+            .collect()
+    });
+    Some(InventoryInSession {
+        receipt: plan.receipt_for(Provider::Agent, skipped),
+        read,
+    })
+}
+
+/// Берёт ли план `extensions` агента и кто в цепочке стоит до него: они пропущены с причиной.
+/// `None` — агента в плане нет.
+fn skipped_for_the_open_session(plan: &ProviderPlan) -> Option<Vec<SkippedProvider>> {
+    match plan {
+        ProviderPlan::Override {
+            provider: Provider::Agent,
+            ..
+        } => Some(Vec::new()),
+        ProviderPlan::Override { .. } => None,
+        ProviderPlan::Default { chain } => {
+            let agent = chain
+                .iter()
+                .position(|provider| *provider == Provider::Agent)?;
+            Some(
+                chain[..agent]
+                    .iter()
+                    .map(|provider| SkippedProvider {
+                        provider: *provider,
+                        reason: READ_IN_THE_OPEN_SESSION.to_owned(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Подтверждать ли префиксы имён снимками применённых расширений (`ibcmd`): `extensions
+/// list` подтверждает, статусу они не нужны.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prefixes {
+    Attest,
+    Skip,
+}
+
 /// Состав расширений у исполнителя. Ошибка — какой бы она ни была — возвращается как есть:
 /// какой формой на неё ответить, решает отметка работы у вызывающего.
 fn read_extensions(
@@ -127,26 +246,46 @@ fn read_extensions(
     request: &ExtensionInventoryRequest,
     executor: Executor,
     utilities: &PlatformUtilities,
-) -> Result<Vec<InstalledExtension>, AppError> {
+    prefixes: Prefixes,
+) -> Result<Vec<ExtensionInventoryEntry>, AppError> {
     let extensions = match executor {
+        Executor::Designer { binary } => {
+            let names = read_installed_extensions(
+                context,
+                config,
+                Operation::Extensions,
+                InventorySource::Selected {
+                    tool: LocatedTool {
+                        provider: Provider::Designer,
+                        binary: Some(&binary),
+                    },
+                    utilities,
+                },
+            )?;
+            return Ok(names
+                .into_iter()
+                .map(|name| ExtensionInventoryEntry::NameOnly { name })
+                .collect());
+        }
         Executor::Agent { v8 } => {
             let mut agent = ExtensionAgent::open(context, config, v8.as_deref())?;
             let inventory = agent.inventory(match &request.scope {
                 ExtensionInventoryScope::All => None,
                 ExtensionInventoryScope::Named { name } => Some(name.as_str()),
             });
-            agent.close();
+            agent.close(context);
             let extensions = inventory?;
             ensure_requested_record(&extensions, request)?;
             extensions
         }
-        Executor::Ibcmd { binary, connection } => {
-            let dsl = IbcmdDsl::new(
-                binary,
-                connection,
+        Executor::Ibcmd { binary, .. } => {
+            let dsl = build_ibcmd_dsl(
+                context,
+                config,
+                &binary,
                 utilities.runner_for(UtilityType::Ibcmd),
-                context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
-            );
+                InterruptionSafetyClass::GracefulThenKill,
+            )?;
             let subject = inventory_subject(&request.scope);
 
             let platform_result = match &request.scope {
@@ -160,11 +299,16 @@ fn read_extensions(
                 return Err(error);
             }
             let mut extensions = read_inventory(&platform_result, request)?;
-            attest_applied_prefixes(context, config, request, &dsl, &mut extensions)?;
+            if prefixes == Prefixes::Attest {
+                attest_applied_prefixes(context, config, request, &dsl, &mut extensions)?;
+            }
             extensions
         }
     };
-    Ok(extensions)
+    Ok(extensions
+        .into_iter()
+        .map(ExtensionInventoryEntry::Full)
+        .collect())
 }
 
 /// The list/info command omits NamePrefix. Save the *applied database* CFE for
@@ -181,8 +325,9 @@ fn attest_applied_prefixes(
     if extensions.is_empty() {
         return Ok(());
     }
-    let temp = crate::support::temp::private_temp_dir(&config.work_path)
-        .map_err(|error| AppError::Runtime(format!("cannot create inventory temp: {error}")))?;
+    let temp =
+        crate::support::temp::private_temp_dir(&config.work_path, "applied-extension-inventory-")
+            .map_err(|error| AppError::Runtime(format!("cannot create inventory temp: {error}")))?;
 
     let result = (|| -> Result<(), AppError> {
         for (index, extension) in extensions.iter_mut().enumerate() {
@@ -283,6 +428,11 @@ fn snapshot_dispatch_error(error: IbcmdError, step: &str, subject: &str) -> AppE
             "extension inventory {step} cancelled for {subject}"
         ));
     }
+    // Отказ окружения со слоем — вопрос `ibcmd` о пользователе базы — доходит со своим слоем,
+    // а не общим сбоем платформы.
+    if matches!(error, AppError::InfobaseBusy(_)) || error.environment_layer().is_some() {
+        return error.with_context(format!("extension inventory {step} failed for {subject}"));
+    }
     AppError::Platform(format!("extension inventory {step} failed for {subject}"))
 }
 
@@ -291,15 +441,12 @@ fn validate_snapshot_step(
     step: &str,
     subject: &str,
 ) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
-        Ok(())
-    } else {
-        // A platform diagnostic may echo connection arguments and passwords.
-        Err(AppError::Platform(format!(
-            "extension inventory {step} failed for {subject} with exit code {}",
-            result.process.exit_code
-        )))
-    }
+    // A platform diagnostic may echo connection arguments and passwords.
+    result.process.outcome().map_err(|code| {
+        AppError::Platform(format!(
+            "extension inventory {step} failed for {subject} with exit code {code}"
+        ))
+    })
 }
 
 fn inventory_identity(
@@ -328,13 +475,13 @@ fn requested(scope: &ExtensionInventoryScope) -> RequestedInventory {
     }
 }
 
-fn validate_success(result: &PlatformCommandResult) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
+/// Отказ изменения состава через `ibcmd` называет само изменение, код выхода и вывод.
+fn validate_change(verb: &str, result: &PlatformCommandResult) -> Result<(), AppError> {
+    let Err(code) = result.process.outcome() else {
         return Ok(());
-    }
+    };
     let mut details = vec![format!(
-        "platform extension read failed with exit code {}",
-        result.process.exit_code
+        "platform extension {verb} failed with exit code {code}"
     )];
     for (label, value) in [
         ("stdout", result.process.stdout.as_str()),
@@ -352,14 +499,6 @@ fn validate_success(result: &PlatformCommandResult) -> Result<(), AppError> {
 ///
 /// Имя расширения — идентификатор 1С: буква или подчёркивание в начале, дальше буквы,
 /// цифры и подчёркивания. Пустая строка и пробелы именем не являются.
-fn valid_extension_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_alphabetic())
-        && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
-}
-
 /// The platform answers `info --name` with the same record shape as `list`, so without
 /// this check a renamed or substituted record would be reported as the requested one.
 fn read_inventory(
@@ -389,16 +528,128 @@ fn ensure_requested_record(
     Ok(())
 }
 
-/// Исполнитель семейства `extensions`: `ibcmd` — утилитой над своим подключением, агент —
-/// сессией (утилита нужна только управляемому агенту, чтобы его запустить).
+pub(crate) enum ExtensionAction<'a> {
+    List,
+    /// Список `extensions list`: уже живой агент рабочей копии ведёт цепочку умолчаний (#631).
+    ListWithTheLiveAgent,
+    RequiresAgentOrIbcmd(&'a str),
+}
+
+/// Причина, по которой исполнитель цепочки `extensions` до агента не спрошен: живой агент
+/// рабочей копии уже поднят.
+const THE_LIVE_AGENT_LISTS: &str =
+    "the live agent of this working copy is up and lists the extensions";
+
+pub(crate) fn select_executor(
+    config: &AppConfig,
+    utilities: &mut PlatformUtilities,
+    action: ExtensionAction<'_>,
+) -> Result<SelectedProvider, (AppError, ProviderReceipt)> {
+    let mut plan = config.provider_plan(Operation::Extensions);
+    let action = match action {
+        ExtensionAction::List => {
+            return provider_selection::select_from(config, utilities, Operation::Extensions, plan)
+        }
+        ExtensionAction::ListWithTheLiveAgent => {
+            let ahead = lead_with_the_live_agent(config, utilities, &mut plan);
+            let mut selected =
+                provider_selection::select_from(config, utilities, Operation::Extensions, plan);
+            if let Ok(selected) = &mut selected {
+                if selected.provider == Provider::Agent {
+                    selected.receipt.skipped.splice(0..0, ahead);
+                }
+            }
+            return selected;
+        }
+        ExtensionAction::RequiresAgentOrIbcmd(action) => action,
+    };
+    let skip_designer = || SkippedProvider {
+        provider: Provider::Designer,
+        reason: designer_refusal(action).to_string(),
+    };
+    let skipped_designer = match &mut plan {
+        ProviderPlan::Override {
+            provider: Provider::Designer,
+            ..
+        } => {
+            return Err((
+                designer_refusal(action),
+                plan.receipt_for_nobody(vec![skip_designer()]),
+            ));
+        }
+        ProviderPlan::Override { .. } => false,
+        ProviderPlan::Default { chain } => {
+            let contains_designer = chain.contains(&Provider::Designer);
+            chain.retain(|provider| *provider != Provider::Designer);
+            contains_designer
+        }
+    };
+    let mut selected =
+        provider_selection::select_from(config, utilities, Operation::Extensions, plan);
+    if let (true, Err((_, receipt))) = (skipped_designer, &mut selected) {
+        receipt.skipped.push(skip_designer());
+    }
+    selected
+}
+
+/// Ставит агента первым в цепочку умолчаний, если живой агент рабочей копии уже поднят: тогда
+/// список отдаёт он, без процесса `ibcmd` (#631). Ключ `providers.extensions` не трогается.
+/// Ответ — исполнители, стоявшие до агента: квитанция называет их пропущенными с причиной.
+/// Вопрос «жив ли агент» задаётся, только когда агент в цепочке есть и стоит не первым.
+fn lead_with_the_live_agent(
+    config: &AppConfig,
+    utilities: &mut PlatformUtilities,
+    plan: &mut ProviderPlan,
+) -> Vec<SkippedProvider> {
+    let ProviderPlan::Default { chain } = plan else {
+        return Vec::new();
+    };
+    let Some(agent) = chain
+        .iter()
+        .position(|provider| *provider == Provider::Agent)
+        .filter(|agent| *agent > 0)
+    else {
+        return Vec::new();
+    };
+    let Ok(v8) = utilities.locate(UtilityType::V8) else {
+        return Vec::new();
+    };
+    if !crate::use_cases::agent_session::live_agent_is_up(config, &v8.path) {
+        return Vec::new();
+    }
+    // Вперёд встаёт только агент: остальные сохраняют порядок цепочки.
+    let lead = chain.remove(agent);
+    chain.insert(0, lead);
+    chain[1..=agent]
+        .iter()
+        .map(|provider| SkippedProvider {
+            provider: *provider,
+            reason: THE_LIVE_AGENT_LISTS.to_owned(),
+        })
+        .collect()
+}
+
+pub(crate) fn designer_refusal(action: &str) -> AppError {
+    AppError::capability(format!(
+        "batch Designer only supports extensions list on a cluster; use the designer agent for extensions {action}"
+    ))
+}
+
+/// Исполнитель семейства `extensions`: пакетный Конфигуратор — список имён,
+/// `ibcmd` — утилита со своим подключением, агент — сессия.
 pub(crate) enum Executor {
+    Designer {
+        binary: PathBuf,
+    },
     Ibcmd {
         binary: PathBuf,
         connection: IbcmdConnection,
     },
     /// `v8` — утилита, которой раннер запускает своего агента; у подключённого агента и
     /// шлюза её нет.
-    Agent { v8: Option<PathBuf> },
+    Agent {
+        v8: Option<PathBuf>,
+    },
 }
 
 impl Executor {
@@ -411,11 +662,14 @@ impl Executor {
         config: &AppConfig,
     ) -> Result<Self, AppError> {
         match (provider, location) {
+            (Provider::Designer, Some(location)) => Ok(Self::Designer {
+                binary: location.path,
+            }),
             (Provider::Agent, location) => Ok(Self::Agent {
                 v8: location.map(|l| l.path),
             }),
             (Provider::Ibcmd, Some(location)) => {
-                // У автономного сервера строки подключения нет: туда ходит шлюз, и
+                // `ibcmd` к автономному серверу не ходит: строки у него в матрице нет, и
                 // жалоба на секцию `dbms` назвала бы не ту причину.
                 if config.infobase.standalone.is_some() {
                     return Err(AppError::Runtime(
@@ -439,7 +693,7 @@ impl Executor {
 
     pub(crate) fn label(&self) -> String {
         match self {
-            Self::Ibcmd { binary, .. } => binary.display().to_string(),
+            Self::Designer { binary } | Self::Ibcmd { binary, .. } => binary.display().to_string(),
             Self::Agent { .. } => "the designer agent".to_owned(),
         }
     }
@@ -449,9 +703,17 @@ impl Executor {
     /// автономного сервера.
     pub(crate) fn target_label(&self, config: &AppConfig) -> String {
         match self {
+            Self::Designer { .. } => config.v8_connection().describe_target(),
             Self::Ibcmd { connection, .. } => connection.describe_target(),
-            Self::Agent { .. } => match config.infobase.standalone.as_ref() {
-                Some(standalone) => format!("standalone server at {}", standalone.gate),
+            // Агента автономному серверу назначают только при объявленном SSH-шлюзе
+            // (`AppConfig::missing_way`), так что шлюз есть всегда, когда есть секция.
+            Self::Agent { .. } => match config
+                .infobase
+                .standalone
+                .as_ref()
+                .and_then(|standalone| standalone.gate.as_deref())
+            {
+                Some(gate) => format!("standalone server at {gate}"),
                 None => config.v8_connection().describe_target(),
             },
         }
@@ -507,7 +769,7 @@ pub fn change(
     dry_run: bool,
 ) -> UseCaseResult<ExtensionsResult> {
     stamp_dispatch(
-        run_change(context, config, request, dry_run),
+        stamp_session(run_change(context, config, request, dry_run), context),
         context.work(),
     )
 }
@@ -525,10 +787,10 @@ fn run_change(
     );
     let started = Instant::now();
     let mut utilities = PlatformUtilities::from_config(config);
-    let selected = crate::use_cases::provider_selection::select(
+    let selected = select_executor(
         config,
         &mut utilities,
-        crate::domain::capability::Operation::Extensions,
+        ExtensionAction::RequiresAgentOrIbcmd(request.action()),
     )
     .map_err(|(error, _receipt)| UseCaseFailure::without_payload(error))?;
     let receipt = selected.receipt;
@@ -556,32 +818,43 @@ fn run_change(
         });
     }
 
-    let outcome = match executor {
+    // Подпись действия одна для обоих исполнителей: ею предупреждение называет отмену,
+    // которую запись отложила и пережила.
+    let action = format!("extension {}", request.action());
+    let outcome = collecting_deferrals(|deferrals| match executor {
+        Executor::Designer { .. } => Err(designer_refusal(request.action())),
         Executor::Agent { v8 } => {
-            ExtensionAgent::open(context, config, v8.as_deref()).and_then(|mut agent| {
-                let outcome = match request {
-                    ExtensionChangeRequest::Create {
-                        name,
-                        name_prefix,
-                        synonym,
-                        purpose,
-                    } => agent.create(name, name_prefix, synonym.as_deref(), purpose.as_deref()),
-                    ExtensionChangeRequest::Delete { name } => agent.delete(name),
-                    ExtensionChangeRequest::SetActive { name, active } => {
-                        agent.set_active(name, *active)
-                    }
-                };
-                agent.close();
-                outcome
-            })
+            let mut agent = ExtensionAgent::open(context, config, v8.as_deref())?;
+            let outcome = match request {
+                ExtensionChangeRequest::Create {
+                    name,
+                    name_prefix,
+                    synonym,
+                    purpose,
+                } => agent.create(
+                    &action,
+                    name,
+                    name_prefix,
+                    synonym.as_deref(),
+                    purpose.as_deref(),
+                    deferrals,
+                ),
+                ExtensionChangeRequest::Delete { name } => agent.delete(&action, name, deferrals),
+                ExtensionChangeRequest::SetActive { name, active } => {
+                    agent.set_active(&action, name, *active, deferrals)
+                }
+            };
+            agent.close(context);
+            outcome
         }
-        Executor::Ibcmd { binary, connection } => {
-            let dsl = IbcmdDsl::new(
-                binary,
-                connection,
+        Executor::Ibcmd { binary, .. } => {
+            let dsl = build_ibcmd_dsl(
+                context,
+                config,
+                &binary,
                 utilities.runner_for(UtilityType::Ibcmd),
-                context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None),
-            );
+                InterruptionSafetyClass::CriticalNonAbortable,
+            )?;
             let platform_result = match request {
                 ExtensionChangeRequest::Create {
                     name,
@@ -599,15 +872,16 @@ fn run_change(
                     dsl.infobase_extension_set_active(name, *active)
                 }
             };
-            platform_result
-                .map_err(AppError::from)
-                .and_then(|result| validate_success(&result))
+            let result = platform_result.map_err(AppError::from)?;
+            deferrals.note_result(&action, &result);
+            validate_change(request.action(), &result)
         }
-    };
+    });
 
     let step_duration = started.elapsed().as_millis() as u64;
     match outcome {
-        Ok(()) => Ok(ExtensionsResult {
+        // Отмену, которую запись отложила и пережила, называет сообщение шага.
+        Ok(((), warnings)) => Ok(ExtensionsResult {
             provider: Some(receipt.clone()),
             ok: true,
             provider_dispatched: false,
@@ -615,7 +889,7 @@ fn run_change(
                 target: request.target().to_owned(),
                 action: request.action().to_owned(),
                 ok: true,
-                message: None,
+                message: (!warnings.is_empty()).then(|| append_warnings(String::new(), &warnings)),
                 duration_ms: step_duration,
             }],
             duration_ms: started.elapsed().as_millis() as u64,
@@ -644,7 +918,38 @@ fn run_change(
 
 #[cfg(test)]
 mod tests {
-    use super::read_inventory;
+    use super::{read_inventory, skipped_for_the_open_session, ExtensionChangeRequest};
+    use crate::domain::capability::{Provider, ProviderPlan};
+
+    /// Сессия агента поколения читает состав, только если план `extensions` берёт агента:
+    /// у ключа на агента пропущенных нет, ключ на другого исполнителя её не берёт, у цепочки
+    /// пропущены все до агента, цепочка без агента её не берёт (#631).
+    #[test]
+    fn the_open_agent_session_lists_the_extensions_where_the_plan_admits_the_agent() {
+        let assigned = |provider| ProviderPlan::Override {
+            provider,
+            file: "v8project.yaml".to_owned(),
+        };
+        let chain = |chain: &[Provider]| ProviderPlan::Default {
+            chain: chain.to_vec(),
+        };
+        let skipped = |plan: &ProviderPlan| {
+            skipped_for_the_open_session(plan)
+                .map(|skipped| skipped.into_iter().map(|s| s.provider).collect::<Vec<_>>())
+        };
+
+        assert_eq!(skipped(&assigned(Provider::Agent)), Some(vec![]));
+        assert_eq!(skipped(&assigned(Provider::Ibcmd)), None);
+        assert_eq!(
+            skipped(&chain(&[Provider::Ibcmd, Provider::Agent])),
+            Some(vec![Provider::Ibcmd])
+        );
+        assert_eq!(
+            skipped(&chain(&[Provider::Agent, Provider::Designer])),
+            Some(vec![])
+        );
+        assert_eq!(skipped(&chain(&[Provider::Designer])), None);
+    }
     use crate::platform::process::ProcessResult;
     use crate::platform::result::PlatformCommandResult;
     use crate::use_cases::request::{ExtensionInventoryRequest, ExtensionInventoryScope};
@@ -660,6 +965,113 @@ mod tests {
             platform_log_path: None,
             platform_log: None,
             platform_log_read_error: None,
+        }
+    }
+
+    /// Изменение состава через `ibcmd`, отложившее отмену: удача называет её в сообщении
+    /// шага, а отказ открывает ею свой текст, раньше слов `ibcmd`.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_through_ibcmd_names_the_cancellation_it_deferred() {
+        use crate::platform::process::HeldCommand;
+        use crate::use_cases::context::{CommandName, ExecutionContext};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio_util::sync::CancellationToken;
+
+        for (exit_code, ok, wording) in [
+            (
+                0,
+                true,
+                "extension create completed successfully after cancellation request",
+            ),
+            (
+                17,
+                false,
+                "extension create ended after cancellation request",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ibcmd = dir.path().join("ibcmd");
+            let held = HeldCommand::in_dir(dir.path());
+            std::fs::write(
+                &ibcmd,
+                format!(
+                    "#!/bin/sh\nargs=\"$*\"\n{}exit 0\n",
+                    held.script_branch("extension create", exit_code)
+                ),
+            )
+            .expect("ibcmd script");
+            std::fs::set_permissions(&ibcmd, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            let config = config_with_ibcmd(dir.path(), &ibcmd);
+            let request = ExtensionChangeRequest::Create {
+                name: "Проба".to_owned(),
+                name_prefix: "Пр_".to_owned(),
+                synonym: None,
+                purpose: None,
+            };
+            let cancellation = CancellationToken::new();
+
+            let outcome = held.interrupt_during(cancellation.clone(), || {
+                super::change(
+                    &ExecutionContext::cli(CommandName::Extensions).with_cancellation(cancellation),
+                    &config,
+                    &request,
+                    false,
+                )
+            });
+
+            let result = match outcome {
+                Ok(result) => result,
+                Err(failure) => failure.payload.expect("payload"),
+            };
+            let step = &result.steps[0];
+            assert_eq!(step.ok, ok, "{step:?}");
+            let message = step.message.as_deref().expect("step message");
+            let deferral = message
+                .find(wording)
+                .unwrap_or_else(|| panic!("the deferral is not named: {message}"));
+            if !ok {
+                let failure = message
+                    .find("platform extension create failed with exit code 17")
+                    .unwrap_or_else(|| panic!("the failure is not named: {message}"));
+                assert!(deferral < failure, "{message}");
+            }
+        }
+    }
+
+    /// Проект без наборов исходников: состав расширений меняет `ibcmd` из `tools.platform`.
+    #[cfg(unix)]
+    fn config_with_ibcmd(
+        root: &std::path::Path,
+        ibcmd: &std::path::Path,
+    ) -> crate::config::model::AppConfig {
+        use crate::config::model::{
+            AppConfig, PlatformToolConfig, SourceFormat, TestsConfig, ToolsConfig,
+        };
+        AppConfig {
+            local_path: root.join(".local"),
+            project_file: crate::config::model::default_project_file(),
+            base_path: root.to_path_buf(),
+            work_path: root.to_path_buf(),
+            format: SourceFormat::Designer,
+            providers: Default::default(),
+            provider_origins: Default::default(),
+            infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
+            infobases: Default::default(),
+            infobase_name: None,
+            working_copy: None,
+            source_sets: vec![],
+            tools: ToolsConfig {
+                platform: PlatformToolConfig {
+                    path: Some(ibcmd.to_path_buf()),
+                    strict: false,
+                    version: None,
+                },
+                ..ToolsConfig::default()
+            },
+            mcp: Default::default(),
+            tests: TestsConfig::default(),
         }
     }
 

@@ -8,12 +8,12 @@ use serde::Deserialize;
 use tracing::debug;
 use zip::ZipArchive;
 
-use crate::config::loader::{load_tools_download_text, LOCAL_CONFIG_FILE_NAME};
+use crate::config::loader::LOCAL_CONFIG_FILE_NAME;
 use crate::config::model::AppConfig;
-use crate::config::model::InfobaseSelector;
-use crate::domain::capability::{Operation, Provider};
+use crate::domain::capability::Provider;
 use crate::domain::tools_download::{
-    ToolDownloadDestination, ToolDownloadTarget, ToolExtensionInstallMode, ToolsDownloadResult,
+    ToolDownloadDestination, ToolDownloadTarget, ToolExtensionInstallMode, ToolReleaseChannel,
+    ToolsDownloadResult,
 };
 use crate::platform::download;
 use crate::support::error::AppError;
@@ -23,6 +23,8 @@ use crate::support::fs::{
 use crate::use_cases::context::ExecutionContext;
 use crate::use_cases::request::ToolsDownloadRequest;
 use crate::use_cases::result::{UseCaseFailure, UseCaseResult};
+
+pub(crate) mod pinned;
 
 const LOCAL_CONFIG_SCHEMA_MODEL_LINE: &str = "# yaml-language-server: $schema=https://raw.githubusercontent.com/IngvarConsulting/v8-runner-rust/master/docs/schemas/v8project.local.schema.json";
 
@@ -54,7 +56,9 @@ fn tools_download(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let local_config_path = config_dir.join(LOCAL_CONFIG_FILE_NAME);
-    let tools_dir = config.base_path.join("build").join("tools");
+    // Загрузки — пересчитываемый кеш: их место в `workPath`, а не в дереве проекта
+    // (`INV.USE-CASES.DOWNLOADED-TOOLS-LIVE-IN-THE-WORK-PATH`). Прежний `build/tools` не трогается.
+    let tools_dir = tools_dir(config);
 
     ensure_dir(&tools_dir).map_err(|error| {
         AppError::Runtime(format!(
@@ -73,7 +77,7 @@ fn tools_download(
             &config_path,
         )?,
         ToolDownloadTarget::VanessaAutomationSingle => {
-            download_vanessa(context, &tools_dir, request.force)?
+            download_vanessa(context, &tools_dir, request.release, request.force)?
         }
         ToolDownloadTarget::ClientMcp => download_client_mcp(
             context,
@@ -84,15 +88,13 @@ fn tools_download(
         )?,
     };
 
-    let warnings = update_config_for_download(
+    update_config_for_download(
         context,
-        config,
         &config_path,
         &local_config_path,
         request.target,
         request.extensions,
         &destinations,
-        &request.infobase_selector,
     )?;
 
     Ok(ToolsDownloadResult {
@@ -103,8 +105,12 @@ fn tools_download(
         config_path,
         local_config_path,
         duration_ms: started.elapsed().as_millis() as u64,
-        warnings,
     })
+}
+
+/// Каталог загрузок `tools download`: `workPath/tools`.
+fn tools_dir(config: &AppConfig) -> PathBuf {
+    config.work_path.join("tools")
 }
 
 fn download_yaxunit(
@@ -122,16 +128,22 @@ fn download_yaxunit(
     match mode {
         ToolExtensionInstallMode::Sources => {
             let path = config.base_path.join("tests");
-            let marker_path = config
-                .base_path
-                .join("build")
-                .join(format!(".tests{DOWNLOAD_MARKER_FILE}"));
+            // Метка говорит, что набор проекта `tests` — раннера: это долгоживущее состояние
+            // рабочей копии, и место ей под `localPath`. Метка прежних версий в
+            // `<basePath>/build` признаётся, но не пишется и не удаляется
+            // (`INV.USE-CASES.DOWNLOADED-TOOLS-LIVE-IN-THE-WORK-PATH`).
+            let marker_name = format!(".tests{DOWNLOAD_MARKER_FILE}");
+            let marker = SourceMarker {
+                path: config.local_path.join("tools").join(&marker_name),
+                legacy: Some(config.base_path.join("build").join(&marker_name)),
+            };
             download_source_subdir(
                 context,
+                &config.local_dir(),
                 &release,
                 YAXUNIT_SOURCE_PREFIX,
                 &path,
-                &marker_path,
+                &marker,
                 force,
             )?;
             Ok(vec![destination(
@@ -153,9 +165,15 @@ fn download_yaxunit(
 fn download_vanessa(
     context: &ExecutionContext,
     tools_dir: &Path,
+    channel: ToolReleaseChannel,
     force: bool,
 ) -> Result<Vec<ToolDownloadDestination>, AppError> {
-    let release = fetch_latest_release(context, VANESSA_REPO)?;
+    let release = match channel {
+        ToolReleaseChannel::Latest => fetch_latest_release(context, VANESSA_REPO)?,
+        ToolReleaseChannel::NewestIncludingPrerelease => {
+            fetch_newest_release_including_prerelease(context, VANESSA_REPO)?
+        }
+    };
     let asset = release.required_asset("vanessa-automation-single", ".zip")?;
     let path = tools_dir.join("vanessa-automation-single.epf");
     download_single_file_from_zip(
@@ -181,7 +199,7 @@ fn download_client_mcp(
     force: bool,
 ) -> Result<Vec<ToolDownloadDestination>, AppError> {
     if mode == ToolExtensionInstallMode::Artifacts
-        && config.selected_provider(Operation::Build) != Provider::Designer
+        && config.push_provider_with_tool_extension() != Some(Provider::Designer)
     {
         return Err(AppError::Validation(
             "`tools download client-mcp` needs the Designer as the push provider because client_mcp.cfe is registered as a tool extension artifact; use `tools download client-mcp --sources` when providers.push names another executor"
@@ -196,13 +214,17 @@ fn download_client_mcp(
                 .join("onec-client-mcp-devkit")
                 .join("exts")
                 .join("client-mcp");
-            let marker_path = source_download_marker_path(&path);
+            let marker = SourceMarker {
+                path: source_download_marker_path(&path),
+                legacy: None,
+            };
             download_source_subdir(
                 context,
+                &config.local_dir(),
                 &release,
                 CLIENT_MCP_SOURCE_PREFIX,
                 &path,
-                &marker_path,
+                &marker,
                 force,
             )?;
             Ok(vec![destination(
@@ -248,6 +270,101 @@ fn fetch_latest_release(context: &ExecutionContext, repo: &str) -> Result<GitHub
     serde_json::from_str::<GitHubRelease>(&text).map_err(|error| {
         AppError::Runtime(format!("failed to parse latest release {repo}: {error}"))
     })
+}
+
+/// Сколько выпусков просить за страницу: больше GitHub не отдаёт.
+const RELEASES_PER_PAGE: usize = 100;
+
+/// Предел страниц списка выпусков — защита от сервера, который отдаёт полные страницы
+/// без конца; у реальных репозиториев инструментов выпусков на порядки меньше.
+const RELEASES_MAX_PAGES: usize = 50;
+
+/// Выпуск с наибольшей версией среди всех опубликованных выпусков, pre-release тоже.
+///
+/// `releases/latest` pre-release не отдаёт никогда, поэтому по явной просьбе взять
+/// pre-release выбор идёт по списку выпусков со всех его страниц (#160): черновики
+/// пропускаются, теги сравниваются как версии — покомпонентно числами, а не строками.
+/// Тег, который не читается как версия, в выборе не участвует.
+fn fetch_newest_release_including_prerelease(
+    context: &ExecutionContext,
+    repo: &str,
+) -> Result<GitHubRelease, AppError> {
+    let base = release_base_url();
+    let cancellation = context.cancellation();
+    let mut releases = Vec::new();
+    let mut complete = false;
+    for page in 1..=RELEASES_MAX_PAGES {
+        let url = format!("{base}/repos/{repo}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
+        debug!(repo, url = %url, "fetching tool release list page");
+        let text = download::get_text(&url, TRANSFER_IS_BOUNDED_BY_SILENCE, &cancellation)
+            .map_err(|error| {
+                AppError::from(error).with_context(format!("failed to fetch releases of {repo}"))
+            })?;
+        let batch = serde_json::from_str::<Vec<GitHubRelease>>(&text).map_err(|error| {
+            AppError::Runtime(format!("failed to parse releases of {repo}: {error}"))
+        })?;
+        let last_page = batch.len() < RELEASES_PER_PAGE;
+        releases.extend(batch);
+        if last_page {
+            complete = true;
+            break;
+        }
+    }
+    // Выбор из неполного списка мог бы молча пропустить наибольшую версию.
+    if !complete {
+        return Err(AppError::Runtime(format!(
+            "release list of {repo} did not end within {RELEASES_MAX_PAGES} pages of \
+             {RELEASES_PER_PAGE} releases; the newest release cannot be chosen"
+        )));
+    }
+    select_newest_release(releases).ok_or_else(|| {
+        AppError::Runtime(format!(
+            "repository {repo} has no published release with a numeric version tag"
+        ))
+    })
+}
+
+/// Наибольший по версии опубликованный выпуск, pre-release тоже; черновики пропускаются,
+/// флаг latest не учитывается. При равных версиях берётся первый в выдаче.
+fn select_newest_release(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            ReleaseVersion::parse(&release.tag_name).map(|version| (version, release))
+        })
+        .reduce(|best, candidate| {
+            if candidate.0 > best.0 {
+                candidate
+            } else {
+                best
+            }
+        })
+        .map(|(_, release)| release)
+}
+
+/// Версия выпуска: компоненты тега через точку, сравниваются покомпонентно как числа.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ReleaseVersion(Vec<u64>);
+
+impl ReleaseVersion {
+    /// Каждый компонент — неотрицательное целое; ведущая `v` допустима. `1.2.043.42`
+    /// читается как `[1, 2, 43, 42]` и больше `1.2.043.9`.
+    fn parse(tag: &str) -> Option<Self> {
+        let tag = tag.trim();
+        let digits = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+        digits
+            .split('.')
+            .map(|component| {
+                // Цифры проверяются вручную: `parse::<u64>()` принимает ведущий `+`.
+                if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                component.parse::<u64>().ok()
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Self)
+    }
 }
 
 fn release_base_url() -> String {
@@ -330,15 +447,30 @@ fn download_single_file_from_zip(
     publish_file_bytes_with_marker(context, &file, target_path)
 }
 
+/// Метка управляемого каталога исходников: где её писать и где признать метку прежних версий.
+struct SourceMarker {
+    path: PathBuf,
+    legacy: Option<PathBuf>,
+}
+
+impl SourceMarker {
+    /// Каталог уже помечен раннером: новой меткой или прежней.
+    fn exists(&self) -> bool {
+        self.path.exists() || self.legacy.as_deref().is_some_and(Path::exists)
+    }
+}
+
 fn download_source_subdir(
     context: &ExecutionContext,
+    local: &crate::support::local_dir::LocalDir,
     release: &GitHubRelease,
     source_prefix: &str,
     target_path: &Path,
-    marker_path: &Path,
+    marker: &SourceMarker,
     force: bool,
 ) -> Result<(), AppError> {
-    if !should_download_source_dir(target_path, marker_path, force)? {
+    let marker_path = marker.path.as_path();
+    if !should_download_source_dir(target_path, marker, force)? {
         return Ok(());
     }
     let archive_url = source_archive_url(release);
@@ -368,6 +500,10 @@ fn download_source_subdir(
     })?;
 
     let marker_existed = marker_path.exists();
+    // Метка под `localPath` — первый писатель в него: каталог заводится со своим `.gitignore`.
+    local.prepare_for(marker_path).map_err(io_error(
+        "failed to prepare localPath for the download marker",
+    ))?;
     write_source_download_marker(target_path, marker_path)?;
     let publish_phase = context.run_no_process_critical_phase(|| {
         replace_dir_atomically(
@@ -550,7 +686,7 @@ fn should_download_file(path: &Path, force: bool) -> Result<bool, AppError> {
 
 fn should_download_source_dir(
     path: &Path,
-    marker_path: &Path,
+    marker: &SourceMarker,
     force: bool,
 ) -> Result<bool, AppError> {
     if !path.exists() {
@@ -562,7 +698,7 @@ fn should_download_source_dir(
             path.display()
         )));
     }
-    if !marker_path.exists() {
+    if !marker.exists() {
         return Err(AppError::Validation(format!(
             "download target already exists and is not managed by v8-runner: {}",
             path.display()
@@ -626,6 +762,10 @@ fn sidecar_download_marker_path(path: &Path) -> PathBuf {
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {
+    // Оба пути сводятся к одному виду: каталог конфига и `workPath` могут прийти один как
+    // написан, другой раскрытым по ссылкам (на macOS `/var` — это `/private/var`).
+    let root = &resolved_path(root);
+    let path = &resolved_path(path);
     if let Some(relative) = path
         .strip_prefix(root)
         .ok()
@@ -657,6 +797,14 @@ fn relative_path(root: &Path, path: &Path) -> String {
     }
 }
 
+/// Путь с разрешёнными ссылками по ближайшему существующему предку и без префикса `\?\`.
+fn resolved_path(path: &Path) -> PathBuf {
+    let normal = crate::support::path::lexically_normal_absolute(path);
+    crate::support::path::normalize_windows_verbatim_path(
+        &crate::support::path::nearest_existing_canonical_path(&normal).unwrap_or(normal),
+    )
+}
+
 fn normalized_components(path: &Path) -> Vec<OsString> {
     let mut components = Vec::new();
     for component in path.components() {
@@ -677,38 +825,28 @@ fn normalized_components(path: &Path) -> Vec<OsString> {
 
 fn update_config_for_download(
     context: &ExecutionContext,
-    config: &AppConfig,
     config_path: &Path,
     local_config_path: &Path,
     target: ToolDownloadTarget,
     mode: ToolExtensionInstallMode,
     destinations: &[ToolDownloadDestination],
-    selector: &InfobaseSelector,
-) -> Result<Vec<String>, AppError> {
+) -> Result<(), AppError> {
     match target {
         ToolDownloadTarget::Yaxunit if mode == ToolExtensionInstallMode::Sources => {
             add_yaxunit_source_set(context, config_path)?;
-            Ok(Vec::new())
         }
-        ToolDownloadTarget::Yaxunit => Ok(Vec::new()),
+        ToolDownloadTarget::Yaxunit => {}
         ToolDownloadTarget::VanessaAutomationSingle => {
-            let (local_overlay, warnings) = render_vanessa_local_overlay(
-                config,
-                selector,
-                config_path,
-                local_config_path,
-                destinations,
-            )?;
+            let local_overlay = render_vanessa_local_overlay(local_config_path, destinations)?;
             publish_bytes(context, local_overlay.as_bytes(), local_config_path)?;
-            Ok(warnings)
         }
         ToolDownloadTarget::ClientMcp => {
             let local_overlay =
                 render_client_mcp_local_overlay(local_config_path, destinations, mode)?;
             publish_bytes(context, local_overlay.as_bytes(), local_config_path)?;
-            Ok(Vec::new())
         }
     }
+    Ok(())
 }
 
 fn add_yaxunit_source_set(context: &ExecutionContext, config_path: &Path) -> Result<(), AppError> {
@@ -805,25 +943,10 @@ fn insert_yaxunit_source_set_text(content: &str) -> Result<String, AppError> {
 }
 
 fn render_vanessa_local_overlay(
-    _config: &AppConfig,
-    selector: &InfobaseSelector,
-    config_path: &Path,
     path: &Path,
     destinations: &[ToolDownloadDestination],
-) -> Result<(String, Vec<String>), AppError> {
-    let project = fs::read_to_string(config_path).map_err(io_error("failed to read config"))?;
-    let mut local = if path.exists() {
-        fs::read_to_string(path).map_err(io_error("failed to read local config"))?
-    } else {
-        String::new()
-    };
-    let project_root: serde_yaml::Value = serde_yaml::from_str(&project)
-        .map_err(|error| AppError::Validation(format!("invalid project YAML: {error}")))?;
-    let local_root: serde_yaml::Value = serde_yaml::from_str(&local)
-        .map_err(|error| AppError::Validation(format!("invalid local YAML: {error}")))?;
-    // Check the existing documents through the same schema and merge path used by the command.
-    let existing = load_tools_download_text(config_path, &project, &local, selector)
-        .map_err(|error| AppError::Validation(error.to_string()))?;
+) -> Result<String, AppError> {
+    let mut root = read_local_overlay(path)?;
     let vanessa_path = destinations
         .iter()
         .find(|destination| destination.tool == "vanessa-automation-single")
@@ -831,187 +954,18 @@ fn render_vanessa_local_overlay(
         .path
         .clone();
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let vanessa_path = relative_path(config_dir, &vanessa_path).replace('\\', "/");
+    let vanessa_path = relative_path(config_dir, &vanessa_path);
 
-    let mut fields: Vec<(&[&str], String)> = vec![(&["tools", "va", "epf_path"], vanessa_path)];
-    let params = config_dir.join("tools/VAParams.json");
-    let features = config_dir.join("features");
-    let mut missing = Vec::new();
-    if !params.is_file() {
-        missing.push("tools/VAParams.json");
-    }
-    if !features.is_dir() {
-        missing.push("features");
-    }
-    let warnings = if missing.is_empty() {
-        fields.extend([
-            (
-                &["tests", "execution_timeout_seconds"][..],
-                "3600".to_owned(),
-            ),
-            (
-                &["tests", "va", "params_path"][..],
-                "tools/VAParams.json".to_owned(),
-            ),
-            (&["tests", "va", "profile"][..], "all".to_owned()),
-            (
-                &["tests", "va", "timeouts", "total_ms"][..],
-                "3600000".to_owned(),
-            ),
-            (
-                &["tests", "va", "profiles", "all", "feature_path"][..],
-                "features".to_owned(),
-            ),
-            (
-                &["tests", "va", "profiles", "all", "ignore_tags"][..],
-                "[IgnoreOnCIMainBuild]".to_owned(),
-            ),
-        ]);
-        Vec::new()
-    } else {
-        vec![format!(
-            "Vanessa tests were not configured: create {}, then rerun `tools download vanessa`",
-            missing.join(" and ")
-        )]
-    };
-    // A supplied path is the user's choice. Reject a broken one instead of hiding it with defaults.
-    if let Some(params_path) = &existing.config.tests.va.params_path {
-        if !params_path.is_file() {
-            return Err(AppError::Validation(format!(
-                "tests.va.params_path does not exist: {}",
-                params_path.display()
-            )));
-        }
-    }
-    for (name, profile) in &existing.config.tests.va.profiles {
-        if let Some(feature_path) = &profile.feature_path {
-            if !feature_path.is_dir() {
-                return Err(AppError::Validation(format!(
-                    "tests.va.profiles.{name}.feature_path does not exist: {}",
-                    feature_path.display()
-                )));
-            }
-        }
-    }
-    for (keys, value) in fields {
-        if !yaml_path_exists(&project_root, keys)? && !yaml_path_exists(&local_root, keys)? {
-            local = insert_local_yaml_field(&local, keys, &value)?;
-        }
-    }
-    let proposed = load_tools_download_text(config_path, &project, &local, selector)
-        .map_err(|error| AppError::Validation(error.to_string()))?;
-    crate::config::validate::validate_vanessa_download_settings(&proposed.config)
-        .map_err(|error| AppError::Validation(error.to_string()))?;
-    if !path.exists() && !local.contains("# yaml-language-server:") {
-        local = format!("{LOCAL_CONFIG_SCHEMA_MODEL_LINE}\n{local}");
-    }
-    Ok((local, warnings))
-}
-
-fn yaml_path_exists(root: &serde_yaml::Value, keys: &[&str]) -> Result<bool, AppError> {
-    let mut current = root;
-    for (index, key) in keys.iter().enumerate() {
-        if current.is_null() && index == 0 {
-            return Ok(false);
-        }
-        let mapping = current.as_mapping().ok_or_else(|| {
-            AppError::Validation(format!(
-                "unsupported YAML section '{}'",
-                keys[..index].join(".")
-            ))
-        })?;
-        let Some(next) = mapping.get(serde_yaml::Value::String((*key).to_owned())) else {
-            return Ok(false);
-        };
-        current = next;
-    }
-    Ok(true)
-}
-
-fn insert_local_yaml_field(content: &str, keys: &[&str], value: &str) -> Result<String, AppError> {
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    let mut parent_start = 0usize;
-    let mut parent_end = lines.len();
-    let mut depth = 0usize;
-    let mut parent_indent = None;
-    while depth + 1 < keys.len() {
-        let child_indent = (parent_start..parent_end)
-            .filter(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().starts_with('#'))
-            .map(|i| lines[i].len() - lines[i].trim_start().len())
-            .filter(|&indent| parent_indent.is_none_or(|parent| indent > parent))
-            .min();
-        let match_index = child_indent.and_then(|indent| {
-            (parent_start..parent_end).find(|&i| {
-                lines[i].len() - lines[i].trim_start().len() == indent
-                    && lines[i]
-                        .trim_start()
-                        .starts_with(&format!("{}:", keys[depth]))
-            })
-        });
-        let Some(index) = match_index else {
-            break;
-        };
-        let Some(indent) = child_indent else { break };
-        let trimmed = lines[index].trim_start();
-        let tail = &trimmed[keys[depth].len() + 1..];
-        if !tail.trim().is_empty() && !tail.trim_start().starts_with('#') {
-            return Err(AppError::Validation(format!(
-                "unsupported YAML section '{}' for local insertion",
-                keys[..=depth].join(".")
-            )));
-        }
-        parent_start = index + 1;
-        parent_end = (parent_start..parent_end)
-            .find(|&i| {
-                let line = lines[i];
-                !line.trim().is_empty()
-                    && !line.trim_start().starts_with('#')
-                    && line.len() - line.trim_start().len() <= indent
-            })
-            .unwrap_or(parent_end);
-        parent_indent = Some(indent);
-        depth += 1;
-    }
-    let mut insertion = String::new();
-    let mut indent = (parent_start..parent_end)
-        .filter(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().starts_with('#'))
-        .map(|i| lines[i].len() - lines[i].trim_start().len())
-        .filter(|&value| parent_indent.is_none_or(|parent| value > parent))
-        .min()
-        .unwrap_or_else(|| parent_indent.map_or(0, |value| value + 2));
-    for key in &keys[depth..keys.len() - 1] {
-        insertion.push_str(&format!("{}{}:{}", " ".repeat(indent), key, newline));
-        indent += 2;
-    }
-    insertion.push_str(&format!(
-        "{}{}: {}{}",
-        " ".repeat(indent),
-        keys[keys.len() - 1],
-        value,
-        newline,
-    ));
-    // `lines()` strips CRLF terminators, so summing `line.len() + 1` corrupts a CRLF
-    // document by one byte per preceding line. `split_inclusive` keeps the original
-    // terminator and therefore gives a byte offset into the untouched source text.
-    let offset = content
-        .split_inclusive('\n')
-        .take(parent_end)
-        .map(str::len)
-        .sum::<usize>()
-        .min(content.len());
-    let mut result = String::with_capacity(content.len() + insertion.len() + 1);
-    result.push_str(&content[..offset]);
-    if !result.is_empty() && !result.ends_with('\n') {
-        result.push_str(newline);
-    }
-    result.push_str(&insertion);
-    result.push_str(&content[offset..]);
-    Ok(result)
+    let root_mapping = root.as_mapping_mut().ok_or_else(|| {
+        AppError::Validation("expected a YAML mapping at local config root".to_owned())
+    })?;
+    let tools = ensure_mapping(root_mapping, "tools")?;
+    let va = ensure_mapping(tools, "va")?;
+    va.insert(
+        serde_yaml::Value::String("epf_path".to_owned()),
+        serde_yaml::Value::String(vanessa_path),
+    );
+    render_local_overlay(root)
 }
 
 fn render_client_mcp_local_overlay(
@@ -1027,7 +981,7 @@ fn render_client_mcp_local_overlay(
         .path
         .clone();
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let client_path = relative_path(config_dir, &client_path).replace('\\', "/");
+    let client_path = relative_path(config_dir, &client_path);
 
     let root_mapping = root.as_mapping_mut().ok_or_else(|| {
         AppError::Validation("expected a YAML mapping at local config root".to_owned())
@@ -1202,6 +1156,9 @@ struct GitHubRelease {
     html_url: String,
     assets: Vec<GitHubAsset>,
     zipball_url: String,
+    /// Черновик: публичный API их не отдаёт, но если отдал — это не выпуск.
+    #[serde(default)]
+    draft: bool,
 }
 
 impl GitHubRelease {
@@ -1215,7 +1172,7 @@ impl GitHubRelease {
             .find(|asset| asset.name.contains(name_contains) && asset.name.ends_with(extension))
             .ok_or_else(|| {
                 AppError::Runtime(format!(
-                    "latest release '{}' does not contain asset matching '*{}*{}'",
+                    "release '{}' does not contain asset matching '*{}*{}'",
                     self.tag_name, name_contains, extension
                 ))
             })
@@ -1224,6 +1181,8 @@ impl GitHubRelease {
 
 #[derive(Debug, Deserialize)]
 struct GitHubAsset {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     browser_download_url: String,
     /// Контрольная сумма ассета, как её публикует GitHub: `sha256:<hex>`. Поля может не
@@ -1265,12 +1224,7 @@ fn verify_asset_digest(
             "asset '{name}' carries a digest in an unsupported form: {digest}"
         )));
     };
-    let actual = {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        format!("{:x}", hasher.finalize())
-    };
+    let actual = sha256(bytes);
     if actual.eq_ignore_ascii_case(expected.trim()) {
         Ok(DigestVerdict::Matched)
     } else {
@@ -1278,6 +1232,11 @@ fn verify_asset_digest(
             "asset '{name}' does not match its published sha256: expected {expected}, got {actual}"
         )))
     }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -1391,6 +1350,7 @@ mod tests {
             assets: Vec::new(),
             zipball_url: "https://api.github.com/repos/bia-technologies/yaxunit/zipball/25.12"
                 .to_owned(),
+            draft: false,
         };
 
         assert_eq!(
@@ -1406,11 +1366,67 @@ mod tests {
             html_url: "https://example.invalid/test".to_owned(),
             assets: Vec::new(),
             zipball_url: "http://127.0.0.1:1234/archive.zip".to_owned(),
+            draft: false,
         };
 
         assert_eq!(
             source_archive_url(&release),
             "http://127.0.0.1:1234/archive.zip"
         );
+    }
+
+    /// Опубликован выпуск или лежит черновиком.
+    #[derive(Clone, Copy)]
+    enum Publication {
+        Published,
+        Draft,
+    }
+
+    fn release(tag: &str, publication: Publication) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.to_owned(),
+            html_url: format!("https://example.invalid/{tag}"),
+            assets: Vec::new(),
+            zipball_url: String::new(),
+            draft: matches!(publication, Publication::Draft),
+        }
+    }
+
+    fn version(tag: &str) -> Option<ReleaseVersion> {
+        ReleaseVersion::parse(tag)
+    }
+
+    /// Версии сравниваются числами покомпонентно, а не строками (#160).
+    #[test]
+    fn release_versions_compare_numerically_by_component() {
+        assert_eq!(
+            version("1.2.043.42"),
+            Some(ReleaseVersion(vec![1, 2, 43, 42]))
+        );
+        assert_eq!(version("v0.6.4"), Some(ReleaseVersion(vec![0, 6, 4])));
+        assert!(version("1.2.043.42") > version("1.2.043.9"));
+        assert_eq!(version("1.2.043.42-rc1"), None);
+        assert_eq!(version("nightly"), None);
+        assert_eq!(version("1..2"), None);
+        assert_eq!(version("+1.2"), None);
+
+        let picked = select_newest_release(vec![
+            release("1.2.043.9", Publication::Published),
+            release("1.2.045.1", Publication::Draft),
+            release("nightly", Publication::Published),
+            release("1.2.043.42", Publication::Published),
+            release("1.2.043.1", Publication::Published),
+        ])
+        .expect("a published release is present");
+        assert_eq!(picked.tag_name, "1.2.043.42");
+        assert!(select_newest_release(vec![release("2.0.0", Publication::Draft)]).is_none());
+
+        // Равные версии: берётся первый в выдаче.
+        let first = select_newest_release(vec![
+            release("v1.0", Publication::Published),
+            release("1.0", Publication::Published),
+        ])
+        .expect("a published release is present");
+        assert_eq!(first.tag_name, "v1.0");
     }
 }

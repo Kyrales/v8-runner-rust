@@ -15,6 +15,7 @@ pub const TEST_ERROR_CODE_TEST_SETUP_FAILED: &str = "test_setup_failed";
 pub const TEST_ERROR_CODE_ENTERPRISE_SPAWN_FAILED: &str = "enterprise_spawn_failed";
 pub const TEST_ERROR_CODE_ENTERPRISE_STARTUP_CHECK_FAILED: &str = "enterprise_startup_check_failed";
 pub const TEST_ERROR_CODE_ENTERPRISE_EXITED_EARLY: &str = "enterprise_exited_early";
+pub const TEST_ERROR_CODE_ENTERPRISE_END_UNCONFIRMED: &str = "enterprise_end_unconfirmed";
 pub const TEST_ERROR_CODE_ENTERPRISE_STDOUT_LOG_IO: &str = "enterprise_stdout_log_io";
 pub const TEST_ERROR_CODE_ENTERPRISE_STDERR_LOG_IO: &str = "enterprise_stderr_log_io";
 pub const TEST_ERROR_CODE_ENTERPRISE_TIMED_OUT: &str = "enterprise_timed_out";
@@ -23,7 +24,7 @@ pub const TEST_ERROR_CODE_TEST_FAILURES: &str = "test_failures";
 pub const TEST_ERROR_CODE_JUNIT_NOT_PRODUCED: &str = "junit_not_produced";
 pub const TEST_ERROR_CODE_JUNIT_EMPTY: &str = "junit_empty";
 pub const TEST_ERROR_CODE_JUNIT_MALFORMED: &str = "junit_malformed";
-pub const TEST_ERROR_CODE_JUNIT_EXPORT_FAILED: &str = "junit_export_failed";
+pub const TEST_ERROR_CODE_NO_TESTS_SELECTED: &str = "no_tests_selected";
 pub const TEST_RUNNER_ID: &str = "yaxunit";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -31,6 +32,8 @@ pub const TEST_RUNNER_ID: &str = "yaxunit";
 pub enum TestTarget {
     All,
     Module { name: String },
+    Procedure { module: String, name: String },
+    Rerun { tests: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -49,6 +52,8 @@ pub enum TestErrorKind {
     EnterpriseSpawnFailed,
     EnterpriseStartupCheckFailed,
     EnterpriseExitedEarly,
+    /// Прогон снимали по отмене или пределу, но конец процесса не подтвердился.
+    EnterpriseEndUnconfirmed,
     EnterpriseStdoutLogIo,
     EnterpriseStderrLogIo,
     EnterpriseTimedOut,
@@ -57,7 +62,7 @@ pub enum TestErrorKind {
     JunitNotProduced,
     JunitEmpty,
     JunitMalformed,
-    JunitExportFailed,
+    NoTestsSelected,
 }
 
 impl TestErrorKind {
@@ -69,6 +74,7 @@ impl TestErrorKind {
             Self::EnterpriseSpawnFailed => TEST_ERROR_CODE_ENTERPRISE_SPAWN_FAILED,
             Self::EnterpriseStartupCheckFailed => TEST_ERROR_CODE_ENTERPRISE_STARTUP_CHECK_FAILED,
             Self::EnterpriseExitedEarly => TEST_ERROR_CODE_ENTERPRISE_EXITED_EARLY,
+            Self::EnterpriseEndUnconfirmed => TEST_ERROR_CODE_ENTERPRISE_END_UNCONFIRMED,
             Self::EnterpriseStdoutLogIo => TEST_ERROR_CODE_ENTERPRISE_STDOUT_LOG_IO,
             Self::EnterpriseStderrLogIo => TEST_ERROR_CODE_ENTERPRISE_STDERR_LOG_IO,
             Self::EnterpriseTimedOut => TEST_ERROR_CODE_ENTERPRISE_TIMED_OUT,
@@ -77,7 +83,7 @@ impl TestErrorKind {
             Self::JunitNotProduced => TEST_ERROR_CODE_JUNIT_NOT_PRODUCED,
             Self::JunitEmpty => TEST_ERROR_CODE_JUNIT_EMPTY,
             Self::JunitMalformed => TEST_ERROR_CODE_JUNIT_MALFORMED,
-            Self::JunitExportFailed => TEST_ERROR_CODE_JUNIT_EXPORT_FAILED,
+            Self::NoTestsSelected => TEST_ERROR_CODE_NO_TESTS_SELECTED,
         }
     }
 
@@ -89,6 +95,7 @@ impl TestErrorKind {
             TEST_ERROR_CODE_ENTERPRISE_SPAWN_FAILED => Self::EnterpriseSpawnFailed,
             TEST_ERROR_CODE_ENTERPRISE_STARTUP_CHECK_FAILED => Self::EnterpriseStartupCheckFailed,
             TEST_ERROR_CODE_ENTERPRISE_EXITED_EARLY => Self::EnterpriseExitedEarly,
+            TEST_ERROR_CODE_ENTERPRISE_END_UNCONFIRMED => Self::EnterpriseEndUnconfirmed,
             TEST_ERROR_CODE_ENTERPRISE_STDOUT_LOG_IO => Self::EnterpriseStdoutLogIo,
             TEST_ERROR_CODE_ENTERPRISE_STDERR_LOG_IO => Self::EnterpriseStderrLogIo,
             TEST_ERROR_CODE_ENTERPRISE_TIMED_OUT => Self::EnterpriseTimedOut,
@@ -97,7 +104,7 @@ impl TestErrorKind {
             TEST_ERROR_CODE_JUNIT_NOT_PRODUCED => Self::JunitNotProduced,
             TEST_ERROR_CODE_JUNIT_EMPTY => Self::JunitEmpty,
             TEST_ERROR_CODE_JUNIT_MALFORMED => Self::JunitMalformed,
-            TEST_ERROR_CODE_JUNIT_EXPORT_FAILED => Self::JunitExportFailed,
+            TEST_ERROR_CODE_NO_TESTS_SELECTED => Self::NoTestsSelected,
             _ => return None,
         })
     }
@@ -107,7 +114,8 @@ impl TestErrorKind {
 pub struct RetainedPaths {
     pub run_dir: PathBuf,
     pub config_json: PathBuf,
-    pub junit_xml: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub junit_xml: Option<PathBuf>,
     pub yaxunit_log: PathBuf,
     pub platform_log: PathBuf,
     pub sentinel: PathBuf,
@@ -124,9 +132,11 @@ impl RetainedPaths {
             ArtifactRef::new(ArtifactKind::Config, self.config_json)
                 .with_role(ARTIFACT_ROLE_CONFIG),
         );
-        set.push(
-            ArtifactRef::new(ArtifactKind::Report, self.junit_xml).with_role(ARTIFACT_ROLE_REPORT),
-        );
+        if let Some(junit_xml) = self.junit_xml {
+            set.push(
+                ArtifactRef::new(ArtifactKind::Report, junit_xml).with_role(ARTIFACT_ROLE_REPORT),
+            );
+        }
         set.push(
             ArtifactRef::new(ArtifactKind::RunnerLog, self.yaxunit_log)
                 .with_role(ARTIFACT_ROLE_RUNNER_LOG),
@@ -146,7 +156,9 @@ impl RetainedPaths {
         Some(Self {
             run_dir: set.get_by_role(ARTIFACT_ROLE_RUN_DIR)?.to_path_buf(),
             config_json: set.get_by_role(ARTIFACT_ROLE_CONFIG)?.to_path_buf(),
-            junit_xml: set.get_by_role(ARTIFACT_ROLE_REPORT)?.to_path_buf(),
+            junit_xml: set
+                .get_by_role(ARTIFACT_ROLE_REPORT)
+                .map(std::path::Path::to_path_buf),
             yaxunit_log: set.get_by_role(ARTIFACT_ROLE_RUNNER_LOG)?.to_path_buf(),
             platform_log: set.get_by_role(ARTIFACT_ROLE_PLATFORM_LOG)?.to_path_buf(),
             sentinel: set.get_by_role(ARTIFACT_ROLE_SENTINEL)?.to_path_buf(),
@@ -247,8 +259,18 @@ impl From<ExecutionMetrics> for TestSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct TestSuite {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub cases: Vec<TestCase>,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<TestProblem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -256,10 +278,27 @@ pub struct TestCase {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub status: TestStatus,
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_trace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<TestProblem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct TestProblem {
+    pub status: TestStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_trace: Option<String>,
 }
@@ -298,11 +337,12 @@ pub fn test_execution_status(kind: Option<TestErrorKind>, ok: bool) -> Execution
             | TestErrorKind::EnterpriseSpawnFailed
             | TestErrorKind::EnterpriseStartupCheckFailed
             | TestErrorKind::EnterpriseExitedEarly
+            | TestErrorKind::EnterpriseEndUnconfirmed
             | TestErrorKind::EnterpriseStdoutLogIo
             | TestErrorKind::EnterpriseStderrLogIo
             | TestErrorKind::EnterpriseExitedNonZero
             | TestErrorKind::TestFailures
-            | TestErrorKind::JunitExportFailed,
+            | TestErrorKind::NoTestsSelected,
         )
         | None => ExecutionStatus::Failed,
     }
@@ -322,7 +362,7 @@ mod tests {
         let retained = RetainedPaths {
             run_dir: PathBuf::from("/tmp/run"),
             config_json: PathBuf::from("/tmp/config.json"),
-            junit_xml: PathBuf::from("/tmp/report.xml"),
+            junit_xml: Some(PathBuf::from("/tmp/report.xml")),
             yaxunit_log: PathBuf::from("/tmp/yaxunit.log"),
             platform_log: PathBuf::from("/tmp/platform.log"),
             sentinel: PathBuf::from("/tmp/sentinel"),
@@ -341,6 +381,7 @@ mod tests {
             TestErrorKind::EnterpriseSpawnFailed,
             TestErrorKind::EnterpriseStartupCheckFailed,
             TestErrorKind::EnterpriseExitedEarly,
+            TestErrorKind::EnterpriseEndUnconfirmed,
             TestErrorKind::EnterpriseStdoutLogIo,
             TestErrorKind::EnterpriseStderrLogIo,
             TestErrorKind::EnterpriseTimedOut,
@@ -360,6 +401,7 @@ mod tests {
             TestErrorKind::EnterpriseSpawnFailed,
             TestErrorKind::EnterpriseStartupCheckFailed,
             TestErrorKind::EnterpriseExitedEarly,
+            TestErrorKind::EnterpriseEndUnconfirmed,
             TestErrorKind::EnterpriseStdoutLogIo,
             TestErrorKind::EnterpriseStderrLogIo,
         ] {
@@ -375,7 +417,7 @@ mod tests {
         let retained = RetainedPaths {
             run_dir: PathBuf::from("/tmp/run"),
             config_json: PathBuf::from("/tmp/config.json"),
-            junit_xml: PathBuf::from("/tmp/report.xml"),
+            junit_xml: Some(PathBuf::from("/tmp/report.xml")),
             yaxunit_log: PathBuf::from("/tmp/yaxunit.log"),
             platform_log: PathBuf::from("/tmp/platform.log"),
             sentinel: PathBuf::from("/tmp/sentinel"),

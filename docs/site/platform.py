@@ -207,7 +207,7 @@ t("Утилита rac решает те же задачи, что консоль
 t("У центрального сервера и у каждого кластера свой список администраторов. По умолчанию оба списка пусты, и аутентификации не требуется; если список заполнен, действия с сервером или с кластером выполняют только аутентифицированные администраторы. Свойства базы, включая блокировку сеансов, правят в её свойствах в кластере; rac для этого принимает и учётную запись пользователя базы, что описано только в справке rac.",
   "Учётных данных три уровня: центральный сервер, кластер, база. Раннер просит каждый только для операции, которой он нужен, и отказ называет недостающий.",
   cs("5.2.4", "TI000000147"), cs("5.2.8", "TI000000166"), cs("5.2.7.2", "TI000000164"), key="cluster-admins")
-t("Автономный сервер ibsrv обслуживает одну базу, содержит встроенный веб-сервер и администрируется утилитой ibcmd. Его нельзя применять к базе, которой управляет кластер. Сервер ras им не управляет, фоновой реструктуризации нет, линейный формат он не загружает.",
+t("Автономный сервер ibsrv обслуживает одну базу, содержит встроенный веб-сервер и администрируется утилитой ibcmd. Автономный сервер и утилиту ibcmd нельзя применять к базе, которая в данный момент работает под управлением кластера: это может разрушить базу данных. Сервер ras им не управляет, фоновой реструктуризации нет, линейный формат он не загружает.",
   "Третий вид цели со своим набором ограничений.",
   adm("7.1", "TI000000895"), adm("7.2", "TI000000896"))
 t("У автономного сервера есть SSH-шлюз, работающий как Конфигуратор в режиме агента, с урезанным набором команд. Из группы config: dump-cfg, dump-config-to-files, load-cfg, load-config-from-files, update-db-cfg, generation-id, extensions, manage-cfg-support, sign-cfg и команды мобильных приложений. Из infobase-tools: dump-ib, restore-ib, erase-data, debug-info. Сравнения, проверок, отката и сохранения конфигурации базы данных в наборе нет. Утилите ibcmd по SSH недоступны создание базы и восстановление её целостности.",
@@ -310,7 +310,7 @@ t("Группы команд: help, common (connect-ib, disconnect-ib, shutdown)
   "Сессия устроена как подключиться, работать, отключиться, завершить.",
   adm("4.7.2", "TI000000741"), adm("4.7.4", "TI000000743"))
 t("Настройки сессии: --output-format text или json, --show-prompt yes или no, --notify-progress (по умолчанию no), --notify-progress-interval (по умолчанию 1 секунда, точность 0,1).",
-  "Первая команда сессии переводит её в JSON и убирает приглашение.",
+  "Первая команда сессии переводит её в JSON и убирает приглашение. Раннер запрашивает --notify-progress=yes перед подключением к базе.",
   adm("4.7.5", "TI000000744"))
 t("Группа config повторяет часть пакетных команд: dump-cfg, dump-config-to-files, load-cfg, load-config-from-files, generation-id, update-db-cfg, manage-cfg-support, sign-cfg, выгрузка и загрузка внешних обработок, команды мобильных приложений, группа extensions. Проверки конфигурации, пробы применимости расширений и тестирования с исправлением в наборе агента нет.",
   "Обмен и применение идут в одной сессии. Проверки и тестирование остаются за пакетным Конфигуратором.",
@@ -334,7 +334,7 @@ t("В формате JSON сервер всегда возвращает мас�
   "Раннер решает по type и error-type. Текст из message переносится как улика.",
   adm("4.7.8", "TI000000747"), key="agent-json")
 t("Прогресс сообщается только при включённом режиме, в процентах, не чаще заданного интервала и только если изменился. Его поддерживают dump-config-to-files, load-config-from-files, выгрузка и загрузка внешних обработок, dump-cfg, load-cfg, update-db-cfg.",
-  "Долгие операции в сессии дают ход выполнения, и раннер может показывать его.",
+  "Раннер передаёт структурированный процент агента для текущего шага. Когда числа нет, поток показывает фазу работы.",
   adm("4.7.9", "TI000000890"))
 t("Рекомендации по SSH-клиенту: не выделять псевдотерминал, кодировка UTF-8, локальное эхо и перевод строки на стороне клиента.",
   "Сессия без псевдотерминала — рекомендация платформы, а не находка стенда.",
@@ -376,16 +376,62 @@ t("Операции, которых нет в EDT, выполняются в К�
   "EDT не заменяет Конфигуратор.",
   edt("Загрузить и выгрузить содержимое базы", 10328))
 
+group("debug", "Отладка",
+      "Кто поднимает сервер отладки, к которому подключаются отладчик и клиент.")
+t("Клиентское приложение запускается под отладкой ключом /Debug с режимом http и ключом /DebuggerURL с адресом отладчика; с -attach отладчик сам подключает предметы отладки, зарегистрированные на сервере отладки. Сервер отладки по HTTP — dbgs из поставки платформы. Конфигуратор при отладке поднимает его сам, агент кластера — при запуске с -debug -http. Автономный сервер с --debug=http обслуживает отладку сам на порту --debug-port или регистрирует предметы отладки на внешнем dbgs по адресу --debug-server-url.",
+  "Команда debug-server start подбирает сервер отладки для выбранной базы. Для файловой базы и клиентского режима она может запустить dbgs из установки клиента. Кластер раннера поднимает свой сервер отладки при cluster start --debug. Свой сервер отладки ibsrv внешнему отладчику протокола rdbg отвечает 406, поэтому при standalone start --debug раннер поднимает рядом с ibsrv свой dbgs той же установки и передаёт его адрес в --debug-server-url; предметы отладки видны под именем базы в сервере. Клиент подключается через launch --debug с адресом из debug-server start или, для автономного сервера, из standalone status.",
+  key="debug-server")
+
 
 NAV = '''<div class="topbar"><div class="in">
   <a class="brand" href="index.html">v8-runner</a>
   <nav>
     <a href="index.html">Начало</a>
+    <a href="glossary.html">Словарь</a>
+    <a href="project.html">v8project.yaml</a>
+    <a class="project-variant" href="variant-file.html">Файловая база</a>
+    <a class="project-variant" href="variant-cluster.html">Кластер 1С</a>
+
+    <a class="project-variant" href="variant-standalone.html">Автономный сервер</a>
+    <a class="project-variant" href="variant-containers.html">Контейнеры 1С</a>
+    <a class="project-variant" href="variant-publication.html">Веб-публикация</a>
+    <a class="project-variant" href="variant-debug-server.html">Сервер отладки</a>
     <a href="platform.html" aria-current="page">Платформа</a>
     <a href="problems.html">Трудности</a>
     <a href="architecture.html">Компоненты</a>
     <a href="sources.html">Исходники</a>
-    <a href="cli.html">CLI</a>
+    <a class="cli-operation" data-cli-group="Начало работы" href="cli-init.html#op-init">init</a>
+    <a class="cli-operation" data-cli-group="Начало работы" href="cli-clone.html#op-clone">clone</a>
+    <a class="cli-operation" data-cli-group="Начало работы" href="cli-status.html#op-status">status</a>
+    <a class="cli-operation" data-cli-group="Инфобаза" href="cli-infobase-check.html#op-infobase-check">infobase check</a>
+    <a class="cli-operation" data-cli-group="Инфобаза" href="cli-infobase-create.html#op-infobase-create">infobase create</a>
+    <a class="cli-operation" data-cli-group="Инфобаза" href="cli-infobase-dump.html#op-infobase-dump">infobase dump</a>
+    <a class="cli-operation" data-cli-group="Инфобаза" href="cli-infobase-restore.html#op-infobase-restore">infobase restore</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-diff.html#op-diff">diff</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-pull.html#op-pull">pull</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-push.html#op-push">push</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-apply.html#op-apply">apply</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-reset.html#op-reset">reset</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-upload.html#op-upload">upload</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-download.html#op-download">download</a>
+    <a class="cli-operation" data-cli-group="Конфигурация" href="cli-extensions.html#op-extensions">extensions</a>
+    <a class="cli-operation" data-cli-group="Сборка и проверки" href="cli-make.html#op-make">make</a>
+    <a class="cli-operation" data-cli-group="Сборка и проверки" href="cli-check.html#op-check">check</a>
+    <a class="cli-operation" data-cli-group="Сборка и проверки" href="cli-test.html#op-test">test</a>
+    <a class="cli-operation" data-cli-group="Сборка и проверки" href="cli-convert.html#op-convert">convert</a>
+    <a class="cli-operation" data-cli-group="Сеансы" href="cli-sessions-list.html#op-sessions-list">sessions list</a>
+    <a class="cli-operation" data-cli-group="Сеансы" href="cli-sessions-terminate.html#op-sessions-terminate">sessions terminate</a>
+    <a class="cli-operation" data-cli-group="Сеансы" href="cli-sessions-deny.html#op-sessions-deny">sessions deny</a>
+    <a class="cli-operation" data-cli-group="Сеансы" href="cli-sessions-allow.html#op-sessions-allow">sessions allow</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-version.html#op-version">version</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-web-publish.html#managed-web">web</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-launch.html#op-launch">launch</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-tools-download.html#op-tools-download">tools download</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-standalone.html#op-standalone-start">standalone</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-cluster.html#op-cluster-start">cluster</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-dbms.html#op-dbms-start">dbms</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-agent.html#op-agent-hold">agent</a>
+    <a class="cli-operation" data-cli-group="Окружение" href="cli-debug-server.html#op-debug-server-start">debug-server</a>
     <a href="scenarios.html">Подбор</a>
     <a href="usecases.html">Сценарии</a>
     <a href="deployments.html">Расстановки</a>
@@ -402,7 +448,7 @@ out.append('''<!DOCTYPE html>
 <title>v8-runner · Платформа</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap">
-<link rel="stylesheet" href="styles.css?v=16">
+<link rel="stylesheet" href="styles.css?v=45">
 <style>
   table.theses:not(.stack) td:nth-child(2) { width: 46%; }
   table.theses:not(.stack) td:nth-child(3) { width: 32%; }
@@ -420,7 +466,7 @@ out.append('''
 <h1>Платформа</h1>
 <p class="lede">Всё, на чём стоит раннер, платформа описала сама. Здесь собраны её утверждения, по одному на строку, и рядом — что из каждого следует для нас. Каждая строка ведёт в раздел документации на ИТС.</p>
 
-<p>Читать подряд не обязательно. Страницы <a href="problems.html">Трудности</a>, <a href="sources.html">Исходники</a> и <a href="cli.html">CLI</a> ссылаются сюда по номеру тезиса.</p>
+<p>Читать подряд не обязательно. Страницы <a href="problems.html">Трудности</a>, <a href="sources.html">Исходники</a> и <a href="cli-init.html">CLI</a> ссылаются сюда по номеру тезиса.</p>
 
 <div class="legend">
   <span><strong>РР</strong> — Руководство разработчика 8.3.27</span>
@@ -448,7 +494,7 @@ out.append('''
 <h2 id="measured">Чего документация не говорит</h2>
 <p>Часть поведения платформы известна только из замеров на 8.3.27 и 8.5.1. Такие факты на сайте помечены словом «замер» и живут на странице <a href="problems.html">Трудности</a>. Документация их не подтверждает и не опровергает.</p>
 </main>
-<script src="site.js?v=7" defer></script>
+<script src="site.js?v=27" defer></script>
 </body>
 </html>
 ''')

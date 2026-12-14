@@ -1,6 +1,6 @@
 ---
 id: CTR.MCP.PUBLISHED-TOOL-SURFACE
-version: 2
+version: 3
 artifact: docs/schemas/mcp-tools.json
 check: [tests/mcp_http.rs::mcp_http_initialize_reuses_session_and_lists_tools]
 ---
@@ -12,12 +12,13 @@ check: [tests/mcp_http.rs::mcp_http_initialize_reuses_session_and_lists_tools]
 добавленное обязательное поле ломает её при неизменном имени. Артефакт порождается
 командой `UPDATE_MCP_SURFACE=1 cargo test --test mcp_http`, а не правится руками.
 
-Опубликованы восемь инструментов:
+Опубликованы девять инструментов:
 
 - `run_all_tests`
 - `run_module_tests`
 - `build_project`
 - `dump_config`
+- `check_infobase`
 - `launch_app`
 - `check_syntax_edt`
 - `check_syntax_designer_config`
@@ -54,7 +55,7 @@ generated_envelope_schema_is_current` и руками не правится.
       "properties": {
         "mode": {
           "default": null,
-          "description": "Dump mode, for example FULL or INCREMENTAL.",
+          "description": "Dump mode. INCREMENTAL (default) dumps changed objects over the source directory; PARTIAL dumps only the listed objects; FULL dumps the whole configuration and replaces the source directory. Every mode refuses before the dump while uncommitted work in the source directory would be lost, and when the directory is outside git and holds files: commit or stash it and call again, or run the CLI `pull <SET> --force` for the same source set, which discards it; the refusal names the exact command and every file at risk. An INCREMENTAL dump whose configuration generation is unchanged answers up_to_date and touches nothing. In an EDT-format project every mode replaces the project directory.",
           "type": ["string", "null"]
         }
       }

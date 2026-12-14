@@ -3,19 +3,87 @@
 //! Загрузка исходников и обновление конфигурации базы — два шага одного разговора,
 //! а не два процесса; наборы исходников идут друг за другом в той же сессии. Агент
 //! читает только внутри своего `AgentBaseDir`, поэтому каталог набора выставляется
-//! ему символической ссылкой. После удачного шага у агента спрашивают поколение
-//! конфигурации и записывают его в учёт: следующая выгрузка сравнит и, если
-//! ничего не менялось, не станет ничего делать.
+//! ему символической ссылкой. Поколение конфигурации у агента спрашивает сверка
+//! координатора — до загрузки и после неё — тем же разговором.
 
 use super::coordinator::SourceSetLoader;
+use super::helpers::apply_subject;
 use super::*;
+use crate::change_detection::runner_dirs::RunnerDirs;
+use crate::domain::progress::ProgressPhase;
 use crate::platform::agent::WaitPolicy;
 use crate::platform::locator::UtilityLocation;
+use crate::support::error::EnvironmentLayer;
 use crate::use_cases::agent_session::{
-    argument, connect, generation_id, run_id, stage_dir, stage_dir_partially, tidy, transcript_log,
-    unstage, wait_policy, write_bytes, AgentHandle, Exchange, GenerationLedger,
+    argument, collect_into_dir, connect, generation_id, make_output_dir, run_critical, run_id,
+    stage_dir, stage_dir_partially, tidy, transcript_log, unstage, wait_policy, write_bytes,
+    AgentHandle, EarlyAgent, EarlySession, Exchange,
 };
-use crate::use_cases::interruption::deferred_process_interruption_message;
+use crate::use_cases::interruption::Deferrals;
+
+/// Живой агент, которого `push` поднимает в начале команды, пока идёт разбор изменений (#574):
+/// только без `--dry-run`, у исходников Конфигуратора, по изменившемуся и если агент ведёт
+/// цепочку такого объёма. Формат каждого набора сверяется с платформой заранее: набор, формат
+/// которого новее, отказывает до запуска платформы
+/// (`INV.USE-CASES.A-LOAD-FROM-A-NEWER-FORMAT-IS-REFUSED-BEFORE-THE-PLATFORM-STARTS`), и такая
+/// отправка агента заранее не поднимает. Агент подключается к базе, пока идёт разбор (#644);
+/// ошибка прогноза стоит поднятого и подключённого живого агента, который живёт по обычным
+/// правилам.
+pub(super) fn start_early(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+) -> Option<EarlyAgent> {
+    if args.dry_run || config.format != SourceFormat::Designer || args.load.is_whole() {
+        return None;
+    }
+    let (plan, _) = config.provider_plan_sized(Operation::Build, OperationSize::ByChanges);
+    if plan.candidates().first() != Some(&Provider::Agent) {
+        return None;
+    }
+    let location = PlatformUtilities::from_config(config)
+        .locate(UtilityType::V8)
+        .ok()?;
+    let platform = crate::platform::locator::platform_version_of(location.utility, &location.path);
+    let inventory = SourceSetInventory::new(config);
+    let source_sets = selected_ordered_source_sets(&inventory, args.source_set.as_deref()).ok()?;
+    let contexts = source_sets
+        .iter()
+        .filter(|source_set| !source_set.purpose.is_external())
+        .map(|source_set| {
+            let set = inventory.designer_context(&source_set.name)?;
+            crate::use_cases::version_file::check_load_format(set, platform.as_ref()).ok()?;
+            Some(set)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    EarlyAgent::start(
+        context,
+        config,
+        &location.path,
+        early_session(context, config, args.load, &contexts),
+    )
+}
+
+/// Подключать ли агента к базе, пока идёт разбор. Нет, если поколение какого-то набора до
+/// загрузки спросит другой инструмент своим процессом (#653): подключённый агент держал бы
+/// файловую базу, а прочесть вместо `ibcmd` загруженное, но не применённое расширение он не
+/// может — отдаёт применённое, как пакетный Конфигуратор (замер #653). Такой агент поднимается
+/// без подключения, и подключает его сессия команды, открытая после сверки. Наборы берутся
+/// все выбранные: какие из них грузятся, скажет только разбор.
+fn early_session(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    mode: PushMode,
+    sets: &[&SourceSetContext],
+) -> EarlySession {
+    if crate::use_cases::exchange_guard::GenerationGate::new(context, config, mode)
+        .asks_the_record_tool(sets, Provider::Agent)
+    {
+        EarlySession::AfterRecordCheck
+    } else {
+        EarlySession::Later
+    }
+}
 
 pub(super) struct AgentLoader {
     utilities: PlatformUtilities,
@@ -26,11 +94,15 @@ pub(super) struct AgentLoader {
     /// команды, и сессия без неё означала бы ожидание без срока.
     session: Option<(AgentHandle, WaitPolicy)>,
     run: String,
+    /// Живой агент, поднятый в начале команды и подключённый к базе без сессии (#574, #644):
+    /// сессия берёт его, когда разбор нашёл работу; не взятый отпускается вместе с загрузчиком.
+    early: Option<EarlyAgent>,
 }
 
 impl AgentLoader {
-    pub(super) fn new(config: &AppConfig) -> Self {
+    pub(super) fn new(config: &AppConfig, early: Option<EarlyAgent>) -> Self {
         Self {
+            early,
             utilities: PlatformUtilities::from_config(config),
             // Платформа нужна только управляемому агенту; чужой агент и шлюз
             // автономного сервера поднимает не раннер.
@@ -54,19 +126,22 @@ impl AgentLoader {
         if self.session.is_none() {
             let wait = wait_policy(context);
             let transcript = transcript_log(config, "build")?;
-            log_timeline_stage(
-                "agent",
-                "session",
+            crate::use_cases::progress::log_live_stage(
+                ProgressPhase::Session,
+                None,
+                "agent:",
                 "[агент] opening the Designer agent session",
-                TimelineStageStatus::Running,
             );
             let handle = connect(
+                context,
                 config,
                 &mut self.utilities,
                 self.location.as_ref().map(|found| found.path.as_path()),
                 transcript,
                 &wait,
-            )?;
+                self.early.take(),
+            )
+            .map_err(|error| self.opening_refusal(context, config, error))?;
             self.session = Some((handle, wait));
         }
         let (handle, wait) = self
@@ -74,6 +149,21 @@ impl AgentLoader {
             .as_mut()
             .expect("agent session was just opened");
         Ok((handle, wait.clone()))
+    }
+
+    pub(super) fn opening_refusal(
+        &self,
+        context: &ExecutionContext,
+        config: &AppConfig,
+        error: AppError,
+    ) -> AppError {
+        // The local agent returns the same SSH rejection when a Designer holds the file base.
+        // Check the OS lock after the failed launch, when that agent can no longer hold it.
+        if self.managed && error.environment_layer() == Some(EnvironmentLayer::InfobaseUser) {
+            crate::use_cases::apply::sessions::designer_busy_at_load(context, config, error)
+        } else {
+            error
+        }
     }
 }
 
@@ -85,6 +175,23 @@ impl SourceSetLoader for AgentLoader {
         Ok(())
     }
 
+    fn tool(&self) -> Provider {
+        Provider::Agent
+    }
+
+    /// Поколение спрашивается в той же сессии, что и загрузка: она открывается здесь, если
+    /// её ещё нет. После отмены сессия команд запроса не отдаёт и отвечает отменой.
+    fn read_generation(
+        &mut self,
+        context: &ExecutionContext,
+        config: &AppConfig,
+        source_set: &SourceSetConfig,
+        _step_index: usize,
+    ) -> Result<Option<String>, AppError> {
+        let (handle, wait) = self.handle(context, config)?;
+        generation_id(handle, extension_name(source_set), &wait).map(Some)
+    }
+
     fn load(
         &mut self,
         context: &ExecutionContext,
@@ -94,60 +201,170 @@ impl SourceSetLoader for AgentLoader {
         step_index: usize,
         partial_paths: Option<&[PathBuf]>,
         commit: &StepCommit,
-    ) -> Result<Vec<String>, AppError> {
-        if let Some(error) = interruption_before_safe_point(
-            context,
-            format!("build load for source-set '{}'", source_set.name),
-        ) {
-            return Err(error);
-        }
+        apply: ApplyPolicy,
+    ) -> Result<Loaded, AppError> {
+        // Всё, что идёт после отложенной отмены, — провал следующей команды, безопасная
+        // точка, фиксация состояния, — выходит через учёт, который её называет.
+        // Версия формата сверяется до сессии: формат новее платформы — отказ. Версию
+        // платформы раннер знает только у своего агента.
+        let platform = self.location.as_ref().and_then(|location| {
+            crate::platform::locator::platform_version_of(location.utility, &location.path)
+        });
+        let format_notice =
+            crate::use_cases::version_file::check_load_format(source_context, platform.as_ref())?;
+        collecting_deferrals(|deferrals| {
+            if let Some(error) = interruption_before_safe_point(
+                context,
+                format!("build load for source-set '{}'", source_set.name),
+            ) {
+                return Err(error);
+            }
+            let run = self.run.clone();
+            let (handle, wait) = self.handle(context, config)?;
+            let exchange = handle.exchange(config)?;
+            let relative = format!("build/{run}/{step_index:02}-{}", source_set.name);
+            // По SFTP модуль без описаний владельца не замерен: туда список и файлы идут
+            // с описаниями, как раньше
+            // (`INV.USE-CASES.A-CHANGED-MODULE-LOADS-WITHOUT-ITS-DESCRIPTION`).
+            let with_descriptors;
+            let partial_paths = match (partial_paths, &exchange) {
+                (Some(paths), Exchange::Sftp) => {
+                    with_descriptors = partial_load::with_module_descriptors(paths, source_context)
+                        .map_err(|error| {
+                            AppError::SourceLoadNotStarted(match error {
+                                partial_load::DescriptorWidening::Missing(path) => format!(
+                                    "'{}' of the partial load for source-set '{}' was \
+                                         removed after the load was planned",
+                                    path.display(),
+                                    source_set.name
+                                ),
+                                partial_load::DescriptorWidening::Rejected(path) => format!(
+                                    "descriptor '{}' of the partial load for source-set \
+                                         '{}' failed the path check",
+                                    path.display(),
+                                    source_set.name
+                                ),
+                            })
+                        })?;
+                    Some(with_descriptors.as_slice())
+                }
+                (paths, _) => paths,
+            };
+            // Недоставленные исходники (канал отверг запись) не оставляют на стороне точки
+            // входа и половины каталога.
+            let staged = match partial_paths {
+                Some(paths) => stage_dir_partially(
+                    handle,
+                    &exchange,
+                    &relative,
+                    source_context,
+                    paths,
+                    RunnerDirs::of(config),
+                ),
+                None => stage_dir(
+                    handle,
+                    &exchange,
+                    &relative,
+                    source_context,
+                    RunnerDirs::of(config),
+                ),
+            };
+            let exposed = match staged {
+                Ok(exposed) => exposed,
+                Err(error) => {
+                    unstage(handle, &exchange, &relative);
+                    return Err(error);
+                }
+            };
+            let extension = extension_name(source_set);
+
+            let outcome = load_and_update(
+                context,
+                config,
+                handle,
+                &wait,
+                &exchange,
+                &exposed,
+                source_set,
+                source_context,
+                extension,
+                partial_paths,
+                apply,
+                deferrals,
+            );
+            unstage(handle, &exchange, &exposed);
+            let apply = outcome?;
+
+            if apply.applied() {
+                commit_step_state(source_set, source_context, &config.work_path, commit)?;
+            }
+            Ok(apply)
+        })
+        .map(|(apply, mut warnings)| {
+            warnings.extend(format_notice);
+            Loaded { warnings, apply }
+        })
+    }
+
+    fn dump_version_file(
+        &mut self,
+        context: &ExecutionContext,
+        config: &AppConfig,
+        source_set: &SourceSetConfig,
+        _step_index: usize,
+        into: &Path,
+    ) -> Result<(), AppError> {
         let run = self.run.clone();
         let (handle, wait) = self.handle(context, config)?;
         let exchange = handle.exchange(config)?;
-        let relative = format!("build/{run}/{step_index:02}-{}", source_set.name);
-        // Недоставленные исходники (канал отверг запись) не оставляют на стороне точки
-        // входа и половины каталога.
-        let staged = match partial_paths {
-            Some(paths) => {
-                stage_dir_partially(handle, &exchange, &relative, source_context.path(), paths)
-            }
-            None => stage_dir(handle, &exchange, &relative, source_context.path()),
-        };
-        let exposed = match staged {
-            Ok(exposed) => exposed,
-            Err(error) => {
-                unstage(handle, &exchange, &relative);
-                return Err(error);
-            }
-        };
-        let extension = extension_name(source_set);
-
-        let outcome = load_and_update(
-            context,
-            handle,
-            &wait,
-            &exchange,
-            &exposed,
-            source_set,
-            source_context,
-            extension,
-            partial_paths,
+        // Опись пишется в каталог пользователя агента и уходит к раннеру в `into`, в каталог
+        // набора — никогда (#646).
+        let relative = format!("dump-info/{run}-{}", source_set.name);
+        make_output_dir(handle, &exchange, &relative)?;
+        let mut command = format!(
+            "config dump-config-to-files --dir={} --config-dump-info-only",
+            argument(&relative)
         );
-        unstage(handle, &exchange, &exposed);
-        let warnings = outcome?;
-
-        commit_step_state(source_set, source_context, &config.work_path, commit)?;
-
-        // Поколение записывается после удачной загрузки: следующая выгрузка сравнит его
-        // и не станет выгружать то, что не менялось.
-        let token = generation_id(handle.session(), extension, &wait)?;
-        GenerationLedger::new(config).record(&source_set.name, &token, "build")?;
-        Ok(warnings)
+        if let Some(extension) = extension_name(source_set) {
+            command.push_str(&format!(" --extension={}", argument(extension)));
+        }
+        let dumped = handle
+            .run(&command, &wait)
+            .map_err(AppError::from)
+            .and_then(|reply| reply.outcome().map(|_| ()).map_err(AppError::from));
+        let collected = dumped
+            .as_ref()
+            .ok()
+            .map(|_| collect_into_dir(handle, &exchange, &relative, into));
+        tidy(handle, &exchange, &relative);
+        dumped?;
+        collected.transpose().map(|_| ())
     }
 
-    fn finish(&mut self) {
+    fn apply_only(
+        &mut self,
+        context: &ExecutionContext,
+        config: &AppConfig,
+        source_set: &SourceSetConfig,
+        _step_index: usize,
+        deferrals: &mut Deferrals,
+    ) -> Result<(), AppError> {
+        let (handle, wait) = self.handle(context, config)?;
+        crate::use_cases::apply::act::apply(
+            context,
+            config,
+            crate::use_cases::apply::act::Applier::Agent {
+                handle,
+                wait: &wait,
+            },
+            &apply_subject(source_set),
+            deferrals,
+        )
+    }
+
+    fn finish(&mut self, context: &ExecutionContext) {
         if let Some((handle, wait)) = self.session.take() {
-            handle.finish(&wait);
+            handle.finish(context, &wait);
         }
     }
 }
@@ -155,6 +372,7 @@ impl SourceSetLoader for AgentLoader {
 #[allow(clippy::too_many_arguments)]
 fn load_and_update(
     context: &ExecutionContext,
+    config: &AppConfig,
     handle: &mut AgentHandle,
     wait: &WaitPolicy,
     exchange: &Exchange,
@@ -163,15 +381,15 @@ fn load_and_update(
     source_context: &SourceSetContext,
     extension: Option<&str>,
     partial_paths: Option<&[PathBuf]>,
-) -> Result<Vec<String>, AppError> {
+    apply: ApplyPolicy,
+    deferrals: &mut Deferrals,
+) -> Result<AfterLoad, AppError> {
     // Обе команды меняют базу: загрузка переписывает конфигурацию, а `update-db-cfg`
-    // перестраивает таблицы. Класс совпадает с путём Конфигуратора
-    // (`build_project.rs`: `load_config_from_files_full` и `update_db_cfg`).
-    let critical = wait.critical();
-    let mut load = format!(
-        "config load-config-from-files --dir={} --update-config-dump-info",
-        argument(exposed)
-    );
+    // перестраивает таблицы; загрузка идёт через `run_critical`, применение — через
+    // владельца акта (`apply::act`), который зовёт тот же `run_critical`.
+    // Без `--update-config-dump-info`: файл версий раннер держит у себя, а не в каталоге
+    // загрузки (#646).
+    let mut load = format!("config load-config-from-files --dir={}", argument(exposed));
     if let Some(paths) = partial_paths {
         // Список относительных путей — тот же файл, что для Конфигуратора, только
         // лежит в каталоге пользователя агента; пути в нём — относительно каталога
@@ -188,16 +406,14 @@ fn load_and_update(
         ));
         log_timeline_stage(
             &source_set.name,
-            &build_mode_label(&BuildMode::Partial {
-                file_count: paths.len(),
-            }),
+            ProgressPhase::Load,
             "[агент] Загрузка изменений в базу",
             TimelineStageStatus::Running,
         );
     } else {
         log_timeline_stage(
             &source_set.name,
-            "full",
+            ProgressPhase::Load,
             "[агент] Загрузка в базу",
             TimelineStageStatus::Running,
         );
@@ -205,49 +421,25 @@ fn load_and_update(
     if let Some(extension) = extension {
         load.push_str(&format!(" --extension={}", argument(extension)));
     }
-    let loaded = run_command_deferring(handle, "load", &load, &critical);
+    let loaded = run_critical(handle, "load", &load, wait, deferrals);
     if partial_paths.is_some() {
         tidy(handle, exchange, &format!("{exposed}.list.txt"));
     }
-    let load_warning = loaded?;
+    loaded?;
 
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("update_db_cfg for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
+    if apply == ApplyPolicy::Defer {
+        return Ok(AfterLoad::Deferred);
     }
-    log_timeline_stage(
-        &source_set.name,
-        "update_db_cfg",
-        "[агент] Применение изменений",
-        TimelineStageStatus::Running,
-    );
-    let mut update = String::from("config update-db-cfg");
-    if let Some(extension) = extension {
-        update.push_str(&format!(" --extension={}", argument(extension)));
-    }
-    let update_warning = run_command_deferring(handle, "update_db_cfg", &update, &critical)?;
-    Ok([load_warning, update_warning]
-        .into_iter()
-        .flatten()
-        .collect())
-}
-
-/// Выполняет команду и возвращает отложенное предупреждение, если прерывание пришло
-/// в критической фазе: команда доведена, но об этом обязаны сказать в результате.
-fn run_command_deferring(
-    handle: &mut AgentHandle,
-    completed_action: &str,
-    command: &str,
-    wait: &WaitPolicy,
-) -> Result<Option<String>, AppError> {
-    let reply = handle
-        .session()
-        .run(command, wait)
-        .map_err(AppError::from)?;
-    reply.outcome().map_err(AppError::from)?;
-    Ok(reply
-        .deferred_interruption
-        .map(|reason| deferred_process_interruption_message(completed_action, reason)))
+    Ok(
+        match crate::use_cases::apply::act::apply(
+            context,
+            config,
+            crate::use_cases::apply::act::Applier::Agent { handle, wait },
+            &apply_subject(source_set),
+            deferrals,
+        ) {
+            Ok(()) => AfterLoad::Applied,
+            Err(error) => AfterLoad::Failed(error),
+        },
+    )
 }

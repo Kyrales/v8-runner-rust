@@ -1,36 +1,39 @@
-use std::collections::HashMap;
+use crate::use_cases::agent_session::EarlyAgent;
+use crate::use_cases::provider_selection::stamp_session;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::change_detection::analyzer::{self, AnalysisOutcome};
+use crate::change_detection::analyzer;
+use crate::change_detection::analyzer::AnalysisOutcome;
 use crate::change_detection::partial_load;
 use crate::config::model::{AppConfig, SourceFormat, SourceSetConfig};
 use crate::domain::build::{BuildMode, BuildResult};
-use crate::domain::capability::{Operation, Provider};
+use crate::domain::capability::{Operation, OperationSize, Provider, ProviderPlan};
+use crate::domain::progress::ProgressPhase;
 use crate::domain::source_set::SourceSetContext;
 use crate::platform::edt::EdtDsl;
 use crate::platform::edt_session::{EdtSessionHostOptions, EdtSessionManager};
-use crate::platform::ibcmd::DynamicUpdateMode;
 use crate::platform::locator::UtilityType;
 use crate::platform::process::ProcessRunner;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::edt_project;
 use crate::support::error::AppError;
-use crate::support::temp::{partial_list_file, platform_logs_dir, reserved_source_set_dir};
+use crate::support::temp::{partial_list_file, platform_logs_dir};
 use crate::use_cases::build_progress::{
-    build_mode_label, log_build_step_timeline, log_timeline_stage, TimelineStageStatus,
+    log_build_step_timeline, log_timeline_stage, TimelineStageStatus,
 };
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
+use crate::use_cases::dump_config::helpers::build_ibcmd_dsl;
 use crate::use_cases::external_artifacts::{
     discover_designer_external_artifacts, prepare_edt_external_artifacts, source_set_external_kind,
 };
-use crate::use_cases::request::BuildRequest as BuildArgs;
+use crate::use_cases::request::{ApplyPolicy, BuildRequest as BuildArgs, PushMode};
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
 use crate::use_cases::source_inventory::SourceSetInventory;
 use crate::use_cases::tool_extension;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use tracing::debug;
 
 mod agent;
@@ -39,11 +42,14 @@ mod helpers;
 
 pub(crate) use self::helpers::ensure_platform_success;
 use self::helpers::{
-    build_designer_dsl, build_ibcmd_dsl, commit_step_state, deferred_interruption_warning,
-    extension_name, fail_from_source_set_index, interruption_before_safe_point, map_ibcmd_error,
-    merge_step_message, plan_configurator_load_step, plan_edt_export_step,
-    plan_generated_designer_load_step, push_build_step, remove_storage_path, StepCommit, StepPlan,
+    apply_subject, build_designer_dsl, change_detection_failure, commit_step_state,
+    designer_log_file, extension_name, fail_from_source_set_index, interruption_before_safe_point,
+    loads_whole, map_ibcmd_error, plan_configurator_load_step, plan_edt_export_step,
+    plan_generated_designer_load_step, push_build_step, push_loaded_step, read_designer_generation,
+    read_ibcmd_generation, remove_storage_path, AfterLoad, AnalysisByName, Loaded, StepCommit,
+    StepPlan,
 };
+use crate::use_cases::interruption::{append_warnings, collecting_deferrals};
 
 #[cfg(test)]
 const BUILD_COMMAND: &str = crate::use_cases::context::CommandName::Build.as_str();
@@ -58,18 +64,121 @@ pub fn execute(
     config: &AppConfig,
     args: &BuildArgs,
 ) -> UseCaseResult<BuildResult> {
+    stamp_dispatch(
+        stamp_session(
+            execute_build(context, config, args, BuildPurpose::Push),
+            context,
+        ),
+        context.work(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildPurpose {
+    Push,
+    TestPreparation,
+}
+
+/// Prepare only the selected test extension and its declared dependency closure.
+/// The caller owns both the workspace and infobase locks for the outer command.
+pub(crate) fn execute_for_test(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+) -> UseCaseResult<BuildResult> {
+    stamp_dispatch(
+        stamp_session(run_test_preparation(context, config, args), context),
+        context.work(),
+    )
+}
+
+fn run_test_preparation(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+) -> UseCaseResult<BuildResult> {
+    if args.load == PushMode::Force || args.apply != ApplyPolicy::Apply {
+        return Err(refused_before_work(AppError::Validation(
+            "test preparation requires a protected push with apply".into(),
+        )));
+    }
+    let Some(selected) = args
+        .source_set
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(refused_before_work(AppError::Validation(
+            "test preparation requires an explicit test source-set".into(),
+        )));
+    };
+    let inventory = SourceSetInventory::new(config);
+    let ordered = inventory
+        .test_preparation_source_sets(selected)
+        .map_err(refused_before_work)?;
+    let mut result = execute_build(context, config, args, BuildPurpose::TestPreparation)?;
+    if !args.dry_run {
+        for set in ordered {
+            let confirmed = result
+                .steps
+                .iter()
+                .rfind(|step| step.source_set == set.name)
+                .is_some_and(|step| step.ok && (step.applied || step.mode == BuildMode::Skipped));
+            if !confirmed {
+                result.ok = false;
+                return Err(BuildExecutionFailure::with_payload(
+                    test_preparation_refused(&set.name, "no confirmed applied or current step"),
+                    result,
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn test_preparation_refused(set: &str, reason: &str) -> AppError {
+    use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
+    AppError::Refused(Box::new(UseCaseError::new(
+        UseCaseErrorKind::NonFastForward,
+        format!("cannot confirm test preparation of source-set '{set}': {reason}"),
+    )))
+}
+
+fn execute_build(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+    purpose: BuildPurpose,
+) -> UseCaseResult<BuildResult> {
     debug!(
         command = context.command().as_str(),
         transport = ?context.transport(),
         "executing build use case"
     );
-    stamp_dispatch(run_build_branch(context, config, args), context.work())
+    crate::use_cases::apply::sessions::stamp_sessions(
+        run_build_branch(context, config, args, purpose),
+        context,
+    )
+}
+
+/// Пути поиска изменений, которые отметил разбор этой команды (#575).
+fn stamp_detection(
+    mut outcome: UseCaseResult<BuildResult>,
+    context: &ExecutionContext,
+) -> UseCaseResult<BuildResult> {
+    if let Some(result) = crate::use_cases::result::payload_mut(&mut outcome) {
+        result.detection = context.detections();
+    }
+    outcome
 }
 
 pub(crate) type BuildExecutionFailure = UseCaseFailure<BuildResult>;
 
 #[cfg(test)]
 pub(crate) fn run_build(config: &AppConfig, args: &BuildArgs) -> UseCaseResult<BuildResult> {
+    // Тесты сценария начинают с базы, которую раннер помнит пустой: отказ первого
+    // знакомства проверяют свои тесты.
+    crate::use_cases::exchange_guard::remember_unknown_sets(config);
     execute(
         &ExecutionContext::cli(crate::use_cases::context::CommandName::Build),
         config,
@@ -81,22 +190,287 @@ fn run_build_branch(
     context: &ExecutionContext,
     config: &AppConfig,
     args: &BuildArgs,
+    purpose: BuildPurpose,
 ) -> UseCaseResult<BuildResult> {
+    // Provider selection can release a managed agent. Refuse an invalid graph
+    // before even picking a provider for this infobase.
+    if config
+        .source_sets
+        .iter()
+        .any(|set| !set.depends_on.is_empty())
+    {
+        let inventory = SourceSetInventory::new(config);
+        let sets = selected_ordered_source_sets(&inventory, args.source_set.as_deref())
+            .map_err(refused_before_work)?;
+        if args.apply == ApplyPolicy::Defer && sets.iter().any(|set| !set.depends_on.is_empty()) {
+            return Err(refused_before_work(AppError::Validation(
+                "push --no-apply is unavailable for a plan with source-set dependencies; use push without --no-apply"
+                    .into(),
+            )));
+        }
+    }
+    // Пока стоит признак копии, отправка полная у каждого набора: каталог с содержимым копии
+    // сравнивать не с чем (`INV.USE-CASES.A-COPIED-BASE-STARTS-WITH-A-FULL-PUSH`).
+    let promoted;
+    let args = if args.load == PushMode::Changes
+        && crate::use_cases::exchange_guard::copied_from(config).is_some()
+    {
+        promoted = BuildArgs {
+            load: PushMode::Full,
+            ..args.clone()
+        };
+        &promoted
+    } else {
+        args
+    };
+    if let Err(error) = refuse_hidden_sets_of_a_full_push(config, args) {
+        return Err(refused_before_work(error));
+    }
+    let memory = require_memory(context, config, args);
+    // Живой агент поднимается и подключается к базе, пока идёт разбор (#574, #644), а работу
+    // получает, только когда разбор её нашёл. Без памяти о базе платформа не запускается
+    // (`INV.USE-CASES.OWNERSHIP-IS-CHECKED-BEFORE-MEMORY-AND-GENERATION`).
+    let mut early = match (&memory, purpose) {
+        (Ok(()), BuildPurpose::Push) => agent::start_early(context, config, args),
+        _ => None,
+    };
+    // Объём отправки выбирает исполнителя (#559), поэтому разбор изменений идёт до выбора, а
+    // не внутри исполнителя: исходники хешируются один раз. Память о базе проверена раньше —
+    // без неё разбор не нужен.
+    let analysis = match &memory {
+        Ok(()) => match analysis_before_selection(context, config, args) {
+            Ok(analysis) => analysis,
+            Err(error) => return Err(refused_before_work(error)),
+        },
+        Err(_) => None,
+    };
+    let size = push_size(config, args, analysis.as_ref());
     // Сборка без изменений не запускает платформу, и раньше не требовала её: исполнитель
     // ищется лениво, по первому набору, которому есть что грузить. Поэтому отказ выбора
     // здесь не прерывает команду — он остаётся в квитанции, а нужна ли платформа,
     // решают шаги.
     let mut utilities = PlatformUtilities::from_config(config);
-    let (provider, receipt) = match crate::use_cases::provider_selection::select(
-        config,
-        &mut utilities,
-        Operation::Build,
-    ) {
-        Ok(selected) => (selected.provider, selected.receipt),
-        Err((_error, receipt)) => (config.selected_provider(Operation::Build), receipt),
+    let (plan, reason) = build_provider_plan(config, size, purpose);
+    let fallback = plan
+        .first()
+        .unwrap_or_else(|| config.selected_provider(Operation::Build));
+    let select = if purpose == BuildPurpose::TestPreparation && args.dry_run {
+        crate::use_cases::provider_selection::locate_from
+    } else {
+        crate::use_cases::provider_selection::select_from
     };
-    let outcome = run_build_selected(context, config, args, provider);
-    crate::use_cases::provider_selection::attach(outcome, &receipt)
+    let (provider, receipt) = match select(config, &mut utilities, Operation::Build, plan) {
+        Ok(selected) => (selected.provider, selected.receipt),
+        Err((_error, receipt)) => (fallback, receipt),
+    };
+    let receipt = receipt.with_reason(reason);
+    // Выбран не агент: поднятый заранее агент отпускается до работы другого исполнителя.
+    if provider != Provider::Agent {
+        if let Some(early) = early.take() {
+            early.release_before_another_executor();
+        }
+    }
+    let outcome = match memory {
+        Ok(()) => run_build_selected(
+            context, config, args, provider, analysis, &mut early, purpose,
+        ),
+        Err(error) => Err(BuildExecutionFailure::with_payload(
+            error,
+            BuildResult {
+                detection: Default::default(),
+                provider: None,
+                provider_dispatched: false,
+                ok: false,
+                steps: vec![],
+                duration_ms: 0,
+                sessions: None,
+            },
+        )),
+    };
+    // Агент, которого отправка не взяла, снимается здесь, до возврата из сценария.
+    drop(early);
+    let outcome = forget_new_owner_after_a_push(config, args, outcome);
+    stamp_detection(
+        crate::use_cases::provider_selection::attach(outcome, &receipt),
+        context,
+    )
+}
+
+/// Разбор изменений до выбора исполнителя — там, где объём выбирает исполнителя: у исходников
+/// Конфигуратора, у отправки по изменившемуся и у цепочки, которую раннер упорядочивает по
+/// объёму. Иначе `None`, и разбирает, как прежде, сам исполнитель. Неверно названный набор
+/// тоже даёт `None`: его отказ — дело исполнителя, а разбор до него был бы лишней работой.
+fn build_provider_plan(
+    config: &AppConfig,
+    size: OperationSize,
+    purpose: BuildPurpose,
+) -> (ProviderPlan, Option<OperationSize>) {
+    let (mut plan, reason) = config.provider_plan_sized(Operation::Build, size);
+    // Only reorder the existing default chain. In particular, do not try
+    // direct ibcmd against a file base held by an explicitly attached agent.
+    if purpose == BuildPurpose::TestPreparation && reason.is_some() {
+        if let ProviderPlan::Default { chain } = &mut plan {
+            if let Some(index) = chain
+                .iter()
+                .position(|provider| *provider == Provider::Ibcmd)
+            {
+                chain.remove(index);
+                chain.insert(0, Provider::Ibcmd);
+                return (plan, None);
+            }
+        }
+    }
+    (plan, reason)
+}
+
+fn analysis_before_selection(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+) -> Result<Option<AnalysisByName>, AppError> {
+    if config.format != SourceFormat::Designer
+        || args.load.is_whole()
+        || !config.orders_by_size(Operation::Build)
+    {
+        return Ok(None);
+    }
+    let inventory = SourceSetInventory::new(config);
+    let Ok(source_sets) = selected_ordered_source_sets(&inventory, args.source_set.as_deref())
+    else {
+        return Ok(None);
+    };
+    let contexts = designer_contexts_for_source_sets(&inventory, &source_sets);
+    analyze_contexts_by_name(context, &inventory, &contexts, args.dry_run).map(Some)
+}
+
+/// Отказ до работы исполнителя с пустой формой ответа: без формы конверт `--json-message`
+/// не печатается.
+fn refused_before_work(error: AppError) -> BuildExecutionFailure {
+    BuildExecutionFailure::with_payload(
+        error,
+        BuildResult {
+            detection: Default::default(),
+            provider: None,
+            provider_dispatched: false,
+            ok: false,
+            steps: vec![],
+            duration_ms: 0,
+            sessions: None,
+        },
+    )
+}
+
+/// Полная отправка изменений не разбирает, но и она отказывает, если правило игнорирования
+/// git прячет файл набора (`INV.USE-CASES.A-SET-HIDDEN-BY-A-GIT-IGNORE-RULE-IS-REFUSED`):
+/// иначе следующая отправка по изменившемуся его не увидит. Разбор изменений проверяет это сам.
+fn refuse_hidden_sets_of_a_full_push(config: &AppConfig, args: &BuildArgs) -> Result<(), AppError> {
+    if config.format != SourceFormat::Designer || !args.load.is_whole() {
+        return Ok(());
+    }
+    let inventory = SourceSetInventory::new(config);
+    let Ok(source_sets) = selected_ordered_source_sets(&inventory, args.source_set.as_deref())
+    else {
+        return Ok(());
+    };
+    let contexts = designer_contexts_for_source_sets(&inventory, &source_sets);
+    crate::use_cases::source_changes::refuse_hidden_sets(&contexts, &config.work_path, args.dry_run)
+}
+
+/// Объём отправки (#559): целиком, если каждый набор, который она загрузит, идёт целиком —
+/// `--force`, `--full`, полная отправка копии базы или разбор изменений без памяти о каталоге
+/// (`helpers::loads_whole`). Набор без изменений не загружается и объёма не меняет; отправка,
+/// которой грузить нечего, идёт по изменившемуся. Набор с частичной загрузкой, неразобранный
+/// или с отказом разбора делает отправку частичной.
+fn push_size(
+    config: &AppConfig,
+    args: &BuildArgs,
+    analysis: Option<&AnalysisByName>,
+) -> OperationSize {
+    if args.load.is_whole() {
+        return OperationSize::Whole;
+    }
+    let Some(analysis) = analysis else {
+        return OperationSize::ByChanges;
+    };
+    let inventory = SourceSetInventory::new(config);
+    let Ok(source_sets) = selected_ordered_source_sets(&inventory, args.source_set.as_deref())
+    else {
+        return OperationSize::ByChanges;
+    };
+    let mut loads = false;
+    for source_set in source_sets
+        .iter()
+        .filter(|source_set| !source_set.purpose.is_external())
+    {
+        match analysis.get(&source_set.name) {
+            Some(Ok(AnalysisOutcome::NoChanges)) => {}
+            Some(Ok(outcome)) if loads_whole(outcome) => loads = true,
+            Some(Ok(_) | Err(_)) | None => return OperationSize::ByChanges,
+        }
+    }
+    if loads {
+        OperationSize::Whole
+    } else {
+        OperationSize::ByChanges
+    }
+}
+
+/// Память о базе у каждого набора, который пойдёт в неё, — до анализа изменений и до
+/// платформы; у `--force` проверки нет. Превью называет тот же отказ: ему платформа не
+/// нужна. Неверно названный набор здесь пропускается: отказ о нём — дело плана сборки.
+fn require_memory(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+) -> Result<(), crate::use_cases::result::UseCaseError> {
+    if args.load == PushMode::Force {
+        return Ok(());
+    }
+    let inventory = SourceSetInventory::new(config);
+    let Ok(source_sets) = selected_ordered_source_sets(&inventory, args.source_set.as_deref())
+    else {
+        return Ok(());
+    };
+    let contexts: Vec<SourceSetContext> = source_sets
+        .iter()
+        .filter(|source_set| !source_set.purpose.is_external())
+        .filter_map(|source_set| inventory.designer_context(&source_set.name).cloned())
+        .collect();
+    crate::use_cases::exchange_guard::require_memory(
+        context,
+        config,
+        &contexts,
+        args.source_set.as_deref(),
+    )
+}
+
+/// Первая удачная отправка — загрузка хотя бы одного набора — снимает признак нового
+/// владельца, а признак копии — когда у каждого набора снова есть своя память: с ними
+/// выгрузка снова становится выходом из отказа.
+fn forget_new_owner_after_a_push(
+    config: &AppConfig,
+    args: &BuildArgs,
+    outcome: UseCaseResult<BuildResult>,
+) -> UseCaseResult<BuildResult> {
+    let Ok(result) = &outcome else {
+        return outcome;
+    };
+    let loaded = result
+        .steps
+        .iter()
+        .any(|step| step.ok && matches!(step.mode, BuildMode::Full | BuildMode::Partial { .. }));
+    if !args.dry_run && loaded {
+        for warning in [
+            crate::use_cases::exchange_guard::forget_new_owner(config),
+            crate::use_cases::exchange_guard::forget_copied_base_once_every_set_remembers(config),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tracing::warn!("{warning}");
+        }
+    }
+    outcome
 }
 
 fn run_build_selected(
@@ -104,78 +478,62 @@ fn run_build_selected(
     config: &AppConfig,
     args: &BuildArgs,
     provider: Provider,
+    analysis: Option<AnalysisByName>,
+    early: &mut Option<EarlyAgent>,
+    purpose: BuildPurpose,
 ) -> UseCaseResult<BuildResult> {
-    if config.format == SourceFormat::Edt {
-        return run_build_edt(context, config, args, provider);
-    }
-
-    if let Some(error) = validate_designer_supported_matrix(config) {
-        return Err(BuildExecutionFailure::with_payload(
-            error,
-            BuildResult {
-                provider: None,
-                provider_dispatched: false,
-                ok: false,
-                steps: vec![],
-                duration_ms: 0,
-            },
-        ));
-    }
-
-    match provider {
-        Provider::Designer => run_build_designer(context, config, args),
-        Provider::Ibcmd => run_build_ibcmd(context, config, args),
-        Provider::Agent => run_build_agent(context, config, args),
-        other => Err(BuildExecutionFailure::with_payload(
-            crate::use_cases::unimplemented_provider(Operation::Build, other),
-            BuildResult {
-                provider: None,
-                provider_dispatched: false,
-                ok: false,
-                steps: vec![],
-                duration_ms: 0,
-            },
-        )),
-    }
-}
-
-fn run_build_designer(
-    context: &ExecutionContext,
-    config: &AppConfig,
-    args: &BuildArgs,
-) -> Result<BuildResult, BuildExecutionFailure> {
     let started = Instant::now();
-    let mut result = coordinator::run_build_designer(context, config, args)?;
-    append_client_mcp_extension_step(context, config, args, started, &mut result)?;
+    let mut result = if config.format == SourceFormat::Edt {
+        coordinator::run_build_edt(context, config, args, provider, purpose)?
+    } else {
+        if let Some(error) = validate_designer_supported_matrix(config, provider) {
+            return Err(refused_before_work(error));
+        }
+        match provider {
+            Provider::Designer => {
+                coordinator::run_build_designer(context, config, args, analysis, purpose)?
+            }
+            Provider::Ibcmd => {
+                coordinator::run_build_ibcmd(context, config, args, analysis, purpose)?
+            }
+            Provider::Agent => coordinator::run_build_agent(
+                context,
+                config,
+                args,
+                analysis,
+                early.take(),
+                purpose,
+            )?,
+            other => {
+                return Err(refused_before_work(
+                    crate::use_cases::unimplemented_provider(Operation::Build, other),
+                ))
+            }
+        }
+    };
+    // Optional Client MCP deployment is not part of the test source closure.
+    if purpose == BuildPurpose::Push {
+        append_client_mcp_extension_step(context, config, args, provider, started, &mut result)?;
+    }
     Ok(result)
 }
 
-fn run_build_ibcmd(
-    context: &ExecutionContext,
-    config: &AppConfig,
-    args: &BuildArgs,
-) -> Result<BuildResult, BuildExecutionFailure> {
-    let started = Instant::now();
-    let mut result = coordinator::run_build_ibcmd(context, config, args)?;
-    append_client_mcp_extension_step(context, config, args, started, &mut result)?;
-    Ok(result)
+/// Отказ `push`, если исполнитель отправки по изменившемуся этот формат проекта не грузит;
+/// `None` — грузит. Тот же ответ видит `status --deep`, прежде чем спросить поколение: он
+/// спрашивает исполнителя частичной отправки, а полную у файловой базы без ключа грузит
+/// `ibcmd` (#559).
+pub(crate) fn unsupported_push_executor(config: &AppConfig) -> Option<AppError> {
+    let provider = config.selected_provider(Operation::Build);
+    match config.format {
+        SourceFormat::Designer => validate_designer_supported_matrix(config, provider),
+        SourceFormat::Edt => validate_edt_supported_matrix(config, provider),
+    }
 }
 
-fn run_build_agent(
-    context: &ExecutionContext,
-    config: &AppConfig,
-    args: &BuildArgs,
-) -> Result<BuildResult, BuildExecutionFailure> {
-    let started = Instant::now();
-    let mut result = coordinator::run_build_agent(context, config, args)?;
-    append_client_mcp_extension_step(context, config, args, started, &mut result)?;
-    Ok(result)
-}
-
-fn validate_designer_supported_matrix(config: &AppConfig) -> Option<AppError> {
+fn validate_designer_supported_matrix(config: &AppConfig, provider: Provider) -> Option<AppError> {
     if config.format == SourceFormat::Designer
         && matches!(
-            config.selected_provider(Operation::Build),
+            provider,
             Provider::Designer | Provider::Ibcmd | Provider::Agent
         )
     {
@@ -187,12 +545,9 @@ fn validate_designer_supported_matrix(config: &AppConfig) -> Option<AppError> {
     }
 }
 
-fn validate_edt_supported_matrix(config: &AppConfig) -> Option<AppError> {
+fn validate_edt_supported_matrix(config: &AppConfig, provider: Provider) -> Option<AppError> {
     if config.format == SourceFormat::Edt
-        && matches!(
-            config.selected_provider(Operation::Build),
-            Provider::Designer | Provider::Ibcmd
-        )
+        && matches!(provider, Provider::Designer | Provider::Ibcmd)
     {
         None
     } else {
@@ -200,30 +555,21 @@ fn validate_edt_supported_matrix(config: &AppConfig) -> Option<AppError> {
     }
 }
 
-fn run_build_edt(
-    context: &ExecutionContext,
-    config: &AppConfig,
-    args: &BuildArgs,
-    provider: Provider,
-) -> Result<BuildResult, BuildExecutionFailure> {
-    let started = Instant::now();
-    let mut result = coordinator::run_build_edt(context, config, args, provider)?;
-    append_client_mcp_extension_step(context, config, args, started, &mut result)?;
-    Ok(result)
-}
-
 fn append_client_mcp_extension_step(
     context: &ExecutionContext,
     config: &AppConfig,
     args: &BuildArgs,
+    provider: Provider,
     started: Instant,
     result: &mut BuildResult,
 ) -> Result<(), BuildExecutionFailure> {
     match tool_extension::prepare_client_mcp_extension(
         context,
         config,
-        args.full_rebuild,
+        provider,
+        args.load.is_whole(),
         args.dry_run,
+        args.apply,
     ) {
         Ok(Some(step)) => {
             log_build_step_timeline(&step);
@@ -249,25 +595,15 @@ fn selected_ordered_source_sets<'a>(
     inventory: &'a SourceSetInventory<'a>,
     source_set_name: Option<&str>,
 ) -> Result<Vec<&'a SourceSetConfig>, AppError> {
-    match source_set_name
+    let selected = source_set_name
         .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        Some(name) => inventory
-            .ordered_source_sets()
-            .into_iter()
-            .find(|source_set| source_set.name == name)
-            .map(|source_set| vec![source_set])
-            .ok_or_else(|| AppError::Validation(format!("unknown source-set '{name}'"))),
-        None => {
-            if source_set_name.is_some() {
-                return Err(AppError::Validation(
-                    "build source-set requires a non-empty name".to_owned(),
-                ));
-            }
-            Ok(inventory.ordered_source_sets())
-        }
+        .filter(|name| !name.is_empty());
+    if source_set_name.is_some() && selected.is_none() {
+        return Err(AppError::Validation(
+            "build source-set requires a non-empty name".to_owned(),
+        ));
     }
+    inventory.exchange_source_sets(selected)
 }
 
 fn designer_contexts_for_source_sets(
@@ -303,67 +639,117 @@ fn edt_contexts_for_source_sets(
 }
 
 fn analyze_contexts_by_name(
+    context: &ExecutionContext,
     inventory: &SourceSetInventory<'_>,
     contexts: &[SourceSetContext],
-) -> HashMap<String, Result<AnalysisOutcome, analyzer::ChangeDetectionError>> {
-    inventory
-        .analyze_contexts(contexts)
+    preview: bool,
+) -> Result<AnalysisByName, AppError> {
+    let analyses = inventory.analyze_contexts(context, contexts, preview)?;
+    if let Some(error) = crate::use_cases::interruption::pending_interruption_error(
+        context,
+        "during source analysis",
+    ) {
+        return Err(error);
+    }
+    Ok(analyses
         .into_iter()
         .map(|analysis| (analysis.context.name().to_owned(), analysis.outcome))
-        .collect()
+        .collect())
 }
 
-fn execute_edt_export_step(
+/// Шаг EDT: проект набора переводится `1cedtcli` в файлы Конфигуратора в `export_target`.
+/// Один на `push` и `make`: `push` кладёт снимок под память выбранной базы (контекст
+/// `designer-`), `make` — в свою временную базу. `log_label` начинает имя журнала шага.
+pub(crate) enum EdtExportSource<'a> {
+    Registered(&'a SourceSetContext),
+    ProjectPath(&'a SourceSetContext),
+}
+
+impl<'a> From<&'a SourceSetContext> for EdtExportSource<'a> {
+    fn from(context: &'a SourceSetContext) -> Self {
+        Self::Registered(context)
+    }
+}
+
+pub(crate) fn execute_edt_export_step<'a>(
     context: &ExecutionContext,
     config: &AppConfig,
     dsl: &EdtDsl<'_>,
     source_set: &SourceSetConfig,
-    edt_context: &SourceSetContext,
-    designer_context: &SourceSetContext,
-    step_index: usize,
+    source: impl Into<EdtExportSource<'a>>,
+    export_target: &Path,
+    log_label: &str,
 ) -> Result<Vec<String>, AppError> {
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("EDT export for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
-    }
-    let export_target = reserved_source_set_dir(&config.work_path, &source_set.name);
-    let project_name = resolve_edt_project_name(source_set, edt_context)?;
-    recreate_directory(&export_target).map_err(|error| {
-        AppError::Runtime(format!(
-            "failed to prepare EDT export directory '{}': {error}",
-            export_target.display()
-        ))
-    })?;
-    let export_result = dsl
-        .export_project_path(edt_context.path(), designer_context.path())
+    collecting_deferrals(|deferrals| {
+        if let Some(error) = interruption_before_safe_point(
+            context,
+            format!("EDT export for source-set '{}'", source_set.name),
+        ) {
+            return Err(error);
+        }
+        let source = source.into();
+        let project_name = match source {
+            EdtExportSource::Registered(edt_context) => {
+                let name = resolve_edt_project_name(source_set, edt_context)?;
+                if let Some(registered) = dsl.registered_project_location(&name)? {
+                    use crate::support::path::filesystem_object_identity;
+                    let same_directory = filesystem_object_identity(&registered)
+                        .and_then(|actual| {
+                            filesystem_object_identity(edt_context.path())
+                                .map(|expected| actual == expected)
+                        })
+                        .unwrap_or(false);
+                    if !same_directory {
+                        return Err(AppError::Runtime(format!(
+                            "EDT project '{name}' is registered at a different directory '{}'; source-set '{}' points to '{}'",
+                            registered.display(),
+                            source_set.name,
+                            edt_context.path().display()
+                        )));
+                    }
+                }
+                name
+            }
+            EdtExportSource::ProjectPath(edt_context) => edt_context.path().display().to_string(),
+        };
+        recreate_directory(export_target).map_err(|error| {
+            AppError::Runtime(format!(
+                "failed to prepare EDT export directory '{}': {error}",
+                export_target.display()
+            ))
+        })?;
+        let export_result = match source {
+            EdtExportSource::Registered(_) => dsl.export_project(&project_name, export_target),
+            EdtExportSource::ProjectPath(edt_context) => {
+                dsl.export_project_path(edt_context.path(), export_target)
+            }
+        }
         .map_err(AppError::from)?;
-    let export_log_path = write_edt_export_log(
-        config,
-        source_set,
-        step_index,
-        &project_name,
-        designer_context.path(),
-        &export_result,
-    )?;
-    ensure_edt_export_success(source_set, &export_result, &export_log_path)?;
-    ensure_edt_export_output(
-        source_set,
-        &project_name,
-        designer_context.path(),
-        &export_result,
-        &export_log_path,
-    )?;
-    Ok(deferred_interruption_warning("edt_export", &export_result)
-        .into_iter()
-        .collect())
+        deferrals.note_result("edt_export", &export_result);
+        let export_log_path = write_edt_export_log(
+            config,
+            source_set,
+            log_label,
+            &project_name,
+            export_target,
+            &export_result,
+        )?;
+        ensure_edt_export_success(source_set, &export_result, &export_log_path)?;
+        ensure_edt_export_output(
+            source_set,
+            &project_name,
+            export_target,
+            &export_result,
+            &export_log_path,
+        )
+    })
+    .map(|((), warnings)| warnings)
 }
 
 fn write_edt_export_log(
     config: &AppConfig,
     source_set: &SourceSetConfig,
-    step_index: usize,
+    log_label: &str,
     project_name: &str,
     export_target: &Path,
     result: &crate::platform::result::PlatformCommandResult,
@@ -371,10 +757,7 @@ fn write_edt_export_log(
     let log_dir = platform_logs_dir(&config.work_path).map_err(|error| {
         AppError::Runtime(format!("failed to create platform logs dir: {error}"))
     })?;
-    let log_path = log_dir.join(format!(
-        "build-{step_index:02}-{}-edt-export.log",
-        source_set.name
-    ));
+    let log_path = log_dir.join(format!("{log_label}-{}-edt-export.log", source_set.name));
     let contents = format!(
         "action: edt_export\nsource-set: {}\nproject-name: {project_name}\nexport-target: {}\nexit-code: {}\nstdout:\n{}\nstderr:\n{}\n",
         source_set.name,
@@ -488,136 +871,140 @@ fn execute_source_set_step(
     step_index: usize,
     partial_paths: Option<&[PathBuf]>,
     commit: &StepCommit,
-) -> Result<Vec<String>, AppError> {
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("build load for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
-    }
-    if let Some(paths) = partial_paths {
-        log_timeline_stage(
-            &source_set.name,
-            &build_mode_label(&BuildMode::Partial {
-                file_count: paths.len(),
-            }),
-            "[Конфигуратор] Загрузка изменений в базу",
-            TimelineStageStatus::Running,
-        );
-    } else {
-        log_timeline_stage(
-            &source_set.name,
-            "full",
-            "[Конфигуратор] Загрузка в базу",
-            TimelineStageStatus::Running,
-        );
-    }
-    let load_result = if let Some(paths) = partial_paths {
-        let list_file = partial_list_file(&config.work_path).map_err(|error| {
-            AppError::Runtime(format!("failed to create partial list file: {error}"))
-        })?;
-        let list_file = write_partial_load_list_or_preserve(paths, load_context.path(), list_file)?;
-        let designer_dsl = match build_designer_dsl(
+    apply: ApplyPolicy,
+) -> Result<Loaded, AppError> {
+    // Отмену, которую отложила критическая команда, шаг отмечает сразу по её исходу, до
+    // проверки итога: так её называет и отказ этой команды, и всё, что идёт после, —
+    // безопасная точка, следующая команда, фиксация состояния.
+    // Версия формата сверяется до запуска платформы: формат новее неё — отказ.
+    let format_notice = crate::use_cases::version_file::check_load_format(
+        load_context,
+        crate::platform::locator::platform_version_of(UtilityType::V8, binary).as_ref(),
+    )?;
+    collecting_deferrals(|deferrals| {
+        if let Some(error) = interruption_before_safe_point(
             context,
-            config,
-            binary,
-            runner,
-            &source_set.name,
-            step_index,
-            "load",
-            InterruptionSafetyClass::CriticalNonAbortable,
+            format!("build load for source-set '{}'", source_set.name),
         ) {
-            Ok(dsl) => dsl,
-            Err(error) => {
+            return Err(error);
+        }
+        if partial_paths.is_some() {
+            log_timeline_stage(
+                &source_set.name,
+                ProgressPhase::Load,
+                "[Конфигуратор] Загрузка изменений в базу",
+                TimelineStageStatus::Running,
+            );
+        } else {
+            log_timeline_stage(
+                &source_set.name,
+                ProgressPhase::Load,
+                "[Конфигуратор] Загрузка в базу",
+                TimelineStageStatus::Running,
+            );
+        }
+        if let Some(paths) = partial_paths {
+            let list_file = partial_list_file(&config.work_path).map_err(|error| {
+                AppError::Runtime(format!("failed to create partial list file: {error}"))
+            })?;
+            let list_file =
+                write_partial_load_list_or_preserve(paths, load_context.path(), list_file)?;
+            // Список частичной загрузки переживает её отказ: по нему видно, что грузилось.
+            let loaded = build_designer_dsl(
+                context,
+                config,
+                binary,
+                runner,
+                &source_set.name,
+                step_index,
+                "load",
+                InterruptionSafetyClass::CriticalNonAbortable,
+            )
+            .and_then(|designer_dsl| {
+                designer_dsl
+                    .load_config_from_files_partial(
+                        load_context.path(),
+                        &list_file,
+                        extension_name(source_set),
+                    )
+                    .map_err(AppError::from)
+            })
+            .and_then(|result| {
+                deferrals.note_result("load", &result);
+                ensure_platform_success("load", source_set, &result).map_err(|error| {
+                    crate::use_cases::apply::sessions::designer_busy_at_load(context, config, error)
+                })
+            });
+            if let Err(error) = loaded {
                 let partial_list = preserve_partial_load_list(list_file);
                 return Err(attach_partial_load_list_path(error, partial_list));
             }
-        };
-        let load_result = designer_dsl.load_config_from_files_partial(
-            load_context.path(),
-            list_file.path(),
-            extension_name(source_set),
-        );
-        match load_result {
-            Ok(result) if result.process.exit_code == 0 => result,
-            Ok(result) => {
-                let partial_list = preserve_partial_load_list(list_file);
-                ensure_platform_success("load", source_set, &result)
-                    .map_err(|error| attach_partial_load_list_path(error, partial_list))?;
-                result
-            }
-            Err(error) => {
-                let partial_list = preserve_partial_load_list(list_file);
-                return Err(attach_partial_load_list_path(
-                    AppError::from(error),
-                    partial_list,
-                ));
-            }
+        } else {
+            let result = build_designer_dsl(
+                context,
+                config,
+                binary,
+                runner,
+                &source_set.name,
+                step_index,
+                "load",
+                InterruptionSafetyClass::CriticalNonAbortable,
+            )?
+            .load_config_from_files_full(load_context.path(), extension_name(source_set))
+            .map_err(AppError::from)?;
+            deferrals.note_result("load", &result);
+            ensure_platform_success("load", source_set, &result).map_err(|error| {
+                crate::use_cases::apply::sessions::designer_busy_at_load(context, config, error)
+            })?;
         }
-    } else {
-        build_designer_dsl(
-            context,
-            config,
-            binary,
-            runner,
-            &source_set.name,
-            step_index,
-            "load",
-            InterruptionSafetyClass::CriticalNonAbortable,
-        )?
-        .load_config_from_files_full(load_context.path(), extension_name(source_set))
-        .map_err(AppError::from)?
-    };
-    ensure_platform_success("load", source_set, &load_result)?;
 
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("update_db_cfg for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
+        let apply = if apply == ApplyPolicy::Apply {
+            settle_apply(crate::use_cases::apply::act::apply(
+                context,
+                config,
+                crate::use_cases::apply::act::Applier::Designer {
+                    binary,
+                    runner,
+                    log_file: designer_log_file(config, &source_set.name, step_index, "update")?,
+                },
+                &apply_subject(source_set),
+                deferrals,
+            ))
+        } else {
+            AfterLoad::Deferred
+        };
+
+        // Без применения память исходников фиксирует координатор — только вместе с записью
+        // поколения `applied: false` (`remember_unapplied`).
+        if apply.applied() {
+            commit_step_state(source_set, commit_context, &config.work_path, commit)?;
+        }
+        Ok(apply)
+    })
+    .map(|(apply, mut warnings)| {
+        warnings.extend(format_notice);
+        Loaded { warnings, apply }
+    })
+}
+
+/// Исход применения после удачной загрузки: отказ — не отказ шага, а непринятое, которое
+/// шаг запомнит (`INV.USE-CASES.A-PUSH-WHOSE-APPLY-FAILED-KEEPS-THE-LOAD`).
+fn settle_apply(applied: Result<(), AppError>) -> AfterLoad {
+    match applied {
+        Ok(()) => AfterLoad::Applied,
+        Err(error) => AfterLoad::Failed(error),
     }
-
-    debug!(
-        source_set = source_set.name.as_str(),
-        "updating database configuration after load"
-    );
-    log_timeline_stage(
-        &source_set.name,
-        "update_db_cfg",
-        "[Конфигуратор] Применение изменений",
-        TimelineStageStatus::Running,
-    );
-    let update_result = build_designer_dsl(
-        context,
-        config,
-        binary,
-        runner,
-        &source_set.name,
-        step_index,
-        "update",
-        InterruptionSafetyClass::CriticalNonAbortable,
-    )?
-    .update_db_cfg(extension_name(source_set))
-    .map_err(AppError::from)?;
-    ensure_platform_success("update_db_cfg", source_set, &update_result)?;
-
-    commit_step_state(source_set, commit_context, &config.work_path, commit)?;
-
-    Ok([
-        deferred_interruption_warning("load", &load_result),
-        deferred_interruption_warning("update_db_cfg", &update_result),
-    ]
-    .into_iter()
-    .flatten()
-    .collect())
 }
 
 fn write_partial_load_list_or_preserve(
     paths: &[PathBuf],
     source_root: &Path,
     list_file: NamedTempFile,
-) -> Result<NamedTempFile, AppError> {
-    match partial_load::write_list_file(paths, source_root, list_file.path()) {
+) -> Result<TempPath, AppError> {
+    // Designer on Windows rejects a list with a concurrent writer. Retain only
+    // its cleanup path; write_list_file closes its own writer before returning.
+    let list_file = list_file.into_temp_path();
+    match partial_load::write_list_file(paths, source_root, &list_file) {
         Ok(()) => Ok(list_file),
         Err(error) => {
             let partial_list = preserve_partial_load_list(list_file);
@@ -629,9 +1016,9 @@ fn write_partial_load_list_or_preserve(
     }
 }
 
-fn preserve_partial_load_list(list_file: NamedTempFile) -> Result<PathBuf, String> {
-    let original_path = list_file.path().to_path_buf();
-    list_file.keep().map(|(_file, path)| path).map_err(|error| {
+fn preserve_partial_load_list(list_file: TempPath) -> Result<PathBuf, String> {
+    let original_path = list_file.to_path_buf();
+    list_file.keep().map_err(|error| {
         format!(
             "failed to preserve partial load list '{}': {}",
             original_path.display(),
@@ -667,122 +1054,233 @@ fn execute_source_set_step_ibcmd(
     commit_context: &SourceSetContext,
     partial_paths: Option<&[PathBuf]>,
     commit: &StepCommit,
-) -> Result<Vec<String>, AppError> {
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("ibcmd import for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
-    }
-    if partial_paths.is_some() {
-        debug!(
-            source_set = source_set.name.as_str(),
-            "loading partial changes into infobase with ibcmd"
-        );
-    } else {
-        debug!(
-            source_set = source_set.name.as_str(),
-            "loading source set into infobase with ibcmd"
-        );
-    }
-
-    let import_dsl = build_ibcmd_dsl(
-        context,
-        config,
-        binary,
-        runner,
-        InterruptionSafetyClass::CriticalNonAbortable,
+    apply: ApplyPolicy,
+) -> Result<Loaded, AppError> {
+    // Версия формата сверяется до запуска платформы: формат новее неё — отказ.
+    let format_notice = crate::use_cases::version_file::check_load_format(
+        load_context,
+        crate::platform::locator::platform_version_of(UtilityType::Ibcmd, binary).as_ref(),
     )?;
-    let extension = extension_name(source_set);
-    let load_result = if let Some(paths) = partial_paths {
-        let rel_paths =
-            partial_load::relative_paths(paths, load_context.path()).map_err(|error| {
-                AppError::Runtime(format!("failed to convert partial paths: {error}"))
-            })?;
-        log_timeline_stage(
-            &source_set.name,
-            "ibcmd_import",
-            "[ibcmd] Загрузка изменений в базу",
-            TimelineStageStatus::Running,
-        );
-        import_dsl
-            .config_import_partial(load_context.path(), &rel_paths, extension)
-            .map_err(map_ibcmd_error)?
-    } else {
-        log_timeline_stage(
-            &source_set.name,
-            "ibcmd_import",
-            "[ibcmd] Загрузка в базу",
-            TimelineStageStatus::Running,
-        );
-        import_dsl
-            .config_import_full(load_context.path(), extension)
-            .map_err(map_ibcmd_error)?
-    };
-    ensure_platform_success("load", source_set, &load_result)?;
+    collecting_deferrals(|deferrals| {
+        if let Some(error) = interruption_before_safe_point(
+            context,
+            format!("ibcmd import for source-set '{}'", source_set.name),
+        ) {
+            return Err(error);
+        }
+        if partial_paths.is_some() {
+            debug!(
+                source_set = source_set.name.as_str(),
+                "loading partial changes into infobase with ibcmd"
+            );
+        } else {
+            debug!(
+                source_set = source_set.name.as_str(),
+                "loading source set into infobase with ibcmd"
+            );
+        }
 
-    if let Some(error) = interruption_before_safe_point(
-        context,
-        format!("ibcmd apply for source-set '{}'", source_set.name),
-    ) {
-        return Err(error);
-    }
+        let import_dsl = build_ibcmd_dsl(
+            context,
+            config,
+            binary,
+            runner,
+            InterruptionSafetyClass::CriticalNonAbortable,
+        )?;
+        let extension = extension_name(source_set);
+        let load_result = if let Some(paths) = partial_paths {
+            let rel_paths =
+                partial_load::relative_paths(paths, load_context.path()).map_err(|error| {
+                    AppError::Runtime(format!("failed to convert partial paths: {error}"))
+                })?;
+            log_timeline_stage(
+                &source_set.name,
+                ProgressPhase::Load,
+                "[ibcmd] Загрузка изменений в базу",
+                TimelineStageStatus::Running,
+            );
+            import_dsl
+                .config_import_partial(load_context.path(), &rel_paths, extension)
+                .map_err(map_ibcmd_error)?
+        } else {
+            log_timeline_stage(
+                &source_set.name,
+                ProgressPhase::Load,
+                "[ibcmd] Загрузка в базу",
+                TimelineStageStatus::Running,
+            );
+            import_dsl
+                .config_import_full(load_context.path(), extension)
+                .map_err(map_ibcmd_error)?
+        };
+        deferrals.note_result("ibcmd_import", &load_result);
+        ensure_platform_success("load", source_set, &load_result).map_err(|error| {
+            crate::use_cases::apply::sessions::designer_busy_at_load(context, config, error)
+        })?;
 
-    debug!(
-        source_set = source_set.name.as_str(),
-        "applying database configuration after ibcmd load"
-    );
-    let apply_dsl = build_ibcmd_dsl(
-        context,
-        config,
-        binary,
-        runner,
-        InterruptionSafetyClass::CriticalNonAbortable,
-    )?;
-    log_timeline_stage(
-        &source_set.name,
-        "ibcmd_apply",
-        "[ibcmd] Применение изменений",
-        TimelineStageStatus::Running,
-    );
-    let apply_result = apply_dsl
-        .config_apply(extension, DynamicUpdateMode::Auto)
-        .map_err(map_ibcmd_error)?;
-    ensure_platform_success("apply", source_set, &apply_result)?;
+        let apply = if apply == ApplyPolicy::Apply {
+            settle_apply(crate::use_cases::apply::act::apply(
+                context,
+                config,
+                crate::use_cases::apply::act::Applier::Ibcmd { binary, runner },
+                &apply_subject(source_set),
+                deferrals,
+            ))
+        } else {
+            AfterLoad::Deferred
+        };
 
-    commit_step_state(source_set, commit_context, &config.work_path, commit)?;
-
-    Ok([
-        deferred_interruption_warning("ibcmd_import", &load_result),
-        deferred_interruption_warning("apply", &apply_result),
-    ]
-    .into_iter()
-    .flatten()
-    .collect())
+        // Без применения память исходников фиксирует координатор — только вместе с записью
+        // поколения `applied: false` (`remember_unapplied`).
+        if apply.applied() {
+            commit_step_state(source_set, commit_context, &config.work_path, commit)?;
+        }
+        Ok(apply)
+    })
+    .map(|(apply, mut warnings)| {
+        warnings.extend(format_notice);
+        Loaded { warnings, apply }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{run_build, BUILD_COMMAND};
-    use crate::change_detection::hash_storage::{HashStorage, FILES_MTIME};
+    use crate::change_detection::hash_storage::{commits_of, HashStorage, FILES_MTIME};
     use crate::change_detection::source_sets::SourceSetsService;
     use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
-        SourceSetPurpose, TestsConfig, ToolExtensionArtifactConfig, ToolExtensionConfig,
-        ToolExtensionInput, ToolExtensionSourceConfig, ToolsConfig,
+        AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+        TestsConfig, ToolExtensionArtifactConfig, ToolExtensionConfig, ToolExtensionInput,
+        ToolExtensionSourceConfig, ToolsConfig,
     };
     use crate::domain::build::BuildMode;
-    use crate::domain::source_set::SourceSetContext;
+    #[cfg(unix)]
+    use crate::platform::process::HeldCommand;
+    #[cfg(unix)]
+    use crate::support::error::CancelledAt;
     use crate::use_cases::context::{CommandName, ExecutionContext};
-    use crate::use_cases::request::BuildRequest as BuildArgs;
+    use crate::use_cases::request::{BuildRequest as BuildArgs, PushMode};
     use crate::use_cases::result::UseCaseErrorKind;
     use std::fs;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
-    use std::thread;
-    use std::time::Duration;
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
+
+    /// Отмена, замеченная при чтении поколения после загрузки, останавливает шаг у всех
+    /// исполнителей одинаково: и у `ibcmd` и EDT (`guarded_load`), не только у Конфигуратора
+    /// и агента. Запись поколения стирается, и ответ это называет.
+    #[test]
+    fn a_cancellation_while_reading_the_generation_after_a_load_stops_the_step() {
+        use crate::domain::capability::Provider;
+        use crate::domain::status::GenerationAfter;
+        use crate::use_cases::agent_session::{GenerationLedger, Recorded};
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        create_source_tree(&base);
+        let config = build_config(
+            &base,
+            &dir.path().join("work"),
+            &dir.path().join("1cv8"),
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        let set = SourceSetsService::new(&config)
+            .designer_contexts()
+            .into_iter()
+            .find(|set| set.name() == "main")
+            .expect("main");
+        let ledger = GenerationLedger::of(&set).expect("ledger");
+        ledger
+            .record(Provider::Ibcmd, &"1".repeat(40), GenerationAfter::Build)
+            .expect("record");
+        let context = ExecutionContext::cli(CommandName::Build);
+        let gate = crate::use_cases::exchange_guard::GenerationGate::new(
+            &context,
+            &config,
+            PushMode::Changes,
+        );
+
+        let error = super::coordinator::generation_after_load(
+            &gate,
+            &set,
+            Provider::Ibcmd,
+            vec!["loaded".to_owned()],
+            Err(crate::support::error::AppError::Cancelled {
+                message: "stopped".to_owned(),
+                at: crate::support::error::CancelledAt::Work,
+            }),
+        )
+        .expect_err("a cancellation stops the step");
+
+        assert!(error.cancellation().is_some(), "{error}");
+        assert!(
+            error.to_string().contains("previous record is erased"),
+            "{error}"
+        );
+        assert_eq!(ledger.read(), Recorded::Nothing);
+    }
+
+    /// Загрузка спрашивает поколение после себя, только когда ответ что-то решает (#637): у
+    /// набора с журналом поколений ответ записывается
+    /// (`INV.USE-CASES.A-LOAD-RECORDS-ITS-GENERATION-OR-ERASES-THE-RECORD`), у набора без
+    /// журнала — исполнителю без восстановления файла версий — второй запрос не уходит.
+    #[test]
+    fn a_load_asks_the_generation_after_itself_only_when_the_answer_decides_something() {
+        use crate::domain::capability::Provider;
+        use crate::use_cases::agent_session::{GenerationLedger, Recorded};
+        use std::cell::Cell;
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        create_source_tree(&base);
+        let config = build_config(
+            &base,
+            &dir.path().join("work"),
+            &dir.path().join("1cv8"),
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        let remembered = SourceSetsService::new(&config)
+            .designer_contexts()
+            .into_iter()
+            .find(|set| set.name() == "main")
+            .expect("main");
+        let unremembered = remembered.clone().without_memory();
+        let context = ExecutionContext::cli(CommandName::Build);
+        let gate = crate::use_cases::exchange_guard::GenerationGate::new(
+            &context,
+            &config,
+            PushMode::Changes,
+        );
+        let token = "2".repeat(40);
+
+        for (set, asked) in [(&unremembered, 0), (&remembered, 1)] {
+            let reads = Cell::new(0);
+            super::coordinator::guarded_load(
+                &gate,
+                set,
+                Provider::Ibcmd,
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(Some(token.clone()))
+                },
+                || {
+                    Ok(super::helpers::Loaded {
+                        warnings: Vec::new(),
+                        apply: super::helpers::AfterLoad::Applied,
+                    })
+                },
+                || Ok(()),
+            )
+            .expect("load");
+            assert_eq!(reads.get(), asked, "{}", set.name());
+        }
+        let Recorded::Ours(record) = GenerationLedger::of(&remembered).expect("ledger").read()
+        else {
+            panic!("the generation after the load was not recorded");
+        };
+        assert_eq!(record.token, token);
+    }
 
     #[cfg(unix)]
     fn make_executable(path: &Path) {
@@ -791,6 +1289,43 @@ mod tests {
         let mut perms = fs::metadata(path).expect("metadata").permissions();
         perms.set_mode(0o755);
         fs::set_permissions(path, perms).expect("chmod");
+    }
+
+    /// Поколение, которым отвечают поддельные утилиты `*_answering`: то же, что пишет
+    /// `remember_unknown_sets`, — сверка перед загрузкой проходит.
+    #[cfg(unix)]
+    const ZERO_GENERATION: &str = "0000000000000000000000000000000000000000";
+
+    /// Конфигуратор, который отвечает поколением, и отказывает на `fail_pattern`.
+    #[cfg(unix)]
+    fn write_designer_script_answering(path: &Path, calls_log: &Path, fail_pattern: Option<&str>) {
+        let fail = fail_pattern
+            .map(|pattern| {
+                format!("if printf '%s' \"$args\" | grep -F -q -- '{pattern}'; then exit 17; fi\n")
+            })
+            .unwrap_or_default();
+        write_designer_script_with(
+            path,
+            calls_log,
+            &format!(
+                "{fail}case \"$args\" in *GetConfigGenerationID*) printf '{ZERO_GENERATION}' > \"$out\" ;; esac"
+            ),
+        );
+    }
+
+    /// `ibcmd`, который отвечает поколением, и отказывает на `fail_pattern`.
+    #[cfg(unix)]
+    fn write_ibcmd_script_answering(path: &Path, calls_log: &Path, fail_pattern: Option<&str>) {
+        let fail = fail_pattern
+            .map(|pattern| {
+                format!("if printf '%s' \"$args\" | grep -F -q -- '{pattern}'; then exit 17; fi\n")
+            })
+            .unwrap_or_default();
+        write_ibcmd_script_with(
+            path,
+            calls_log,
+            &format!("{fail}case \"$args\" in *generation-id*) echo '{ZERO_GENERATION}' ;; esac"),
+        );
     }
 
     #[cfg(unix)]
@@ -803,10 +1338,15 @@ mod tests {
                 )
             })
             .unwrap_or_default();
+        write_designer_script_with(path, calls_log, &pattern_branch);
+    }
+
+    #[cfg(unix)]
+    fn write_designer_script_with(path: &Path, calls_log: &Path, branch: &str) {
         let body = format!(
             "args=\"$*\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then printf 'designer log for %s\\n' \"$args\" > \"$out\"; fi\nprintf '%s\\n' \"$args\" >> \"{}\"\n{}\nexit 0",
             calls_log.display(),
-            pattern_branch
+            branch
         );
 
         if let Some(parent) = path.parent() {
@@ -826,10 +1366,15 @@ mod tests {
                 )
             })
             .unwrap_or_default();
+        write_ibcmd_script_with(path, calls_log, &pattern_branch);
+    }
+
+    #[cfg(unix)]
+    fn write_ibcmd_script_with(path: &Path, calls_log: &Path, branch: &str) {
         let body = format!(
             "args=\"$*\"\nprintf '%s\\n' \"$args\" >> \"{}\"\n{}\nexit 0",
             calls_log.display(),
-            pattern_branch
+            branch
         );
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create dirs");
@@ -849,7 +1394,7 @@ mod tests {
             })
             .unwrap_or_default();
         let body = format!(
-            "args=\"$*\"\nproject=\"\"\ntarget=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--project-name\" ] || [ \"$prev\" = \"--project\" ]; then project=\"$arg\"; fi\n  if [ \"$prev\" = \"--configuration-files\" ]; then target=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$target\" ]; then mkdir -p \"$target\"; printf 'exported from %s\\n' \"$project\" > \"$target/exported.txt\"; printf '<Configuration />\\n' > \"$target/Configuration.xml\"; fi\nprintf '%s\\n' \"$args\" >> \"{}\"\n{}\nexit 0",
+            "args=\"$*\"\nproject=\"\"\ntarget=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--project-name\" ]; then project=\"$arg\"; fi\n  if [ \"$prev\" = \"--configuration-files\" ]; then target=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$target\" ]; then mkdir -p \"$target\"; printf 'exported from %s\\n' \"$project\" > \"$target/exported.txt\"; printf '<Configuration />\\n' > \"$target/Configuration.xml\"; fi\nprintf '%s\\n' \"$args\" >> \"{}\"\n{}\nexit 0",
             calls_log.display(),
             pattern_branch
         );
@@ -951,14 +1496,25 @@ mod tests {
         base_path: &Path,
         work_path: &Path,
         platform_path: &Path,
-        threshold: usize,
         format: SourceFormat,
         providers: std::collections::BTreeMap<
             crate::domain::capability::Operation,
             crate::domain::capability::Provider,
         >,
     ) -> AppConfig {
+        // Без ключей тесты грузят Конфигуратором: агент, первый в цепочке умолчаний, здесь
+        // не поднимается.
+        let providers = if providers.is_empty() {
+            [(
+                crate::domain::capability::Operation::Build,
+                crate::domain::capability::Provider::Designer,
+            )]
+            .into()
+        } else {
+            providers
+        };
         AppConfig {
+            local_path: base_path.join(".local"),
             base_path: base_path.to_path_buf(),
             work_path: work_path.to_path_buf(),
             format,
@@ -966,22 +1522,23 @@ mod tests {
             provider_origins: Default::default(),
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
-            infobase_name: None,
+            infobase_name: Some("origin".to_owned()),
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "main".to_owned(),
                     purpose: SourceSetPurpose::Configuration,
                     path: PathBuf::from("main"),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "ext".to_owned(),
                     purpose: SourceSetPurpose::Extension,
                     path: PathBuf::from("ext"),
                 },
             ],
-            build: BuildConfig {
-                partial_load_threshold: threshold,
-            },
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(platform_path.to_path_buf()),
@@ -995,6 +1552,66 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_managed_agent_refusal_distinguishes_a_held_designer_lock() {
+        use crate::platform::agent::AgentError;
+        use crate::platform::file_base_hold::DESIGNER_FILE;
+        use crate::support::error::{AppError, EnvironmentLayer};
+        use crate::use_cases::result::UseCaseError;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let base = root.join("ib");
+        fs::create_dir(&base).expect("infobase directory");
+        let lock = base.join(DESIGNER_FILE);
+        fs::write(&lock, "").expect("Designer lock file");
+        let config = AppConfig {
+            infobase: crate::config::model::InfobaseConfig::file("File=ib"),
+            ..build_config(
+                root,
+                &root.join("work"),
+                root,
+                SourceFormat::Designer,
+                Default::default(),
+            )
+        };
+        let context = ExecutionContext::cli(CommandName::Build);
+        let rejected = || {
+            AppError::from(AgentError::AuthenticationRejected {
+                endpoint: "127.0.0.1:1543".to_owned(),
+                user: "Synthetic".to_owned(),
+            })
+        };
+        let loader = super::agent::AgentLoader::new(&config, None);
+        let designer = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&lock)
+            .expect("exclusive Designer handle");
+
+        let refused = UseCaseError::from(loader.opening_refusal(&context, &config, rejected()));
+        assert_eq!(refused.kind(), UseCaseErrorKind::InfobaseDesignerBusy);
+        let sessions = refused.sessions().expect("session evidence");
+        assert!(!sessions.terminable);
+        assert!(sessions.list.is_none());
+
+        let other = AppError::environment_at(EnvironmentLayer::AgentStart, "agent did not start");
+        let refused = loader.opening_refusal(&context, &config, other);
+        assert_eq!(
+            refused.environment_layer(),
+            Some(EnvironmentLayer::AgentStart)
+        );
+
+        drop(designer);
+        let refused = loader.opening_refusal(&context, &config, rejected());
+        assert_eq!(
+            refused.environment_layer(),
+            Some(EnvironmentLayer::InfobaseUser)
+        );
+    }
+
     fn build_edt_config(
         base_path: &Path,
         work_path: &Path,
@@ -1002,6 +1619,7 @@ mod tests {
         edt_cli_path: &Path,
     ) -> AppConfig {
         AppConfig {
+            local_path: base_path.join(".local"),
             base_path: base_path.to_path_buf(),
             work_path: work_path.to_path_buf(),
             format: SourceFormat::Edt,
@@ -1009,22 +1627,23 @@ mod tests {
             provider_origins: Default::default(),
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
-            infobase_name: None,
+            infobase_name: Some("origin".to_owned()),
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "main".to_owned(),
                     purpose: SourceSetPurpose::Configuration,
                     path: PathBuf::from("main"),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "ext".to_owned(),
                     purpose: SourceSetPurpose::Extension,
                     path: PathBuf::from("ext"),
                 },
             ],
-            build: BuildConfig {
-                partial_load_threshold: 20,
-            },
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(platform_path.to_path_buf()),
@@ -1044,11 +1663,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn forced_build_args() -> BuildArgs {
+        BuildArgs {
+            load: PushMode::Force,
+            ..build_args(true)
+        }
+    }
+
     fn build_args(full_rebuild: bool) -> BuildArgs {
         BuildArgs {
             dry_run: false,
-            full_rebuild,
+            load: if full_rebuild {
+                PushMode::Full
+            } else {
+                PushMode::Changes
+            },
             source_set: None,
+            apply: crate::use_cases::request::ApplyPolicy::Apply,
         }
     }
 
@@ -1069,13 +1701,13 @@ mod tests {
             &base,
             &work,
             &platform,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
         let cancellation = CancellationToken::new();
         cancellation.cancel();
 
+        crate::use_cases::exchange_guard::remember_unknown_sets(&config);
         let failure = super::execute(
             &ExecutionContext::cli(CommandName::Build).with_cancellation(cancellation),
             &config,
@@ -1096,6 +1728,8 @@ mod tests {
         );
     }
 
+    /// Push через `ibcmd`: отмена, пришедшая во время импорта, его не рвёт, а команда
+    /// останавливается на безопасной точке перед применением и называет отложенную отмену.
     #[cfg(unix)]
     #[test]
     fn execute_ibcmd_build_honors_interruption_before_apply_safe_point() {
@@ -1108,71 +1742,419 @@ mod tests {
         fs::create_dir_all(base.join("ext")).expect("ext");
         fs::create_dir_all(&work).expect("work");
         fs::write(base.join("main").join("Catalogs.xml"), "<Catalogs />").expect("catalog");
-        if let Some(parent) = ibcmd.parent() {
-            fs::create_dir_all(parent).expect("create ibcmd dir");
-        }
-        // Импорт держится, пока тест его не отпустит: отмена приходит, когда запись в базу
-        // уже идёт, — порядок задан рукопожатием, а не отсчётом времени.
-        let import_started = dir.path().join("import-started");
-        let import_release = dir.path().join("import-release");
-        fs::write(
-            &ibcmd,
-            format!(
-                "#!/bin/sh\nargs=\"$*\"\nprintf '%s\\n' \"$args\" >> \"{}\"\n\
-                 if printf '%s' \"$args\" | grep -F -q -- 'config import'; then\n\
-                   : > '{}'\n\
-                   waited=0\n\
-                   while [ ! -e '{}' ] && [ \"$waited\" -lt 300 ]; do\n\
-                     sleep 0.1\n\
-                     waited=$((waited + 1))\n\
-                   done\n\
-                 fi\n\
-                 exit 0\n",
-                calls_log.display(),
-                import_started.display(),
-                import_release.display()
-            ),
-        )
-        .expect("write ibcmd script");
-        make_executable(&ibcmd);
+        let held = HeldCommand::in_dir(dir.path());
+        write_ibcmd_script_with(&ibcmd, &calls_log, &held.script_branch("config import", 0));
         let config = build_config(
             &base,
             &work,
             &ibcmd,
-            20,
             SourceFormat::Designer,
             crate::domain::capability::ibcmd_for_every_choice(),
         );
-        let cancellation = CancellationToken::new();
-        let operator = {
-            let cancellation = cancellation.clone();
-            thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                while !import_started.exists() && std::time::Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.cancel();
-                // Мягкое снятие за это время дошло бы до импорта; критический его ждёт.
-                thread::sleep(Duration::from_millis(500));
-                fs::write(&import_release, "").expect("release the import");
-            })
-        };
 
-        let failure = super::execute(
-            &ExecutionContext::cli(CommandName::Build).with_cancellation(cancellation),
-            &config,
-            &build_args(true),
-        )
-        .expect_err("build must stop before ibcmd apply");
-        operator.join().expect("operator thread");
+        let failure = push_interrupted_while_held(&config, &held, &forced_build_args())
+            .expect_err("build must stop before ibcmd apply");
 
-        assert!(failure
-            .error
-            .message()
-            .contains("before entering ibcmd apply for source-set 'main' safe point"));
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Cancelled(CancelledAt::Boundary)
+        );
+        let message = failure.error.message();
+        assert!(
+            message.contains("before entering ibcmd apply for source-set 'main' safe point"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "ibcmd_import completed successfully after cancellation request during critical phase"
+            ),
+            "{message}"
+        );
         let calls = fs::read_to_string(&calls_log).expect("calls");
         assert!(calls.contains("config import"));
         assert!(!calls.contains("config apply"));
+        // Поколения после отмены нет, и записи «не применено» нет: память исходников не
+        // фиксируется, следующая отправка загрузит и применит набор снова.
+        let storage = SourceSetsService::new(&config)
+            .designer_contexts()
+            .into_iter()
+            .find(|context| context.name() == "main")
+            .expect("designer context")
+            .storage_path(&config.work_path)
+            .expect("memory path");
+        assert!(!storage.exists(), "{}", storage.display());
+    }
+
+    /// Применение через `ibcmd`, отложившее отмену и потом не удавшееся, остаётся отказом,
+    /// а не отменой, но отложенную отмену ответ называет: оператор просил остановить, и ответ
+    /// говорит, почему его не послушали.
+    #[cfg(unix)]
+    #[test]
+    fn an_ibcmd_apply_that_fails_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let ibcmd = dir.path().join("ibcmd");
+        let calls_log = dir.path().join("ibcmd.calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_ibcmd_script_with(&ibcmd, &calls_log, &held.script_branch("config apply", 17));
+        let config = build_config(
+            &base,
+            &work,
+            &ibcmd,
+            SourceFormat::Designer,
+            crate::domain::capability::ibcmd_for_every_choice(),
+        );
+
+        let failure = push_interrupted_while_held(&config, &held, &forced_build_args())
+            .expect_err("the apply failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message.starts_with("apply ended after cancellation request during critical phase"),
+            "{message}"
+        );
+        assert!(message.contains("exit code 17"), "{message}");
+        // Загрузка удалась, не удалось применение: загруженное запомнено, и выход — `apply`
+        // (`INV.USE-CASES.A-PUSH-WHOSE-APPLY-FAILED-KEEPS-THE-LOAD`).
+        assert!(
+            message.contains("is loaded into the main configuration but not applied"),
+            "{message}"
+        );
+        assert_eq!(
+            failure.error.next().map(|next| next.command.as_str()),
+            Some("apply")
+        );
+        let step = failed_step_message(failure.payload.expect("payload"));
+        assert!(step.starts_with(failure.error.message()), "{step}");
+    }
+
+    /// Загрузка через Конфигуратор, отложившая отмену и потом не удавшаяся, остаётся
+    /// отказом, но отложенную отмену ответ называет, и до обновления базы дело не доходит.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_load_that_fails_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let platform = dir.path().join("1cv8");
+        let calls_log = dir.path().join("designer.calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_designer_script_with(
+            &platform,
+            &calls_log,
+            &held.script_branch("/LoadConfigFromFiles", 5),
+        );
+        let config = build_config(
+            &base,
+            &work,
+            &platform,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+
+        let failure = push_interrupted_while_held(&config, &held, &forced_build_args())
+            .expect_err("the load failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message.starts_with("load ended after cancellation request during critical phase"),
+            "{message}"
+        );
+        // Шаг называет ещё, что поколение после неудачной загрузки не записано.
+        let step = failed_step_message(failure.payload.expect("payload"));
+        assert!(step.starts_with(&failure.error.to_string()), "{step}");
+        assert!(
+            step.contains("is not recorded after the failed load"),
+            "{step}"
+        );
+        let calls = fs::read_to_string(&calls_log).expect("calls");
+        assert!(calls.contains("/LoadConfigFromFiles"), "{calls}");
+        assert!(!calls.contains("/UpdateDBCfg"), "{calls}");
+    }
+
+    /// Загрузка через Конфигуратор, отложившая отмену, догружается, а команда
+    /// останавливается перед обновлением базы — и называет отмену, которую загрузка отложила.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_stopped_before_the_update_names_the_deferred_load() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let platform = dir.path().join("1cv8");
+        let calls_log = dir.path().join("designer.calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_designer_script_with(
+            &platform,
+            &calls_log,
+            &held.script_branch("/LoadConfigFromFiles", 0),
+        );
+        let config = build_config(
+            &base,
+            &work,
+            &platform,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+
+        let failure = push_interrupted_while_held(&config, &held, &forced_build_args())
+            .expect_err("the push stops before update_db_cfg");
+
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Cancelled(CancelledAt::Boundary)
+        );
+        let message = failure.error.message();
+        assert!(
+            message.contains(
+                "load completed successfully after cancellation request during critical phase"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("before entering update_db_cfg for source-set 'main' safe point"),
+            "{message}"
+        );
+        let calls = fs::read_to_string(&calls_log).expect("calls");
+        assert!(!calls.contains("/UpdateDBCfg"), "{calls}");
+    }
+
+    /// Инструментальное расширение — тоже шаг push: его загрузка, отложившая отмену и потом
+    /// не удавшаяся, остаётся отказом, но отложенную отмену ответ называет.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_extension_load_that_fails_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let (config, held) = config_with_held_tool_extension_load(dir.path(), 5);
+
+        let failure = push_interrupted_while_held(&config, &held, &build_args(true))
+            .expect_err("the tool load failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message.starts_with("load_cfg ended after cancellation request during critical phase"),
+            "{message}"
+        );
+        assert_eq!(
+            failed_step_message(failure.payload.expect("payload")),
+            failure.error.to_string()
+        );
+    }
+
+    /// Загрузка инструментального расширения, отложившая отмену, догружается, а push
+    /// останавливается перед обновлением базы и называет отмену, которую загрузка отложила.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_extension_stopped_before_its_update_names_the_deferred_load() {
+        let dir = tempdir().expect("tempdir");
+        let (config, held) = config_with_held_tool_extension_load(dir.path(), 0);
+
+        let failure = push_interrupted_while_held(&config, &held, &build_args(true))
+            .expect_err("the push stops before the tool update");
+
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Cancelled(CancelledAt::Boundary)
+        );
+        let message = failure.error.message();
+        assert!(
+            message.contains(
+                "load_cfg completed successfully after cancellation request during critical phase"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "before entering update_db_cfg for tool extension 'client_mcp' safe point"
+            ),
+            "{message}"
+        );
+    }
+
+    /// Push набора `main` и инструментального расширения из `.cfe`; Конфигуратор держит
+    /// загрузку расширения.
+    #[cfg(unix)]
+    fn config_with_held_tool_extension_load(
+        root: &Path,
+        exit_code: i32,
+    ) -> (AppConfig, HeldCommand) {
+        let base = root.join("base");
+        let platform = root.join("platform").join("bin").join("1cv8");
+        let artifact = root.join("client_mcp.cfe");
+        create_source_tree(&base);
+        fs::write(&artifact, "cfe").expect("artifact");
+        let held = HeldCommand::in_dir(root);
+        write_designer_script_with(
+            &platform,
+            &root.join("designer.calls.log"),
+            &held.script_branch("/LoadCfg", exit_code),
+        );
+        let mut config = build_config(
+            &base,
+            &root.join("work"),
+            &root.join("platform"),
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "main".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: PathBuf::from("main"),
+        }];
+        config.tools.client_mcp.extension = Some(ToolExtensionConfig {
+            name: "client_mcp".to_owned(),
+            input: ToolExtensionInput::Artifact(ToolExtensionArtifactConfig { path: artifact }),
+        });
+        (config, held)
+    }
+
+    /// Частичная загрузка, отложившая отмену и потом не удавшаяся, называет отсрочку и
+    /// сохраняет свой список: по нему видно, что грузилось.
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_load_that_fails_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let script = dir.path().join("1cv8");
+        let calls = dir.path().join("calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_designer_script_with(
+            &script,
+            &calls,
+            &held.script_branch("/LoadConfigFromFiles", 5),
+        );
+        let config = build_config(
+            &base,
+            &work,
+            &script,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        prime_snapshots(&config);
+        fs::write(
+            base.join("main")
+                .join("Catalogs.Items")
+                .join("ObjectModule.bsl"),
+            "procedure Test()\n  // changed\nendprocedure",
+        )
+        .expect("modify main");
+
+        let failure = push_interrupted_while_held(&config, &held, &build_args(false))
+            .expect_err("the partial load failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message.starts_with("load ended after cancellation request during critical phase"),
+            "{message}"
+        );
+        assert!(message.contains("partial load list path: "), "{message}");
+        let payload = failure.payload.expect("payload");
+        assert!(matches!(payload.steps[0].mode, BuildMode::Partial { .. }));
+        let calls = fs::read_to_string(&calls).expect("calls");
+        assert!(calls.contains("-listFile"), "{calls}");
+        assert!(!calls.contains("/UpdateDBCfg"), "{calls}");
+    }
+
+    /// Инструментальное расширение через `ibcmd`: импорт, отложивший отмену и потом не
+    /// удавшийся, остаётся отказом, но отложенную отмену ответ называет.
+    #[cfg(unix)]
+    #[test]
+    fn an_ibcmd_tool_extension_import_that_fails_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let ibcmd = dir.path().join("ibcmd");
+        let calls = dir.path().join("ibcmd.calls.log");
+        let tool_source = dir.path().join("tool-client-mcp");
+        create_source_tree(&base);
+        fs::create_dir_all(&tool_source).expect("tool source");
+        fs::write(tool_source.join("Configuration.xml"), "<Configuration />")
+            .expect("tool configuration");
+        let held = HeldCommand::in_dir(dir.path());
+        write_ibcmd_script_with(
+            &ibcmd,
+            &calls,
+            &held.script_branch("config import --extension client_mcp", 5),
+        );
+        let mut config = build_config(
+            &base,
+            &work,
+            &ibcmd,
+            SourceFormat::Designer,
+            crate::domain::capability::ibcmd_for_every_choice(),
+        );
+        config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "main".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: PathBuf::from("main"),
+        }];
+        config.tools.client_mcp.extension = Some(ToolExtensionConfig {
+            name: "client_mcp".to_owned(),
+            input: ToolExtensionInput::Source(ToolExtensionSourceConfig {
+                path: tool_source,
+                format: Some(SourceFormat::Designer),
+            }),
+        });
+
+        let failure = push_interrupted_while_held(&config, &held, &build_args(true))
+            .expect_err("the tool import failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message
+                .starts_with("ibcmd_import ended after cancellation request during critical phase"),
+            "{message}"
+        );
+        assert_eq!(
+            failed_step_message(failure.payload.expect("payload")),
+            failure.error.to_string()
+        );
+        let calls = fs::read_to_string(&calls).expect("calls");
+        assert!(
+            !calls.contains("config apply --extension client_mcp"),
+            "{calls}"
+        );
+    }
+
+    /// Push, который оператор отменяет, пока подставная программа держит команду.
+    #[cfg(unix)]
+    #[track_caller]
+    fn push_interrupted_while_held(
+        config: &AppConfig,
+        held: &HeldCommand,
+        args: &BuildArgs,
+    ) -> crate::use_cases::result::UseCaseResult<crate::domain::build::BuildResult> {
+        let cancellation = CancellationToken::new();
+        crate::use_cases::exchange_guard::remember_unknown_sets(config);
+        held.interrupt_during(cancellation.clone(), || {
+            super::execute(
+                &ExecutionContext::cli(CommandName::Build).with_cancellation(cancellation),
+                config,
+                args,
+            )
+        })
+    }
+
+    #[cfg(unix)]
+    fn failed_step_message(result: crate::domain::build::BuildResult) -> String {
+        result
+            .steps
+            .into_iter()
+            .find(|step| !step.ok)
+            .and_then(|step| step.message)
+            .expect("the failed step names its failure")
     }
 
     fn create_source_tree(base_path: &Path) {
@@ -1287,6 +2269,7 @@ mod tests {
     #[test]
     fn edt_export_configuration_xml_check_applies_only_to_configuration_and_extension() {
         let source_set = |purpose| SourceSetConfig {
+            depends_on: Vec::new(),
             name: "set".to_owned(),
             purpose,
             path: PathBuf::from("set"),
@@ -1343,6 +2326,7 @@ mod tests {
 
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "processors".to_owned(),
             purpose: SourceSetPurpose::ExternalDataProcessors,
             path: PathBuf::from("processors"),
@@ -1365,6 +2349,23 @@ mod tests {
         assert!(!export_root.join("Configuration.xml").exists());
     }
 
+    #[cfg(unix)]
+    fn record_ibcmd_generation(config: &AppConfig, name: &str) {
+        use crate::domain::capability::Provider;
+        use crate::domain::status::GenerationAfter;
+        use crate::use_cases::agent_session::GenerationLedger;
+
+        let set = SourceSetsService::new(config)
+            .designer_contexts()
+            .into_iter()
+            .find(|set| set.name() == name)
+            .expect("source set");
+        GenerationLedger::of(&set)
+            .expect("ledger")
+            .record(Provider::Ibcmd, ZERO_GENERATION, GenerationAfter::Build)
+            .expect("record ibcmd generation");
+    }
+
     fn prime_snapshots(config: &AppConfig) {
         let service = SourceSetsService::new(config);
         for context in service.designer_contexts() {
@@ -1381,6 +2382,7 @@ mod tests {
         }
     }
 
+    /// Commits of the memory since it was created (its generation starts at a random epoch).
     fn storage_generation(config: &AppConfig, source_set_name: &str) -> u64 {
         let service = SourceSetsService::new(config);
         let context = service
@@ -1388,10 +2390,16 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == source_set_name)
             .expect("context");
-        HashStorage::new(context.storage_path(&config.work_path))
+        commits_of(
+            HashStorage::new(
+                context
+                    .storage_path(&config.work_path)
+                    .expect("memory path"),
+            )
             .load_snapshot()
             .expect("snapshot")
-            .generation
+            .generation,
+        )
     }
 
     fn tool_extension_storage_generation(
@@ -1400,10 +2408,12 @@ mod tests {
         extension_name: &str,
     ) -> u64 {
         let storage_path = tool_extension_storage_path(config, source_path, extension_name);
-        HashStorage::new(storage_path)
-            .load_snapshot()
-            .expect("tool extension snapshot")
-            .generation
+        commits_of(
+            HashStorage::new(storage_path)
+                .load_snapshot()
+                .expect("tool extension snapshot")
+                .generation,
+        )
     }
 
     fn tool_extension_storage_path(
@@ -1411,12 +2421,21 @@ mod tests {
         source_path: &Path,
         extension_name: &str,
     ) -> PathBuf {
-        let context = SourceSetContext::new(
-            format!("tool:{extension_name}"),
-            source_path.to_path_buf(),
-            format!("tool-{extension_name}-source"),
-        );
-        context.storage_path(&config.work_path)
+        SourceSetsService::new(config)
+            .tool_extension_context(extension_name, source_path.to_path_buf())
+            .storage_path(&config.work_path)
+            .expect("memory path")
+    }
+
+    /// Снимок Конфигуратора набора EDT: под памятью выбранной базы.
+    fn designer_snapshot(config: &AppConfig, name: &str) -> PathBuf {
+        SourceSetsService::new(config)
+            .designer_contexts()
+            .into_iter()
+            .find(|context| context.name() == name)
+            .expect("designer context")
+            .path()
+            .to_path_buf()
     }
 
     fn write_recoverable_tool_extension_storage(path: &Path) {
@@ -1437,10 +2456,16 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == source_set_name)
             .expect("edt context");
-        HashStorage::new(context.storage_path(&config.work_path))
+        commits_of(
+            HashStorage::new(
+                context
+                    .storage_path(&config.work_path)
+                    .expect("memory path"),
+            )
             .load_snapshot()
             .expect("snapshot")
-            .generation
+            .generation,
+        )
     }
 
     #[cfg(unix)]
@@ -1457,16 +2482,232 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             crate::domain::capability::ibcmd_for_every_choice(),
         );
-        let result = run_build(&config, &build_args(true)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
 
         assert!(result.ok);
         let calls_text = fs::read_to_string(&calls).expect("calls");
         assert!(calls_text.contains("config import"));
         assert!(calls_text.contains("config apply"));
+    }
+
+    /// Наборы внешних обработок и отчётов рядом с основной конфигурацией и расширением; корень
+    /// набора отчётов назван `report_root` — чужой корень делает его исходники ошибочными.
+    fn add_external_sets(base: &Path, config: &mut AppConfig, report_root: &str) {
+        for (name, purpose, root) in [
+            (
+                "processors",
+                SourceSetPurpose::ExternalDataProcessors,
+                "ExternalDataProcessor",
+            ),
+            ("reports", SourceSetPurpose::ExternalReports, report_root),
+        ] {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).expect("external dir");
+            fs::write(
+                dir.join("One.xml"),
+                format!("<{root}><Properties><Name>One</Name></Properties></{root}>"),
+            )
+            .expect("external descriptor");
+            config.source_sets.push(SourceSetConfig {
+                depends_on: Vec::new(),
+                name: name.to_owned(),
+                purpose,
+                path: PathBuf::from(name),
+            });
+        }
+    }
+
+    /// Ключ `providers.push: ibcmd` и умолчание без ключа: у полной отправки файловой базы
+    /// оба выбирают `ibcmd` (`INV.USE-CASES.THE-AGENT-LEADS-A-DEFAULT-CHAIN`).
+    fn ibcmd_by_key_and_by_default() -> [(
+        &'static str,
+        std::collections::BTreeMap<
+            crate::domain::capability::Operation,
+            crate::domain::capability::Provider,
+        >,
+    ); 2] {
+        [
+            ("key", crate::domain::capability::ibcmd_for_every_choice()),
+            ("default", Default::default()),
+        ]
+    }
+
+    /// Шаги внешних наборов — успешный пропуск с подготовкой к упаковке, а исполнитель —
+    /// `selected`.
+    fn assert_external_sets_skipped(
+        result: &crate::domain::build::BuildResult,
+        selected: crate::domain::capability::Provider,
+        case: &str,
+    ) {
+        let receipt = result.provider.as_ref().expect("receipt");
+        assert_eq!(receipt.selected, Some(selected), "{case}: {receipt:?}");
+        assert!(result.ok, "{case}: {result:?}");
+        for name in ["processors", "reports"] {
+            let step = result
+                .steps
+                .iter()
+                .find(|step| step.source_set == name)
+                .unwrap_or_else(|| panic!("{case}: no step of '{name}': {result:?}"));
+            assert_eq!(step.mode, BuildMode::Skipped, "{case}: {step:?}");
+            assert!(step.ok && !step.applied, "{case}: {step:?}");
+            assert_eq!(
+                step.message.as_deref(),
+                Some("prepared 1 external artifact(s) for packaging"),
+                "{case}: {step:?}"
+            );
+        }
+    }
+
+    /// `push --full` через `ibcmd` не передаёт внешние наборы в `ibcmd config import`:
+    /// конфигурация и расширение загружаются, внешние наборы получают успешный пропуск — и
+    /// при ключе `providers.push: ibcmd`, и при выборе умолчанием по объёму (#658,
+    /// `INV.USE-CASES.A-PUSH-NEVER-LOADS-AN-EXTERNAL-SET`).
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_ibcmd_push_never_imports_an_external_set() {
+        for (case, providers) in ibcmd_by_key_and_by_default() {
+            let dir = tempdir().expect("tempdir");
+            let base = dir.path().join("base");
+            let script = dir.path().join("ibcmd");
+            let calls = dir.path().join("calls.log");
+            create_source_tree(&base);
+            write_ibcmd_script_answering(&script, &calls, None);
+            let mut config = build_config(
+                &base,
+                &dir.path().join("work"),
+                &script,
+                SourceFormat::Designer,
+                providers.clone(),
+            );
+            // Пустая карта у `build_config` — Конфигуратор; без ключей — цепочка умолчаний.
+            if providers.is_empty() {
+                config.providers.clear();
+            }
+            add_external_sets(&base, &mut config, "ExternalReport");
+
+            record_ibcmd_generation(&config, "ext");
+            let result = run_build(&config, &build_args(true)).expect("build");
+
+            assert_external_sets_skipped(&result, crate::domain::capability::Provider::Ibcmd, case);
+            let imports: Vec<String> = fs::read_to_string(&calls)
+                .expect("calls")
+                .lines()
+                .filter(|line| line.contains("config import"))
+                .map(str::to_owned)
+                .collect();
+            assert!(!imports.is_empty(), "{case}: no import");
+            for import in &imports {
+                let from = base.join("processors").display().to_string();
+                assert!(!import.contains(&from), "{case}: {import}");
+                let from = base.join("reports").display().to_string();
+                assert!(!import.contains(&from), "{case}: {import}");
+            }
+        }
+    }
+
+    /// Конфигуратор при `push --full` тоже не грузит внешние наборы: их шаг — тот же
+    /// успешный пропуск, а `/LoadConfigFromFiles` получают только конфигурация и расширение
+    /// (`INV.USE-CASES.A-PUSH-NEVER-LOADS-AN-EXTERNAL-SET`).
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_designer_push_never_loads_an_external_set() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let platform = dir.path().join("platform").join("bin").join("1cv8");
+        let calls = dir.path().join("designer.calls.log");
+        create_source_tree(&base);
+        write_designer_script(&platform, &calls, None);
+        let mut config = build_config(
+            &base,
+            &dir.path().join("work"),
+            &dir.path().join("platform"),
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        add_external_sets(&base, &mut config, "ExternalReport");
+
+        let result = run_build(&config, &forced_build_args()).expect("build");
+
+        assert_external_sets_skipped(
+            &result,
+            crate::domain::capability::Provider::Designer,
+            "designer",
+        );
+        let calls_text = fs::read_to_string(&calls).expect("calls");
+        assert!(calls_text.contains("/LoadConfigFromFiles"), "{calls_text}");
+        for name in ["processors", "reports"] {
+            let from = base.join(name).display().to_string();
+            assert!(!calls_text.contains(&from), "{calls_text}");
+        }
+    }
+
+    /// Превью той же отправки — `--full` и `--force` — планирует внешним наборам пропуск, а
+    /// не загрузку; ошибка в их исходниках — отказ проверки, как у Конфигуратора, а не план
+    /// импорта (#658).
+    #[test]
+    fn a_whole_ibcmd_push_preview_plans_no_load_of_an_external_set() {
+        let utility = if cfg!(windows) { "ibcmd.exe" } else { "ibcmd" };
+        for (by, providers) in ibcmd_by_key_and_by_default() {
+            for load in [PushMode::Full, PushMode::Force] {
+                for report_root in ["ExternalReport", "ExternalDataProcessor"] {
+                    let case = &format!("{by}, {load:?}, {report_root}");
+                    let dir = tempdir().expect("tempdir");
+                    let base = dir.path().join("base");
+                    let script = dir.path().join(utility);
+                    create_source_tree(&base);
+                    fs::write(&script, "").expect("utility");
+                    // Превью утилиту не запускает, но поиск на unix берёт только исполняемый файл.
+                    #[cfg(unix)]
+                    make_executable(&script);
+                    let mut config = build_config(
+                        &base,
+                        &dir.path().join("work"),
+                        &script,
+                        SourceFormat::Designer,
+                        providers.clone(),
+                    );
+                    // Пустая карта у `build_config` — Конфигуратор; без ключей — умолчание.
+                    if providers.is_empty() {
+                        config.providers.clear();
+                    }
+                    add_external_sets(&base, &mut config, report_root);
+                    let args = BuildArgs {
+                        dry_run: true,
+                        load,
+                        ..build_args(true)
+                    };
+
+                    let outcome = run_build(&config, &args);
+
+                    if report_root == "ExternalReport" {
+                        assert_external_sets_skipped(
+                            &outcome.expect("preview"),
+                            crate::domain::capability::Provider::Ibcmd,
+                            case,
+                        );
+                        continue;
+                    }
+                    let failure = outcome.expect_err("a report set holding a processor");
+                    assert_eq!(
+                        failure.error.kind(),
+                        UseCaseErrorKind::Validation,
+                        "{case}: {:?}",
+                        failure.error
+                    );
+                    let result = failure.payload.expect("payload");
+                    let step = result
+                        .steps
+                        .iter()
+                        .find(|step| step.source_set == "reports")
+                        .expect("step of the report set");
+                    assert!(!step.ok, "{case}: {step:?}");
+                    assert_eq!(step.mode, BuildMode::Skipped, "{case}: {step:?}");
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1485,11 +2726,11 @@ mod tests {
             &base,
             &work,
             &dir.path().join("platform"),
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1553,6 +2794,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1578,6 +2820,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn edt_source_set_named_tool_extensions_and_tool_extension_export_apart() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let platform = dir.path().join("platform").join("bin").join("1cv8");
+        let edt = dir.path().join("edt").join("1cedtcli");
+        let designer_calls = dir.path().join("designer.calls.log");
+        let edt_calls = dir.path().join("edt.calls.log");
+        let tool_source = base.join("tool-client-mcp");
+        create_source_tree(&base);
+        fs::create_dir_all(tool_source.join("DT-INF")).expect("tool dt-inf");
+        fs::create_dir_all(tool_source.join("src").join("Configuration")).expect("tool src");
+        fs::write(
+            tool_source.join(".project"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription>\n  <name>client-mcp-project</name>\n  <natures>\n    <nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature>\n  </natures>\n</projectDescription>\n",
+        )
+        .expect("tool project");
+        fs::write(
+            tool_source.join("DT-INF").join("PROJECT.PMF"),
+            "Base-Project: main\nManifest-Version: 1.0\nRuntime-Version: 8.3.27\n",
+        )
+        .expect("tool manifest");
+        fs::write(
+            tool_source
+                .join("src")
+                .join("Configuration")
+                .join("Configuration.mdo"),
+            "<Configuration />\n",
+        )
+        .expect("tool mdo");
+        write_designer_script(&platform, &designer_calls, None);
+        write_edt_script(&edt, &edt_calls, None);
+        let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
+        config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "tool-extensions".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: PathBuf::from("main"),
+        }];
+        config.tools.client_mcp.extension = Some(ToolExtensionConfig {
+            name: "client_mcp".to_owned(),
+            input: ToolExtensionInput::Source(ToolExtensionSourceConfig {
+                path: tool_source,
+                format: Some(SourceFormat::Edt),
+            }),
+        });
+
+        let result = run_build(&config, &build_args(true)).expect("build");
+
+        assert!(result.ok);
+        let source_set_export = designer_snapshot(&config, "tool-extensions");
+        let tool_export = work.join("tool-extensions").join("client_mcp");
+        assert_eq!(
+            fs::read_to_string(source_set_export.join("exported.txt")).expect("set export"),
+            "exported from main\n"
+        );
+        assert_eq!(
+            fs::read_to_string(tool_export.join("exported.txt")).expect("tool export"),
+            "exported from client-mcp-project\n"
+        );
+        assert!(
+            !source_set_export.join("client_mcp").exists(),
+            "tool extension must not be exported into the source-set tree"
+        );
+        let edt_calls_text = fs::read_to_string(&edt_calls).expect("edt calls");
+        assert!(edt_calls_text.contains(&tool_export.display().to_string()));
+        let designer_calls_text = fs::read_to_string(&designer_calls).expect("designer calls");
+        assert!(designer_calls_text.contains(&tool_export.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn build_skips_unchanged_edt_client_mcp_source_tool_extension() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
@@ -1593,6 +2907,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1654,6 +2969,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1713,6 +3029,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1760,6 +3077,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1817,6 +3135,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1867,6 +3186,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1915,6 +3235,7 @@ mod tests {
         write_edt_script(&edt, &edt_calls, None);
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "main".to_owned(),
             purpose: SourceSetPurpose::Configuration,
             path: PathBuf::from("main"),
@@ -1960,7 +3281,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             crate::domain::capability::ibcmd_for_every_choice(),
         );
@@ -1971,7 +3291,7 @@ mod tests {
         )
         .with_credentials(Some("Admin".to_owned()), Some("secret".to_owned()));
 
-        let result = run_build(&config, &build_args(true)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
 
         assert!(result.ok);
         let calls_text = fs::read_to_string(&calls).expect("calls");
@@ -1986,19 +3306,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ibcmd_apply_failure_does_not_commit_state() {
+    fn an_ibcmd_push_whose_apply_failed_keeps_the_load() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
         let script = dir.path().join("ibcmd");
         let calls = dir.path().join("calls.log");
         create_source_tree(&base);
-        write_ibcmd_script(&script, &calls, Some("config apply"));
+        write_ibcmd_script_answering(&script, &calls, Some("config apply"));
         let config = build_config(
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             crate::domain::capability::ibcmd_for_every_choice(),
         );
@@ -2014,12 +3333,22 @@ mod tests {
         .expect("modify main");
 
         let failure = run_build(&config, &build_args(false)).expect_err("expected failure");
+        assert_eq!(
+            failure.error.next().map(|next| next.command.as_str()),
+            Some("apply"),
+            "{}",
+            failure.error
+        );
         let result = failure
             .payload
             .expect("build failures should preserve a structured payload");
 
+        // Загрузка удалась — память исходников зафиксирована, как у `push --no-apply`
+        // (`INV.USE-CASES.A-PUSH-WHOSE-APPLY-FAILED-KEEPS-THE-LOAD`); шаг отказал и не
+        // применён.
         assert!(!result.ok);
-        assert_eq!(generation_before, storage_generation(&config, "main"));
+        assert!(!result.steps[0].ok && !result.steps[0].applied);
+        assert_eq!(generation_before + 1, storage_generation(&config, "main"));
     }
 
     #[cfg(unix)]
@@ -2058,14 +3387,11 @@ mod tests {
         assert!(result.steps.iter().any(|step| {
             step.source_set == "main" && matches!(step.mode, BuildMode::Full) && step.ok
         }));
-        assert!(
-            edt_calls_text.contains(&format!("export --project {}", base.join("main").display()))
-        );
+        assert!(edt_calls_text.contains("export --project-name main"));
         assert!(designer_calls_text.contains("/LoadConfigFromFiles"));
         assert!(!designer_calls_text.contains("-partial"));
         assert!(designer_calls_text.contains(
-            work.join("designer")
-                .join("main")
+            designer_snapshot(&config, "main")
                 .display()
                 .to_string()
                 .as_str()
@@ -2083,7 +3409,7 @@ mod tests {
             .all(|step| matches!(step.mode, BuildMode::Skipped) && step.ok));
         assert_eq!(
             rerun_edt_calls
-                .matches(&format!("export --project {}", base.join("main").display()))
+                .matches("export --project-name main")
                 .count(),
             1
         );
@@ -2126,16 +3452,19 @@ mod tests {
         assert!(result.steps.iter().any(|step| {
             step.source_set == "main" && matches!(step.mode, BuildMode::Full) && step.ok
         }));
-        assert!(
-            edt_calls_text.contains(&format!("export --project {}", base.join("main").display()))
-        );
-        assert!(ibcmd_calls_text.contains("infobase --db-path /tmp/ib config import"));
+        assert!(edt_calls_text.contains("export --project-name main"));
+        assert!(ibcmd_calls_text.contains(&format!(
+            "infobase --data {} --db-path /tmp/ib config import",
+            config.work_path.join("ibcmd-data").display()
+        )));
         assert!(!ibcmd_calls_text.contains("config import files"));
         assert!(!ibcmd_calls_text.contains("--partial"));
-        assert!(ibcmd_calls_text.contains("infobase --db-path /tmp/ib config apply"));
+        assert!(ibcmd_calls_text.contains(&format!(
+            "infobase --data {} --db-path /tmp/ib config apply",
+            config.work_path.join("ibcmd-data").display()
+        )));
         assert!(ibcmd_calls_text.contains(
-            work.join("designer")
-                .join("main")
+            designer_snapshot(&config, "main")
                 .display()
                 .to_string()
                 .as_str()
@@ -2146,7 +3475,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn edt_export_selected_source_set_path() {
+    fn edt_build_prefers_project_name_from_dot_project_file() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
@@ -2158,7 +3487,7 @@ mod tests {
         fs::create_dir_all(base.join("exts").join("client-mcp")).expect("ext dir");
         fs::write(
             base.join("exts").join("client-mcp").join(".project"),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription>\n  <name>edt_extension_project</name>\n</projectDescription>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<projectDescription>\n  <name>client_mcp</name>\n</projectDescription>\n",
         )
         .expect("write .project");
         fs::write(
@@ -2170,18 +3499,12 @@ mod tests {
         write_edt_script(&edt_script, &edt_calls, None);
 
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
-        config.source_sets = vec![
-            SourceSetConfig {
-                name: "main".to_owned(),
-                purpose: SourceSetPurpose::Configuration,
-                path: PathBuf::from("main"),
-            },
-            SourceSetConfig {
-                name: "client_mcp".to_owned(),
-                purpose: SourceSetPurpose::Extension,
-                path: PathBuf::from("exts/client-mcp"),
-            },
-        ];
+        config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "client_mcp".to_owned(),
+            purpose: SourceSetPurpose::Extension,
+            path: PathBuf::from("exts/client-mcp"),
+        }];
         prime_edt_snapshots(&config);
         fs::write(
             base.join("exts").join("client-mcp").join("Module.bsl"),
@@ -2189,22 +3512,51 @@ mod tests {
         )
         .expect("modify ext");
 
-        let result = run_build(&config, &build_args(false)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
         let edt_calls_text = fs::read_to_string(&edt_calls).expect("edt calls");
 
         assert!(result.ok);
-        assert!(result
-            .steps
-            .iter()
-            .any(|step| { step.source_set == "main" && matches!(step.mode, BuildMode::Skipped) }));
-        assert!(edt_calls_text.contains(&format!(
-            "export --project {}",
-            base.join("exts/client-mcp").display()
-        )));
-        assert!(
-            !edt_calls_text.contains(&format!("export --project {}", base.join("main").display()))
+        assert!(edt_calls_text.contains("export --project-name client_mcp"));
+        assert!(!edt_calls_text.contains("export --project-name client-mcp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edt_push_rejects_a_registration_for_a_different_source_directory() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let stale = dir.path().join("stale");
+        let platform = dir.path().join("platform");
+        let edt = dir.path().join("1cedtcli");
+        let edt_calls = dir.path().join("edt.log");
+        let designer_calls = dir.path().join("designer.log");
+        create_source_tree(&base);
+        fs::create_dir(&stale).unwrap();
+        write_designer_script(&platform.join("bin/1cv8"), &designer_calls, None);
+        write_edt_script(&edt, &edt_calls, None);
+        let script = fs::read_to_string(&edt).unwrap().replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *'project-info main'*) printf 'Name main\\nLocation %s\\n' '{}'; exit 0;; esac\n",
+                stale.display()
+            ),
+            1,
         );
-        assert!(!edt_calls_text.contains("export --project-name"));
+        fs::write(&edt, script).unwrap();
+        let config = build_edt_config(&base, &work, &platform, &edt);
+        prime_edt_snapshots(&config);
+
+        let outcome = run_build(&config, &forced_build_args());
+
+        assert!(
+            format!("{outcome:?}").contains("registered at a different directory"),
+            "{outcome:?}"
+        );
+        assert!(!fs::read_to_string(edt_calls)
+            .unwrap_or_default()
+            .contains("export --project-name"));
+        assert!(!designer_calls.exists());
     }
 
     #[cfg(unix)]
@@ -2228,6 +3580,7 @@ mod tests {
 
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "client_mcp".to_owned(),
             purpose: SourceSetPurpose::Extension,
             path: PathBuf::from("exts/client-mcp"),
@@ -2239,7 +3592,7 @@ mod tests {
         )
         .expect("modify ext");
 
-        let error = run_build(&config, &build_args(false))
+        let error = run_build(&config, &forced_build_args())
             .expect_err("build should fail without valid .project");
 
         assert_eq!(error.error.kind(), UseCaseErrorKind::Validation);
@@ -2251,7 +3604,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn edt_extension_build_forces_full_load_after_incremental_export() {
+    fn forced_edt_extension_build_loads_whole_then_skips_unchanged_sources() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
@@ -2275,6 +3628,7 @@ mod tests {
 
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "client_mcp".to_owned(),
             purpose: SourceSetPurpose::Extension,
             path: PathBuf::from("exts/client-mcp"),
@@ -2286,7 +3640,7 @@ mod tests {
         )
         .expect("modify ext");
 
-        let result = run_build(&config, &build_args(false)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
         let edt_calls_text = fs::read_to_string(&edt_calls).expect("edt calls");
         let designer_calls_text = fs::read_to_string(&designer_calls).expect("designer calls");
 
@@ -2300,10 +3654,7 @@ mod tests {
         assert!(!result.steps.iter().any(|step| {
             step.source_set == "client_mcp" && matches!(step.mode, BuildMode::Partial { .. })
         }));
-        assert!(edt_calls_text.contains(&format!(
-            "export --project {}",
-            base.join("exts/client-mcp").display()
-        )));
+        assert!(edt_calls_text.contains("export --project-name client_mcp"));
         assert!(designer_calls_text.contains("/LoadConfigFromFiles"));
         assert!(designer_calls_text.contains("-Extension client_mcp"));
         assert!(!designer_calls_text.contains("-partial"));
@@ -2346,17 +3697,19 @@ mod tests {
             "procedure Test()\n  // changed ext\nendprocedure",
         )
         .expect("write ext");
-        write_ibcmd_script(&ibcmd_script, &ibcmd_calls, None);
+        write_ibcmd_script_answering(&ibcmd_script, &ibcmd_calls, None);
         write_edt_script(&edt_script, &edt_calls, None);
 
         let mut config = build_edt_config(&base, &work, &ibcmd_script, &edt_script);
         config.providers = crate::domain::capability::ibcmd_for_every_choice();
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "client_mcp".to_owned(),
             purpose: SourceSetPurpose::Extension,
             path: PathBuf::from("exts/client-mcp"),
         }];
         prime_edt_snapshots(&config);
+        record_ibcmd_generation(&config, "client_mcp");
         fs::write(
             base.join("exts").join("client-mcp").join("Module.bsl"),
             "procedure Test()\n  // changed after snapshot\nendprocedure",
@@ -2377,10 +3730,7 @@ mod tests {
         assert!(!result.steps.iter().any(|step| {
             step.source_set == "client_mcp" && matches!(step.mode, BuildMode::Partial { .. })
         }));
-        assert!(edt_calls_text.contains(&format!(
-            "export --project {}",
-            base.join("exts/client-mcp").display()
-        )));
+        assert!(edt_calls_text.contains("export --project-name client_mcp"));
         assert!(ibcmd_calls_text.contains("config import"));
         assert!(ibcmd_calls_text.contains("--extension client_mcp"));
         assert!(!ibcmd_calls_text.contains("config import files"));
@@ -2391,7 +3741,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn edt_extension_load_failure_does_not_commit_generated_designer_snapshot() {
+    fn an_edt_extension_whose_apply_failed_keeps_the_generated_designer_snapshot() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
@@ -2410,7 +3760,7 @@ mod tests {
             "procedure Test()\n  // changed ext\nendprocedure",
         )
         .expect("write ext");
-        write_designer_script(
+        write_designer_script_answering(
             &platform_script,
             &designer_calls,
             Some("/UpdateDBCfg -Extension client_mcp"),
@@ -2419,6 +3769,7 @@ mod tests {
 
         let mut config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         config.source_sets = vec![SourceSetConfig {
+            depends_on: Vec::new(),
             name: "client_mcp".to_owned(),
             purpose: SourceSetPurpose::Extension,
             path: PathBuf::from("exts/client-mcp"),
@@ -2430,7 +3781,7 @@ mod tests {
         )
         .expect("modify ext");
 
-        let failure = run_build(&config, &build_args(false)).expect_err("expected failure");
+        let failure = run_build(&config, &forced_build_args()).expect_err("expected failure");
         let result = failure
             .payload
             .expect("build failures should preserve a structured payload");
@@ -2439,7 +3790,8 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == "client_mcp")
             .expect("designer context")
-            .storage_path(&config.work_path);
+            .storage_path(&config.work_path)
+            .expect("memory path");
         let designer_calls_text = fs::read_to_string(&designer_calls).expect("designer calls");
 
         assert!(!result.ok);
@@ -2453,7 +3805,7 @@ mod tests {
         }));
         assert!(designer_calls_text.contains("/UpdateDBCfg -Extension client_mcp"));
         assert_eq!(edt_storage_generation(&config, "client_mcp"), 2);
-        assert!(!designer_storage_path.exists());
+        assert!(designer_storage_path.exists());
     }
 
     #[cfg(unix)]
@@ -2486,13 +3838,13 @@ mod tests {
         )
         .expect("modify edt ext");
 
-        let result = run_build(&config, &build_args(false)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
         let edt_calls_text = fs::read_to_string(&edt_calls).expect("edt calls");
 
         assert!(result.ok);
         assert_eq!(edt_calls_text.matches("START").count(), 1);
         assert_eq!(edt_calls_text.matches("EXIT").count(), 1);
-        assert_eq!(edt_calls_text.matches("export --project ").count(), 2);
+        assert_eq!(edt_calls_text.matches("export --project-name").count(), 2);
     }
 
     #[cfg(unix)]
@@ -2522,7 +3874,7 @@ mod tests {
         run_build(&config, &build_args(false)).expect("initial build");
 
         fs::write(
-            work.join("designer").join("main").join("exported.txt"),
+            designer_snapshot(&config, "main").join("exported.txt"),
             "generated designer drift\n",
         )
         .expect("modify generated designer source");
@@ -2541,9 +3893,7 @@ mod tests {
             step.source_set == "main" && matches!(step.mode, BuildMode::Partial { .. }) && step.ok
         }));
         assert_eq!(
-            edt_calls_text
-                .matches(&format!("export --project {}", base.join("main").display()))
-                .count(),
+            edt_calls_text.matches("export --project-name main").count(),
             1
         );
         assert_eq!(
@@ -2572,7 +3922,7 @@ mod tests {
         let edt_calls = dir.path().join("edt-calls.log");
         create_source_tree(&base);
         write_designer_script(&platform_script, &designer_calls, None);
-        write_edt_script(&edt_script, &edt_calls, Some("export --project "));
+        write_edt_script(&edt_script, &edt_calls, Some("export --project-name"));
         let config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         prime_edt_snapshots(&config);
 
@@ -2650,7 +4000,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn edt_build_failure_does_not_commit_generated_designer_snapshot() {
+    fn an_edt_push_whose_apply_failed_keeps_the_generated_designer_snapshot() {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
@@ -2659,7 +4009,7 @@ mod tests {
         let designer_calls = dir.path().join("designer-calls.log");
         let edt_calls = dir.path().join("edt-calls.log");
         create_source_tree(&base);
-        write_designer_script(&platform_script, &designer_calls, Some("/UpdateDBCfg"));
+        write_designer_script_answering(&platform_script, &designer_calls, Some("/UpdateDBCfg"));
         write_edt_script(&edt_script, &edt_calls, None);
         let config = build_edt_config(&base, &work, &dir.path().join("platform"), &edt_script);
         prime_edt_snapshots(&config);
@@ -2681,7 +4031,8 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == "main")
             .expect("designer context")
-            .storage_path(&config.work_path);
+            .storage_path(&config.work_path)
+            .expect("memory path");
 
         assert!(!result.ok);
         assert!(matches!(result.steps[0].mode, BuildMode::EdtExport));
@@ -2690,7 +4041,9 @@ mod tests {
             step.source_set == "main" && matches!(step.mode, BuildMode::Full) && !step.ok
         }));
         assert_eq!(edt_storage_generation(&config, "main"), 2);
-        assert!(!designer_storage_path.exists());
+        // Загрузка удалась, отказало применение: снимок Конфигуратора запомнен
+        // (`INV.USE-CASES.A-PUSH-WHOSE-APPLY-FAILED-KEEPS-THE-LOAD`).
+        assert!(designer_storage_path.exists());
     }
 
     #[cfg(unix)]
@@ -2707,7 +4060,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -2738,7 +4090,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -2762,6 +4113,13 @@ mod tests {
         assert!(calls_text.contains("/UpdateDBCfg"));
         assert!(calls_text.contains("-listFile"));
         assert_eq!(storage_generation(&config, "main"), 2);
+        assert_eq!(
+            fs::read_dir(work.join("temp").join("partial-lists"))
+                .expect("partial lists directory")
+                .count(),
+            0,
+            "a successful partial load must remove its temporary list"
+        );
 
         let rerun = run_build(&config, &build_args(false)).expect("rerun");
         assert!(matches!(rerun.steps[0].mode, BuildMode::Skipped));
@@ -2781,7 +4139,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -2834,7 +4191,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -2847,6 +4203,8 @@ mod tests {
             "procedure Test()\n  // changed\nendprocedure",
         )
         .expect("modify main");
+        // Память о базе лежит под `localPath`: `workPath` после первой отправки может ещё не быть.
+        fs::create_dir_all(&work).expect("work");
         fs::write(work.join("logs"), "not a directory").expect("block platform logs dir");
 
         let failure = run_build(&config, &build_args(false)).expect_err("partial load setup fails");
@@ -2868,6 +4226,76 @@ mod tests {
         assert!(!list_contents.lines().any(|line| line == "Catalogs.Items"));
         assert!(!calls.exists());
         assert_eq!(storage_generation(&config, "main"), 1);
+    }
+
+    #[test]
+    fn partial_load_list_releases_writer_before_reader_and_cleans_up_after_use() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("src");
+        fs::create_dir_all(&root).expect("source root");
+        let source = root.join("Модуль.bsl");
+        fs::write(&source, "module").expect("source file");
+        let list_file = tempfile::NamedTempFile::new_in(temp.path()).expect("list file");
+        let list_path = list_file.path().to_path_buf();
+
+        #[cfg(unix)]
+        let (creator_fd, creator_metadata) = {
+            use std::os::fd::AsRawFd;
+            (
+                list_file.as_raw_fd(),
+                list_file.as_file().metadata().expect("creator metadata"),
+            )
+        };
+
+        let list = super::write_partial_load_list_or_preserve(&[source], &root, list_file)
+            .expect("write partial load list");
+        let path: &Path = list.as_ref();
+        assert_eq!(path, list_path);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: fstat only writes to this valid output buffer. A descriptor closed
+            // by the helper is allowed; another test may already have reused its number.
+            let status = unsafe { libc::fstat(creator_fd, metadata.as_mut_ptr()) };
+            if status == 0 {
+                // SAFETY: a successful fstat initialized the complete stat structure.
+                let metadata = unsafe { metadata.assume_init() };
+                assert!(
+                    i128::from(metadata.st_dev) != i128::from(creator_metadata.dev())
+                        || i128::from(metadata.st_ino) != i128::from(creator_metadata.ino()),
+                    "the partial-list creator still holds its file open while the reader runs"
+                );
+            } else {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EBADF)
+                );
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+            // Designer permits other readers, but no writer may remain open.
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .expect("Designer-style reader must open the list while its owner is alive");
+            drop(reader);
+        }
+
+        assert_eq!(
+            fs::read(path).expect("read list"),
+            "\u{feff}Модуль.bsl".as_bytes()
+        );
+        drop(list);
+        assert!(!list_path.exists(), "the list must be removed after use");
     }
 
     #[test]
@@ -2898,19 +4326,19 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        let script = dir.path().join("1cv8");
+        let script = dir.path().join("ibcmd");
         let calls = dir.path().join("calls.log");
         create_source_tree(&base);
-        write_designer_script(&script, &calls, None);
+        write_ibcmd_script_answering(&script, &calls, None);
         let config = build_config(
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
-            Default::default(),
+            crate::domain::capability::ibcmd_for_every_choice(),
         );
         prime_snapshots(&config);
+        record_ibcmd_generation(&config, "ext");
 
         fs::write(
             base.join("ext").join("CommonModules").join("Module.bsl"),
@@ -2923,7 +4351,7 @@ mod tests {
 
         assert!(matches!(result.steps[0].mode, BuildMode::Skipped));
         assert!(matches!(result.steps[1].mode, BuildMode::Partial { .. }));
-        assert!(calls_text.contains("-Extension ext"));
+        assert!(calls_text.contains("--extension ext"));
         assert_eq!(storage_generation(&config, "main"), 1);
         assert_eq!(storage_generation(&config, "ext"), 2);
     }
@@ -2934,19 +4362,19 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        let script = dir.path().join("1cv8");
+        let script = dir.path().join("ibcmd");
         let calls = dir.path().join("calls.log");
         create_source_tree(&base);
-        write_designer_script(&script, &calls, None);
+        write_ibcmd_script_answering(&script, &calls, None);
         let config = build_config(
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
-            Default::default(),
+            crate::domain::capability::ibcmd_for_every_choice(),
         );
         prime_snapshots(&config);
+        record_ibcmd_generation(&config, "ext");
 
         let service = SourceSetsService::new(&config);
         let main_context = service
@@ -2954,7 +4382,13 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == "main")
             .expect("main context");
-        fs::write(main_context.storage_path(&config.work_path), "corrupt").expect("corrupt main");
+        fs::write(
+            main_context
+                .storage_path(&config.work_path)
+                .expect("memory path"),
+            "corrupt",
+        )
+        .expect("corrupt main");
         fs::write(
             base.join("ext").join("CommonModules").join("Module.bsl"),
             "procedure Test()\n  // ext changed\nendprocedure",
@@ -2965,8 +4399,9 @@ mod tests {
             &config,
             &BuildArgs {
                 dry_run: false,
-                full_rebuild: false,
+                load: PushMode::Changes,
                 source_set: Some("ext".to_owned()),
+                apply: crate::use_cases::request::ApplyPolicy::Apply,
             },
         )
         .expect("build");
@@ -2975,7 +4410,7 @@ mod tests {
         assert_eq!(result.steps.len(), 1);
         assert_eq!(result.steps[0].source_set, "ext");
         assert!(matches!(result.steps[0].mode, BuildMode::Partial { .. }));
-        assert!(calls_text.contains("-Extension ext"));
+        assert!(calls_text.contains("--extension ext"));
         assert_eq!(storage_generation(&config, "ext"), 2);
     }
 
@@ -2995,7 +4430,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -3008,28 +4442,32 @@ mod tests {
         prime_snapshots(&config);
 
         fs::write(
-            base.join("ext").join("CommonModules").join("Module.bsl"),
-            "procedure Test()\n  // ext changed\nendprocedure",
+            base.join("main")
+                .join("Catalogs.Items")
+                .join("ObjectModule.bsl"),
+            "procedure Test()\n  // main changed\nendprocedure",
         )
-        .expect("modify ext");
+        .expect("modify main");
 
         let result = run_build(
             &config,
             &BuildArgs {
                 dry_run: false,
-                full_rebuild: false,
-                source_set: Some("ext".to_owned()),
+                load: PushMode::Changes,
+                source_set: Some("main".to_owned()),
+                apply: crate::use_cases::request::ApplyPolicy::Apply,
             },
         )
         .expect("build");
         let calls_text = fs::read_to_string(&calls).expect("calls");
 
         assert_eq!(result.steps.len(), 2);
-        assert_eq!(result.steps[0].source_set, "ext");
+        assert_eq!(result.steps[0].source_set, "main");
         assert_eq!(result.steps[1].source_set, "tool:client_mcp");
         assert!(matches!(result.steps[0].mode, BuildMode::Partial { .. }));
         assert!(matches!(result.steps[1].mode, BuildMode::Full));
-        assert!(calls_text.contains("-Extension ext"));
+        assert!(calls_text.contains("/LoadConfigFromFiles"));
+        assert!(calls_text.contains("-partial"));
         assert!(calls_text.contains(&artifact.display().to_string()));
         assert!(calls_text.contains("-Extension client_mcp"));
     }
@@ -3047,7 +4485,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -3056,8 +4493,9 @@ mod tests {
             &config,
             &BuildArgs {
                 dry_run: false,
-                full_rebuild: false,
+                load: PushMode::Changes,
                 source_set: Some("missing".to_owned()),
+                apply: crate::use_cases::request::ApplyPolicy::Apply,
             },
         )
         .expect_err("unknown source-set must fail");
@@ -3081,7 +4519,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -3089,11 +4526,13 @@ mod tests {
 
         let service = SourceSetsService::new(&config);
         for context in service.designer_contexts() {
-            let storage_path = context.storage_path(&config.work_path);
+            let storage_path = context
+                .storage_path(&config.work_path)
+                .expect("memory path");
             fs::write(storage_path, "corrupt").expect("corrupt storage");
         }
 
-        let result = run_build(&config, &build_args(true)).expect("build");
+        let result = run_build(&config, &forced_build_args()).expect("build");
         let calls_text = fs::read_to_string(&calls).expect("calls");
 
         assert!(result
@@ -3118,7 +4557,6 @@ mod tests {
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
             Default::default(),
         );
@@ -3130,11 +4568,25 @@ mod tests {
             .into_iter()
             .find(|context| context.name() == "main")
             .expect("main context");
-        let storage_path = main_context.storage_path(&config.work_path);
+        let storage_path = main_context
+            .storage_path(&config.work_path)
+            .expect("memory path");
         std::fs::remove_file(&storage_path).expect("remove storage file");
         std::fs::create_dir_all(&storage_path).expect("replace with directory");
+        // Нечитаемая память — отсутствие памяти: `--full` отказал бы `untracked_base`, не тронув её,
+        // а до записи состояния доходит только перезапись `--force`.
+        let refused = run_build(&config, &build_args(true)).expect_err("no memory");
+        assert_eq!(refused.error.kind(), UseCaseErrorKind::UntrackedBase);
+        assert!(storage_path.is_dir());
 
-        let failure = run_build(&config, &build_args(true)).expect_err("failure");
+        let failure = run_build(
+            &config,
+            &BuildArgs {
+                load: PushMode::Force,
+                ..build_args(true)
+            },
+        )
+        .expect_err("failure");
 
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Runtime);
         assert!(storage_path.exists());
@@ -3147,19 +4599,21 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        let script = dir.path().join("1cv8");
+        let script = dir.path().join("ibcmd");
         let calls = dir.path().join("calls.log");
         create_source_tree(&base);
-        write_designer_script(&script, &calls, Some("/UpdateDBCfg -Extension ext"));
+        // Отказывает только частичный импорт расширения.
+        let ext_load = "--extension ext --partial";
+        write_ibcmd_script_answering(&script, &calls, Some(ext_load));
         let config = build_config(
             &base,
             &work,
             &script,
-            20,
             SourceFormat::Designer,
-            Default::default(),
+            crate::domain::capability::ibcmd_for_every_choice(),
         );
         prime_snapshots(&config);
+        record_ibcmd_generation(&config, "ext");
 
         fs::write(
             base.join("main")
@@ -3186,15 +4640,353 @@ mod tests {
             .message
             .as_deref()
             .expect("message")
-            .contains("update_db_cfg failed for source-set 'ext' with exit code 17"));
-        assert!(calls_text.contains("/UpdateDBCfg -Extension ext"));
+            .contains("load failed for source-set 'ext' with exit code 17"));
+        assert!(!calls_text.contains("config apply --extension ext"));
         assert_eq!(storage_generation(&config, "main"), 2);
         assert_eq!(storage_generation(&config, "ext"), 1);
+    }
+
+    fn without_apply(mut args: BuildArgs) -> BuildArgs {
+        args.apply = crate::use_cases::request::ApplyPolicy::Defer;
+        args
+    }
+
+    /// `push --no-apply` у Конфигуратора: загрузка и запись памяти исходников, без
+    /// `/UpdateDBCfg`; шаг удачен и не применён (`INV.CLI.APPLY-IS-A-SEPARATE-STEP`).
+    #[cfg(unix)]
+    #[test]
+    fn a_push_without_apply_loads_and_never_calls_update_db_cfg() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let script = dir.path().join("1cv8");
+        let calls = dir.path().join("calls.log");
+        create_source_tree(&base);
+        write_designer_script_answering(&script, &calls, None);
+        let config = build_config(
+            &base,
+            &work,
+            &script,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+
+        let result = run_build(&config, &without_apply(forced_build_args())).expect("build");
+
+        let calls_text = fs::read_to_string(&calls).expect("calls");
+        assert!(calls_text.contains("/LoadConfigFromFiles"), "{calls_text}");
+        assert!(!calls_text.contains("/UpdateDBCfg"), "{calls_text}");
+        assert!(result.ok);
+        assert!(result.steps.iter().all(|step| step.ok && !step.applied));
+        assert!(result.steps[0]
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("loaded without apply"));
+        assert_eq!(storage_generation(&config, "main"), 1);
+    }
+
+    /// `push --no-apply` у `ibcmd`: импорт без `config apply`.
+    #[cfg(unix)]
+    #[test]
+    fn an_ibcmd_push_without_apply_imports_and_never_calls_config_apply() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let script = dir.path().join("ibcmd");
+        let calls = dir.path().join("calls.log");
+        create_source_tree(&base);
+        write_ibcmd_script(&script, &calls, None);
+        let config = build_config(
+            &base,
+            &work,
+            &script,
+            SourceFormat::Designer,
+            crate::domain::capability::ibcmd_for_every_choice(),
+        );
+
+        let result = run_build(&config, &without_apply(forced_build_args())).expect("build");
+
+        let calls_text = fs::read_to_string(&calls).expect("calls");
+        assert!(calls_text.contains("config import"), "{calls_text}");
+        assert!(!calls_text.contains("config apply"), "{calls_text}");
+        assert!(result.ok);
+        assert!(result.steps.iter().all(|step| !step.applied));
+    }
+
+    /// `--no-apply` откладывает и расширение-инструмент: оно загружается, но не применяется.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_without_apply_leaves_the_tool_extension_unapplied() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let platform = dir.path().join("platform").join("bin").join("1cv8");
+        let calls = dir.path().join("designer.calls.log");
+        let artifact = dir.path().join("client_mcp.cfe");
+        create_source_tree(&base);
+        fs::write(&artifact, "cfe").expect("artifact");
+        write_designer_script(&platform, &calls, None);
+        let mut config = build_config(
+            &base,
+            &work,
+            &dir.path().join("platform"),
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        config.source_sets.truncate(1);
+        config.tools.client_mcp.extension = Some(ToolExtensionConfig {
+            name: "client_mcp".to_owned(),
+            input: ToolExtensionInput::Artifact(ToolExtensionArtifactConfig { path: artifact }),
+        });
+
+        let result = run_build(&config, &without_apply(build_args(true))).expect("build");
+
+        let calls_text = fs::read_to_string(&calls).expect("calls");
+        assert!(calls_text.contains("/LoadCfg"), "{calls_text}");
+        assert!(!calls_text.contains("/UpdateDBCfg"), "{calls_text}");
+        let tool = result
+            .steps
+            .iter()
+            .find(|step| step.source_set == "tool:client_mcp")
+            .expect("tool step");
+        assert!(tool.ok && !tool.applied, "{tool:?}");
+    }
+
+    /// Отправка без изменений, применившая своё непринятое, называет отмену, которую отложило
+    /// применение, один раз — и рядом со стёртой записью поколения.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancellation_deferred_by_applying_the_unapplied_is_named_once() {
+        use crate::domain::capability::Provider;
+        use crate::domain::status::GenerationAfter;
+        use crate::use_cases::agent_session::{ApplyMark, GenerationLedger};
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let script = dir.path().join("1cv8");
+        let calls = dir.path().join("calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_designer_script_with(
+            &script,
+            &calls,
+            &format!(
+                "{}case \"$args\" in *GetConfigGenerationID*) printf '{ZERO_GENERATION}' > \"$out\" ;; esac",
+                held.script_branch("/UpdateDBCfg", 0)
+            ),
+        );
+        let mut config = build_config(
+            &base,
+            &work,
+            &script,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        config.source_sets.truncate(1);
+        prime_snapshots(&config);
+        let set = SourceSetsService::new(&config)
+            .designer_contexts()
+            .into_iter()
+            .find(|set| set.name() == "main")
+            .expect("main");
+        GenerationLedger::of(&set)
+            .expect("ledger")
+            .record_as(
+                Provider::Designer,
+                ZERO_GENERATION,
+                GenerationAfter::Build,
+                ApplyMark::Unapplied,
+            )
+            .expect("record");
+
+        let result = push_interrupted_while_held(&config, &held, &build_args(false))
+            .expect("the push ran to its end");
+
+        let step = &result.steps[0];
+        assert!(step.applied, "{step:?}");
+        let message = step.message.as_deref().unwrap_or_default();
+        assert_eq!(
+            message
+                .matches("unsafe interruption was not performed")
+                .count(),
+            1,
+            "{message}"
+        );
+    }
+
+    /// A successfully completed apply that deferred cancellation still records all source bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_completed_full_step_records_hashes_after_deferred_cancellation() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let script = dir.path().join("1cv8");
+        let calls = dir.path().join("calls.log");
+        create_source_tree(&base);
+        let held = HeldCommand::in_dir(dir.path());
+        write_designer_script_with(&script, &calls, &held.script_branch("/UpdateDBCfg", 0));
+        let mut config = build_config(
+            &base,
+            &work,
+            &script,
+            SourceFormat::Designer,
+            Default::default(),
+        );
+        config.source_sets.truncate(1);
+        let result =
+            push_interrupted_while_held(&config, &held, &build_args(true)).expect("completed step");
+        assert!(result.steps[0].applied);
+        assert!(result.steps[0]
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unsafe interruption was not performed"));
+        let source = SourceSetsService::new(&config)
+            .designer_contexts()
+            .remove(0);
+        let storage = crate::change_detection::hash_storage::HashStorage::new(
+            source.storage_path(&work).expect("memory path"),
+        );
+        let snapshot = storage.load_snapshot().expect("completed memory");
+        assert!(snapshot.generation > 0);
+        assert!(!snapshot.entries.is_empty());
+        assert!(matches!(
+            crate::change_detection::analyzer::analyze_context(&source, &work, &mut || false)
+                .outcome,
+            Ok(crate::change_detection::analyzer::AnalysisOutcome::NoChanges)
+        ));
+    }
+
+    /// The existing synchronous completion event makes cancellation deterministic:
+    /// EDT already exported and recorded its bytes, but no Designer load has started.
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_after_edt_export_keeps_completed_work_in_the_response() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+        struct CancelCompleted(CancellationToken);
+        impl<S: tracing::Subscriber> Layer<S> for CancelCompleted {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                #[derive(Default)]
+                struct Completed {
+                    set: bool,
+                    succeeded: bool,
+                    completed: bool,
+                }
+                impl tracing::field::Visit for Completed {
+                    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {
+                    }
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        match field.name() {
+                            "timeline_label" => self.set = value == "main:",
+                            "timeline_status" => self.succeeded = value == "succeeded",
+                            "timeline_detail" => self.completed = value == "✓ completed",
+                            _ => (),
+                        }
+                    }
+                }
+                let mut completed = Completed::default();
+                event.record(&mut completed);
+                if completed.set && completed.succeeded && completed.completed {
+                    self.0.cancel();
+                }
+            }
+        }
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        let platform_home = dir.path().join("platform");
+        let designer = platform_home.join("bin/1cv8");
+        let edt = dir.path().join("edt/1cedtcli");
+        let designer_calls = dir.path().join("designer.calls");
+        let edt_calls = dir.path().join("edt.calls");
+        create_source_tree(&base);
+        write_designer_script_answering(&designer, &designer_calls, None);
+        write_edt_script(&edt, &edt_calls, None);
+        let mut config = build_edt_config(&base, &work, &platform_home, &edt);
+        config.source_sets.truncate(1);
+        config.providers.insert(
+            crate::domain::capability::Operation::Build,
+            crate::domain::capability::Provider::Designer,
+        );
+        prime_edt_snapshots(&config);
+        crate::use_cases::exchange_guard::remember_unknown_sets(&config);
+        std::fs::write(
+            base.join("main/Catalogs.Items/ObjectModule.bsl"),
+            "modified EDT source",
+        )
+        .expect("edit");
+        let token = CancellationToken::new();
+        let context = ExecutionContext::cli(CommandName::Build).with_cancellation(token.clone());
+        // tracing-core's single-dispatch optimization asks the registering
+        // thread's default dispatcher. Keep a second registry alive so an
+        // unrelated thread cannot cache this shared event as disabled.
+        let sibling_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let subscriber = tracing_subscriber::registry().with(CancelCompleted(token.clone()));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            // Another build may first register the shared event on a thread
+            // without this test's scoped subscriber.
+            std::thread::spawn(|| {
+                super::log_build_step_timeline(&crate::domain::build::BuildStep {
+                    source_set: "other".to_owned(),
+                    mode: BuildMode::EdtExport,
+                    ok: true,
+                    applied: false,
+                    message: Some("EDT export completed".to_owned()),
+                    duration_ms: 0,
+                });
+            })
+            .join()
+            .expect("sibling build completion");
+            assert!(
+                !token.is_cancelled(),
+                "sibling event is not this build's completion"
+            );
+            super::execute(&context, &config, &build_args(false))
+        });
+        drop(sibling_dispatch);
+        let failure = result.expect_err("cancel after export");
+        assert!(
+            token.is_cancelled(),
+            "completion event triggered cancellation"
+        );
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Cancelled(CancelledAt::Boundary)
+        );
+        let payload = failure
+            .payload
+            .expect("completed work remains in command data");
+        assert!(payload.provider_dispatched, "EDT received work");
+        assert!(payload
+            .steps
+            .iter()
+            .any(|step| step.mode == BuildMode::EdtExport && step.ok));
+        assert!(fs::read_to_string(edt_calls)
+            .expect("EDT calls")
+            .contains("--configuration-files"));
+        let calls = fs::read_to_string(designer_calls).unwrap_or_default();
+        assert!(
+            !calls.contains("/LoadConfigFromFiles"),
+            "cancel before Designer load: {calls}"
+        );
+        let edt_context = SourceSetsService::new(&config).edt_contexts().remove(0);
+        assert!(matches!(
+            crate::change_detection::analyzer::analyze_context(&edt_context, &work, &mut || false)
+                .outcome,
+            Ok(crate::change_detection::analyzer::AnalysisOutcome::NoChanges)
+        ));
     }
 
     #[test]
     fn build_result_stays_json_serializable() {
         let result = crate::domain::build::BuildResult {
+            detection: Default::default(),
             provider: None,
             provider_dispatched: true,
             ok: true,
@@ -3205,6 +4997,7 @@ mod tests {
                     ok: true,
                     message: Some("forced full rebuild".to_owned()),
                     duration_ms: 1,
+                    applied: false,
                 },
                 crate::domain::build::BuildStep {
                     source_set: "ext".to_owned(),
@@ -3212,9 +5005,11 @@ mod tests {
                     ok: false,
                     message: Some("aborted after previous failure".to_owned()),
                     duration_ms: 0,
+                    applied: false,
                 },
             ],
             duration_ms: 42,
+            sessions: None,
         };
 
         let json = serde_json::to_value(result).expect("json");

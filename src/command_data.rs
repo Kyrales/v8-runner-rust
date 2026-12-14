@@ -37,7 +37,9 @@ pub const COMMAND_DATA_INDEX_PATH: &str = "docs/schemas/command-data/index.json"
 pub struct CommandDataForm {
     /// Значение поля `command` в конверте, который несёт эту форму.
     pub command: &'static str,
-    /// Имя файла без расширения; оно же — хвост символа контракта.
+    /// Имя файла без расширения; оно же — хвост символа контракта: `push` закреплён
+    /// правилом `CTR.WIRE.PUSH-DATA`. Исключение — `init`: его форма
+    /// `CTR.WIRE.PROJECT-INIT-DATA` (перечень `FORMS_NAMED_APART` в `tests/arch_rules.rs`).
     pub slug: &'static str,
     /// Порождённая схема.
     pub schema: Value,
@@ -76,24 +78,62 @@ command_data_forms! {
     "clone", "clone" => crate::domain::bootstrap::BootstrapResult;
     "init", "init" => crate::domain::config_init::ConfigInitResult;
     "tools download", "tools-download" => crate::domain::tools_download::ToolsDownloadResult;
+    "tools download", "tools-download-cache-only" => crate::domain::tools_download::PinnedToolsDownloadResult;
     "infobase create", "infobase-create" => crate::domain::init::InitResult;
     "extensions", "extensions" => crate::domain::extensions::ExtensionsResult;
     "extensions", "extensions-inventory" => crate::domain::extensions::ExtensionInventoryResult;
     "push", "push" => crate::domain::build::BuildResult;
+    "sessions list", "sessions-list" => crate::domain::sessions::SessionsListResult;
+    "sessions terminate", "sessions-terminate" => crate::domain::sessions::SessionsTerminateResult;
+    "sessions deny", "sessions-deny" => crate::domain::sessions::SessionsLockResult;
+    "sessions allow", "sessions-allow" => crate::domain::sessions::SessionsLockResult;
+    "apply", "apply" => crate::domain::apply::ApplyResult;
+    "reset", "reset" => crate::domain::reset::ResetResult;
+    "diff", "diff" => crate::domain::diff::DiffResult;
     "upload", "upload" => crate::cli::execute::LoadJsonData<'static>;
     "test", "test" => crate::command_envelope::TestEnvelopeData;
     "pull", "pull" => crate::domain::dump::DumpResult;
+    "pull", "pull-all" => crate::domain::dump::PullAllResult;
+    "pull", "pull-merge-baseline" => crate::use_cases::merge_baseline::MergeBaselineResult;
     "download", "download"
         => crate::domain::infobase_export::ExportConfigurationPackageResult;
+    "download", "download-all" => crate::domain::infobase_export::DownloadAllResult;
+    "infobase.check", "infobase-check" => crate::use_cases::infobase_check::ConnectionChecked;
     "infobase.dump", "infobase-dump"
         => crate::domain::infobase_export::ExportInfobaseSnapshotResult;
     "infobase.restore", "infobase-restore"
         => crate::domain::infobase_export::RestoreInfobaseSnapshotResult;
     "convert", "convert" => crate::domain::convert::ConvertResult;
     "make", "make" => crate::cli::execute::ArtifactsJsonData<'static>;
+    "make", "make-all" => crate::cli::execute::MakeAllJsonData<'static>;
     "check", "check" => crate::domain::syntax::SyntaxCheckResult;
     "launch", "launch" => crate::domain::launch::LaunchResult;
     "publish", "publish" => crate::domain::publish::PublishResult;
+    "platforms", "platforms" => crate::domain::platforms::PlatformsResult;
+    "dbms start", "dbms-start" => crate::domain::dbms::DbmsResult;
+    "dbms status", "dbms-status" => crate::domain::dbms::DbmsResult;
+    "dbms stop", "dbms-stop" => crate::domain::dbms::DbmsResult;
+    "dbms restart", "dbms-restart" => crate::domain::dbms::DbmsResult;
+    "standalone start", "standalone-start" => crate::domain::standalone::StandaloneResult;
+    "standalone status", "standalone-status" => crate::domain::standalone::StandaloneResult;
+    "standalone stop", "standalone-stop" => crate::domain::standalone::StandaloneResult;
+    "standalone restart", "standalone-restart" => crate::domain::standalone::StandaloneResult;
+    "cluster start", "cluster-start" => crate::domain::cluster::ClusterResult;
+    "cluster status", "cluster-status" => crate::domain::cluster::ClusterResult;
+    "cluster stop", "cluster-stop" => crate::domain::cluster::ClusterResult;
+    "cluster restart", "cluster-restart" => crate::domain::cluster::ClusterResult;
+    "web start", "web-start" => crate::domain::web::WebResult;
+    "web status", "web-status" => crate::domain::web::WebResult;
+    "web stop", "web-stop" => crate::domain::web::WebResult;
+    "web restart", "web-restart" => crate::domain::web::WebResult;
+    "debug-server start", "debug-server-start" => crate::domain::debug_server::DebugServerPrepareResult;
+    "debug-server status", "debug-server-status" => crate::domain::debug_server::DebugServerStatusResult;
+    "debug-server stop", "debug-server-stop" => crate::domain::debug_server::DebugServerResult;
+    "agent hold", "agent-hold" => crate::domain::live_agent::AgentHoldResult;
+    "agent release", "agent-release" => crate::domain::live_agent::AgentReleaseResult;
+    "agent stop", "agent-stop" => crate::domain::live_agent::AgentStopResult;
+    "agent status", "agent-status" => crate::domain::live_agent::AgentStatusResult;
+    "status", "status" => crate::domain::status::StatusResult;
     "*", "refusal" => crate::cli::output::RefusalData;
     "*", "mcp-refusal" => crate::mcp::service::McpRefusalData;
 }
@@ -397,7 +437,7 @@ mod tests {
             let actual = std::fs::read_to_string(&path)
                 .unwrap_or_else(|_| panic!("artifact {path} is present"));
             assert_eq!(
-                actual.replace("\r\n", "\n"),
+                actual,
                 schema_json_pretty(&form.schema),
                 "{path} is stale; rerun UPDATE_COMMAND_DATA_SCHEMAS=1 cargo test generated_command_data_schemas_are_current"
             );
@@ -405,7 +445,7 @@ mod tests {
 
         let index = std::fs::read_to_string(COMMAND_DATA_INDEX_PATH).expect("index artifact");
         assert_eq!(
-            index.replace("\r\n", "\n"),
+            index,
             schema_json_pretty(&command_data_index()),
             "{COMMAND_DATA_INDEX_PATH} is stale; rerun UPDATE_COMMAND_DATA_SCHEMAS=1 cargo test generated_command_data_schemas_are_current"
         );

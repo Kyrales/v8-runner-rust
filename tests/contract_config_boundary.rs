@@ -56,7 +56,9 @@ fn write_project(dir: &Path, yaml_tail: &str) -> Project {
 /// Каждое сочетание ниже — ошибка конфига, и ни одно из них не доходит до платформы.
 #[test]
 fn an_unsupported_combination_is_refused_before_any_utility_runs() {
-    let ib = "File=/tmp/ib";
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    let ib = &format!("File={tmp}/ib");
     let cases: [(&str, String); 4] = [
         (
             "dbms on a file infobase",
@@ -81,7 +83,7 @@ fn an_unsupported_combination_is_refused_before_any_utility_runs() {
         let project = write_project(dir.path(), &yaml);
         for command in [
             vec!["push"],
-            vec!["pull", "--mode", "full"],
+            vec!["pull", "--force"],
             vec!["infobase", "create"],
         ] {
             let output = v8_runner_command()

@@ -9,22 +9,24 @@ use crate::config::model::{
 };
 use crate::domain::build::{BuildMode, BuildStep};
 use crate::domain::capability::{Operation, Provider};
+use crate::domain::progress::ProgressPhase;
 use crate::domain::source_set::SourceSetContext;
 use crate::platform::designer::DesignerDsl;
 use crate::platform::edt::EdtDsl;
 use crate::platform::edt_session::{EdtSessionHostOptions, EdtSessionManager};
-use crate::platform::ibcmd::{DynamicUpdateMode, IbcmdConnection, IbcmdDsl};
 use crate::platform::locator::UtilityType;
 use crate::platform::process::ProcessRunner;
 use crate::platform::result::PlatformCommandResult;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::edt_project;
 use crate::support::error::AppError;
-use crate::support::temp::platform_logs_dir;
+use crate::support::temp::{platform_logs_dir, tool_extension_export_dir};
+use crate::use_cases::apply::act::Applier;
 use crate::use_cases::build_progress::{log_timeline_stage, TimelineStageStatus};
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
-use crate::use_cases::ibcmd_diagnostics::format_ibcmd_failure_details;
-use crate::use_cases::interruption;
+use crate::use_cases::dump_config::helpers::build_ibcmd_dsl;
+use crate::use_cases::interruption::{self, append_warnings, collecting_deferrals, Deferrals};
+use crate::use_cases::request::ApplyPolicy;
 
 #[derive(Debug)]
 pub(crate) struct ToolExtensionFailure {
@@ -48,32 +50,46 @@ pub(crate) fn client_mcp_edt_source_path(config: &AppConfig) -> Option<PathBuf> 
     (source.format.unwrap_or(config.format) == SourceFormat::Edt).then(|| source.path.clone())
 }
 
+/// `provider` — исполнитель, выбранный для `push` этой команды: расширение ставит тот же, кто
+/// грузит наборы (у полной отправки файловой базы без ключа это может быть `ibcmd`, #559).
 pub(crate) fn prepare_client_mcp_extension(
     context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     full_rebuild: bool,
     dry_run: bool,
+    apply: ApplyPolicy,
 ) -> Result<Option<BuildStep>, ToolExtensionFailure> {
     let Some(extension) = client_mcp_extension(config) else {
         return Ok(None);
     };
-    prepare_extension(context, config, extension, full_rebuild, dry_run)
-        .map(Some)
-        .map_err(|error| {
-            let message = error.to_string();
-            ToolExtensionFailure {
-                step: failed_build_step(extension, message),
-                error,
-            }
-        })
+    prepare_extension(
+        context,
+        config,
+        provider,
+        extension,
+        full_rebuild,
+        dry_run,
+        apply,
+    )
+    .map(Some)
+    .map_err(|error| {
+        let message = error.to_string();
+        ToolExtensionFailure {
+            step: failed_build_step(extension, message),
+            error,
+        }
+    })
 }
 
 fn prepare_extension(
     context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     full_rebuild: bool,
     dry_run: bool,
+    apply: ApplyPolicy,
 ) -> Result<BuildStep, AppError> {
     let started = Instant::now();
 
@@ -85,27 +101,56 @@ fn prepare_extension(
     // Превью отвечает раньше подготовки: она запускает платформу против базы, фиксирует
     // состояние обнаружения изменений, а при исходниках EDT ещё и сносит каталог экспорта.
     if dry_run {
-        return preview_extension(config, extension, &mut utilities, full_rebuild, started);
+        return preview_extension(
+            context,
+            config,
+            provider,
+            extension,
+            &mut utilities,
+            full_rebuild,
+            started,
+        );
     }
-    match &extension.input {
+    // Отмены, которые критические команды отложили, ответ называет, чем бы подготовка ни
+    // кончилась: удача — в сообщении шага, отказ — в начале своего текста.
+    let (mut step, warnings) = collecting_deferrals(|deferrals| match &extension.input {
         ToolExtensionInput::Source(source) => prepare_source_extension(
             context,
             config,
+            provider,
             extension,
             source,
             &mut utilities,
             started,
             full_rebuild,
+            apply,
+            deferrals,
         ),
-        ToolExtensionInput::Artifact(artifact) => {
-            prepare_artifact_extension(context, config, extension, &artifact.path, &mut utilities)?;
-            Ok(successful_build_step(
+        ToolExtensionInput::Artifact(artifact) => prepare_artifact_extension(
+            context,
+            config,
+            extension,
+            &artifact.path,
+            &mut utilities,
+            apply,
+            deferrals,
+        )
+        .map(|()| {
+            successful_build_step(
                 extension,
-                format!("prepared extension '{}' from .cfe artifact", extension.name),
+                prepared(extension, "from .cfe artifact", apply),
                 started.elapsed().as_millis() as u64,
-            ))
-        }
+                apply == ApplyPolicy::Apply,
+            )
+        }),
+    })?;
+    if !warnings.is_empty() {
+        step.message = Some(append_warnings(
+            step.message.take().unwrap_or_default(),
+            &warnings,
+        ));
     }
+    Ok(step)
 }
 
 /// Превью подготовки расширения: тот же поиск утилиты и тот же разбор изменений, но ни
@@ -113,13 +158,15 @@ fn prepare_extension(
 /// требует, чтобы отсутствие платформы отказывало и превью, а не одобряло план, который
 /// боевой прогон выполнить не сможет.
 fn preview_extension(
+    context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     utilities: &mut PlatformUtilities,
     full_rebuild: bool,
     started: Instant,
 ) -> Result<BuildStep, AppError> {
-    let tools = locate_extension_tools(config, extension, utilities)?;
+    let tools = locate_extension_tools(config, provider, extension, utilities)?;
     // Словарь тот же, что у соседнего шага набора исходников: в одном ответе шаги не
     // должны говорить о запланированном разными словами.
     let planned = |what: String| {
@@ -130,6 +177,7 @@ fn preview_extension(
                 extension.name
             ),
             started.elapsed().as_millis() as u64,
+            false,
         ))
     };
 
@@ -145,7 +193,15 @@ fn preview_extension(
             // Разбор изменений — чтение: снимок загружается, каталог обходится, ничего не
             // создаётся. Поэтому превью называет режим, который был бы применён, а не
             // отделывается общими словами. Так же поступает превью обычного набора.
-            match analyzer::analyze_context(&source_context, &config.work_path).outcome {
+            match analyzer::analyze_context(&source_context, &config.work_path, &mut || {
+                crate::use_cases::interruption::pending_interruption_error(
+                    context,
+                    "during source analysis",
+                )
+                .is_some()
+            })
+            .outcome
+            {
                 Ok(AnalysisOutcome::NoChanges) => Ok(skipped_build_step(
                     extension,
                     "no changes".to_owned(),
@@ -153,6 +209,17 @@ fn preview_extension(
                 )),
                 Ok(AnalysisOutcome::Fallback | AnalysisOutcome::Changes { .. }) => {
                     planned("from sources".to_owned())
+                }
+                Err(analyzer::ChangeDetectionError::Interrupted) => {
+                    Err(interruption::pending_interruption_error(
+                        context,
+                        "during tool-extension source analysis",
+                    )
+                    .unwrap_or_else(|| {
+                        AppError::Runtime(
+                            "source analysis interrupted without a command cancellation".to_owned(),
+                        )
+                    }))
                 }
                 Err(_error) if storage_needs_recovery(&source_context, &config.work_path) => {
                     planned("from sources after recovering its change-detection state".to_owned())
@@ -167,6 +234,7 @@ fn preview_extension(
 /// же порядке: при исходниках EDT сначала ищется EDT CLI, потом исполнитель сборки.
 fn locate_extension_tools(
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     utilities: &mut PlatformUtilities,
 ) -> Result<String, AppError> {
@@ -190,7 +258,7 @@ fn locate_extension_tools(
             named.push(format!("EDT CLI `{}`", binary.display()));
         }
     }
-    match config.selected_provider(Operation::Build) {
+    match provider {
         other @ (Provider::Agent | Provider::IbcmdRs | Provider::Webinst) => {
             return Err(crate::use_cases::unimplemented_provider(
                 Operation::Build,
@@ -215,36 +283,73 @@ fn locate_extension_tools(
     Ok(named.join(" и "))
 }
 
+// Принятый waiver: девятый аргумент — признак применения (`push --no-apply`); подготовка
+// расширения передаёт по цепочке те же параметры, что шаг набора в `build_project.rs`.
+#[allow(clippy::too_many_arguments)]
 fn prepare_source_extension(
     context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     source: &ToolExtensionSourceConfig,
     utilities: &mut PlatformUtilities,
     started: Instant,
     full_rebuild: bool,
+    apply: ApplyPolicy,
+    deferrals: &mut Deferrals,
 ) -> Result<BuildStep, AppError> {
     let source_context = tool_extension_source_context(config, extension, source)?;
-    if full_rebuild {
-        prepare_source_extension_full(context, config, extension, source, utilities)?;
-        commit_tool_extension_full_rescan(&source_context, &config.work_path, true)?;
-        return Ok(successful_build_step(
+    // Без применения память исходников расширения не фиксируется: следующая отправка
+    // загрузит и применит его снова, а `apply` применит его сам. Иначе отправка без
+    // изменений оставила бы его непринятым — записи поколения у расширения-инструмента нет.
+    let loaded = |commit: &dyn Fn() -> Result<(), AppError>| {
+        if apply == ApplyPolicy::Apply {
+            commit()?;
+        }
+        Ok(successful_build_step(
             extension,
-            format!("prepared extension '{}' from sources", extension.name),
+            prepared(extension, "from sources", apply),
             started.elapsed().as_millis() as u64,
-        ));
+            apply == ApplyPolicy::Apply,
+        ))
+    };
+    if full_rebuild {
+        prepare_source_extension_full(
+            context, config, provider, extension, source, utilities, apply, deferrals,
+        )?;
+        return loaded(&|| {
+            commit_tool_extension_full_rescan(&source_context, &config.work_path, true)
+        });
     }
 
-    let outcome = match analyzer::analyze_context(&source_context, &config.work_path).outcome {
+    let outcome = match analyzer::analyze_context(&source_context, &config.work_path, &mut || {
+        crate::use_cases::interruption::pending_interruption_error(
+            context,
+            "during source analysis",
+        )
+        .is_some()
+    })
+    .outcome
+    {
         Ok(outcome) => outcome,
+        Err(analyzer::ChangeDetectionError::Interrupted) => {
+            return Err(interruption::pending_interruption_error(
+                context,
+                "during tool-extension source analysis",
+            )
+            .unwrap_or_else(|| {
+                AppError::Runtime(
+                    "source analysis interrupted without a command cancellation".to_owned(),
+                )
+            }))
+        }
         Err(_error) if storage_needs_recovery(&source_context, &config.work_path) => {
-            prepare_source_extension_full(context, config, extension, source, utilities)?;
-            commit_tool_extension_full_rescan(&source_context, &config.work_path, true)?;
-            return Ok(successful_build_step(
-                extension,
-                format!("prepared extension '{}' from sources", extension.name),
-                started.elapsed().as_millis() as u64,
-            ));
+            prepare_source_extension_full(
+                context, config, provider, extension, source, utilities, apply, deferrals,
+            )?;
+            return loaded(&|| {
+                commit_tool_extension_full_rescan(&source_context, &config.work_path, true)
+            });
         }
         Err(error) => return Err(AppError::Runtime(error.to_string())),
     };
@@ -256,42 +361,51 @@ fn prepare_source_extension(
             started.elapsed().as_millis() as u64,
         )),
         AnalysisOutcome::Fallback => {
-            prepare_source_extension_full(context, config, extension, source, utilities)?;
-            commit_tool_extension_full_rescan(&source_context, &config.work_path, false)?;
-            Ok(successful_build_step(
-                extension,
-                format!("prepared extension '{}' from sources", extension.name),
-                started.elapsed().as_millis() as u64,
-            ))
+            prepare_source_extension_full(
+                context, config, provider, extension, source, utilities, apply, deferrals,
+            )?;
+            loaded(&|| commit_tool_extension_full_rescan(&source_context, &config.work_path, false))
         }
         AnalysisOutcome::Changes { prepared, .. } => {
-            prepare_source_extension_full(context, config, extension, source, utilities)?;
-            analyzer::commit_success(&source_context, &config.work_path, &prepared)
-                .map_err(|error| AppError::Runtime(error.to_string()))?;
-            Ok(successful_build_step(
-                extension,
-                format!("prepared extension '{}' from sources", extension.name),
-                started.elapsed().as_millis() as u64,
-            ))
+            prepare_source_extension_full(
+                context, config, provider, extension, source, utilities, apply, deferrals,
+            )?;
+            loaded(&|| {
+                analyzer::commit_success(&source_context, &config.work_path, &prepared)
+                    .map_err(|error| AppError::Runtime(error.to_string()))
+            })
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_source_extension_full(
     context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     source: &ToolExtensionSourceConfig,
     utilities: &mut PlatformUtilities,
+    apply: ApplyPolicy,
+    deferrals: &mut Deferrals,
 ) -> Result<(), AppError> {
     match source.format.unwrap_or(config.format) {
-        SourceFormat::Designer => {
-            prepare_designer_source_extension(context, config, extension, &source.path, utilities)
-        }
+        SourceFormat::Designer => prepare_designer_source_extension(
+            context,
+            config,
+            provider,
+            extension,
+            &source.path,
+            utilities,
+            apply,
+            deferrals,
+        ),
         SourceFormat::Edt => {
             let exported =
                 export_edt_source_extension(context, config, extension, &source.path, utilities)?;
-            prepare_designer_source_extension(context, config, extension, &exported, utilities)
+            prepare_designer_source_extension(
+                context, config, provider, extension, &exported, utilities, apply, deferrals,
+            )
         }
     }
 }
@@ -301,33 +415,23 @@ fn tool_extension_source_context(
     extension: &ToolExtensionConfig,
     source: &ToolExtensionSourceConfig,
 ) -> Result<SourceSetContext, AppError> {
-    let base_path = absolutize_path(&config.base_path)?;
-    let source_path = if source.path.is_absolute() {
-        source.path.clone()
-    } else {
-        base_path.join(&source.path)
-    };
-    Ok(SourceSetContext::new(
-        format!("tool:{}", extension.name),
-        source_path,
-        format!("tool-{}-source", extension.name),
-    ))
+    let base_path =
+        crate::support::path::absolute_from_current_dir(&config.base_path).map_err(|error| {
+            AppError::Runtime(format!("failed to resolve current directory: {error}"))
+        })?;
+    Ok(
+        crate::change_detection::source_sets::SourceSetsService::new(config)
+            .tool_extension_context(
+                &extension.name,
+                crate::support::path::resolve_from(&base_path, &source.path),
+            ),
+    )
 }
 
-fn absolutize_path(path: &Path) -> Result<PathBuf, AppError> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-
-    std::env::current_dir()
-        .map(|current_dir| current_dir.join(path))
-        .map_err(|error| AppError::Runtime(format!("failed to resolve current directory: {error}")))
-}
-
-fn log_tool_extension_stage(extension: &ToolExtensionConfig, stage: &str, detail: &str) {
+fn log_tool_extension_stage(extension: &ToolExtensionConfig, phase: ProgressPhase, detail: &str) {
     log_timeline_stage(
         &format!("tool:{}", extension.name),
-        stage,
+        phase,
         detail,
         TimelineStageStatus::Running,
     );
@@ -345,7 +449,9 @@ fn commit_tool_extension_full_rescan(
     match analyzer::rescan_and_commit_full(context, work_path) {
         Ok(()) => Ok(()),
         Err(_error) if recover_storage && storage_needs_recovery(context, work_path) => {
-            let storage_path = context.storage_path(work_path);
+            let Some(storage_path) = context.storage_path(work_path) else {
+                return Ok(());
+            };
             remove_storage_path(&storage_path).map_err(|remove_error| {
                 AppError::Runtime(format!(
                     "failed to remove corrupt storage '{}': {remove_error}",
@@ -360,7 +466,9 @@ fn commit_tool_extension_full_rescan(
 }
 
 fn storage_needs_recovery(context: &SourceSetContext, work_path: &Path) -> bool {
-    HashStorage::new(context.storage_path(work_path)).needs_recovery()
+    context
+        .storage_path(work_path)
+        .is_some_and(|path| HashStorage::new(path).needs_recovery())
 }
 
 fn remove_storage_path(path: &Path) -> std::io::Result<()> {
@@ -376,14 +484,18 @@ fn remove_storage_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_designer_source_extension(
     context: &ExecutionContext,
     config: &AppConfig,
+    provider: Provider,
     extension: &ToolExtensionConfig,
     source_path: &Path,
     utilities: &mut PlatformUtilities,
+    apply: ApplyPolicy,
+    deferrals: &mut Deferrals,
 ) -> Result<(), AppError> {
-    match config.selected_provider(Operation::Build) {
+    match provider {
         other @ (Provider::Agent | Provider::IbcmdRs | Provider::Webinst) => Err(
             crate::use_cases::unimplemented_provider(Operation::Build, other),
         ),
@@ -402,36 +514,27 @@ fn prepare_designer_source_extension(
             )?;
             log_tool_extension_stage(
                 extension,
-                "load",
+                ProgressPhase::Load,
                 &extension_stage_detail("Конфигуратор", "Загрузка", extension),
             );
             let load = dsl
                 .load_config_from_files_full(source_path, Some(&extension.name))
                 .map_err(AppError::from)?;
-            ensure_tool_extension_success("load", extension, &load)?;
-
-            if let Some(error) =
-                interruption_before_safe_point(context, extension, "tool extension update_db_cfg")
-            {
-                return Err(error);
+            ensure_written("load", extension, &load, deferrals)?;
+            if apply == ApplyPolicy::Defer {
+                return Ok(());
             }
-            let dsl = build_designer_dsl(
+            apply_extension(
                 context,
                 config,
-                &binary,
-                utilities.runner_for(UtilityType::V8),
+                Applier::Designer {
+                    binary: &binary,
+                    runner: utilities.runner_for(UtilityType::V8),
+                    log_file: designer_log_file(config, extension, "update")?,
+                },
                 extension,
-                "update",
-            )?;
-            log_tool_extension_stage(
-                extension,
-                "update",
-                &extension_stage_detail("Конфигуратор", "Применение", extension),
-            );
-            let update = dsl
-                .update_db_cfg(Some(&extension.name))
-                .map_err(AppError::from)?;
-            ensure_tool_extension_success("update_db_cfg", extension, &update)
+                deferrals,
+            )
         }
         Provider::Ibcmd => {
             let binary = utilities
@@ -443,39 +546,55 @@ fn prepare_designer_source_extension(
                 config,
                 &binary,
                 utilities.runner_for(UtilityType::Ibcmd),
+                InterruptionSafetyClass::CriticalNonAbortable,
             )?;
             log_tool_extension_stage(
                 extension,
-                "ibcmd_import",
+                ProgressPhase::Load,
                 &extension_stage_detail("ibcmd", "Загрузка", extension),
             );
             let import = dsl
                 .config_import_full(source_path, Some(&extension.name))
                 .map_err(AppError::from)?;
-            ensure_tool_extension_success("ibcmd_import", extension, &import)?;
-
-            if let Some(error) =
-                interruption_before_safe_point(context, extension, "tool extension ibcmd apply")
-            {
-                return Err(error);
+            ensure_written("ibcmd_import", extension, &import, deferrals)?;
+            if apply == ApplyPolicy::Defer {
+                return Ok(());
             }
-            let dsl = build_ibcmd_dsl(
+            apply_extension(
                 context,
                 config,
-                &binary,
-                utilities.runner_for(UtilityType::Ibcmd),
-            )?;
-            log_tool_extension_stage(
+                Applier::Ibcmd {
+                    binary: &binary,
+                    runner: utilities.runner_for(UtilityType::Ibcmd),
+                },
                 extension,
-                "ibcmd_apply",
-                &extension_stage_detail("ibcmd", "Применение", extension),
-            );
-            let apply = dsl
-                .config_apply(Some(&extension.name), DynamicUpdateMode::Auto)
-                .map_err(AppError::from)?;
-            ensure_tool_extension_success("ibcmd_apply", extension, &apply)
+                deferrals,
+            )
         }
     }
+}
+
+/// Применение расширения-инструмента — тем же владельцем акта, что у наборов.
+pub(crate) fn apply_extension(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    applier: Applier<'_>,
+    extension: &ToolExtensionConfig,
+    deferrals: &mut Deferrals,
+) -> Result<(), AppError> {
+    let timeline = format!("tool:{}", extension.name);
+    crate::use_cases::apply::act::apply(
+        context,
+        config,
+        applier,
+        &crate::use_cases::apply::act::Subject {
+            kind: crate::use_cases::apply::act::SubjectKind::ToolExtension,
+            name: &extension.name,
+            extension: Some(&extension.name),
+            timeline: &timeline,
+        },
+        deferrals,
+    )
 }
 
 fn prepare_artifact_extension(
@@ -484,6 +603,8 @@ fn prepare_artifact_extension(
     extension: &ToolExtensionConfig,
     artifact_path: &Path,
     utilities: &mut PlatformUtilities,
+    apply: ApplyPolicy,
+    deferrals: &mut Deferrals,
 ) -> Result<(), AppError> {
     let binary = utilities
         .locate(UtilityType::V8)
@@ -499,31 +620,27 @@ fn prepare_artifact_extension(
     )?;
     log_tool_extension_stage(
         extension,
-        "load_artifact",
+        ProgressPhase::Load,
         &extension_stage_detail("Конфигуратор", "Загрузка .cfe", extension),
     );
     let load = dsl
         .load_cfg(artifact_path, Some(&extension.name))
         .map_err(AppError::from)?;
-    ensure_tool_extension_success("load_cfg", extension, &load)?;
-
-    if let Some(error) =
-        interruption_before_safe_point(context, extension, "tool extension update_db_cfg")
-    {
-        return Err(error);
+    ensure_written("load_cfg", extension, &load, deferrals)?;
+    if apply == ApplyPolicy::Defer {
+        return Ok(());
     }
-    let dsl = build_designer_dsl(
+    apply_extension(
         context,
         config,
-        &binary,
-        utilities.runner_for(UtilityType::V8),
+        Applier::Designer {
+            binary: &binary,
+            runner: utilities.runner_for(UtilityType::V8),
+            log_file: designer_log_file(config, extension, "update-artifact")?,
+        },
         extension,
-        "update-artifact",
-    )?;
-    let update = dsl
-        .update_db_cfg(Some(&extension.name))
-        .map_err(AppError::from)?;
-    ensure_tool_extension_success("update_db_cfg", extension, &update)
+        deferrals,
+    )
 }
 
 fn export_edt_source_extension(
@@ -538,11 +655,7 @@ fn export_edt_source_extension(
     {
         return Err(error);
     }
-    let target = config
-        .work_path
-        .join("designer")
-        .join("tool-extensions")
-        .join(&extension.name);
+    let target = tool_extension_export_dir(&config.work_path, &extension.name);
     recreate_directory(&target).map_err(|error| {
         AppError::Runtime(format!(
             "failed to prepare tool extension export directory '{}': {error}",
@@ -558,7 +671,7 @@ fn export_edt_source_extension(
     let project_name = resolve_edt_project_name(extension, source_path)?;
     log_tool_extension_stage(
         extension,
-        "edt_export",
+        ProgressPhase::Convert,
         &extension_stage_detail("EDT", "Экспорт", extension),
     );
     let result = dsl
@@ -594,10 +707,7 @@ fn build_designer_dsl<'a>(
     extension: &ToolExtensionConfig,
     action: &str,
 ) -> Result<DesignerDsl<'a>, AppError> {
-    let log_dir = platform_logs_dir(&config.work_path).map_err(|error| {
-        AppError::Runtime(format!("failed to create platform logs dir: {error}"))
-    })?;
-    let log_file = log_dir.join(format!("build-tool-{}-{action}.log", extension.name));
+    let log_file = designer_log_file(config, extension, action)?;
 
     Ok(DesignerDsl::new(
         binary.to_path_buf(),
@@ -608,20 +718,16 @@ fn build_designer_dsl<'a>(
     ))
 }
 
-fn build_ibcmd_dsl<'a>(
-    context: &ExecutionContext,
+/// Журнал Конфигуратора у расширения-инструмента: `build-tool-<имя>-<действие>.log`.
+fn designer_log_file(
     config: &AppConfig,
-    binary: &Path,
-    runner: &'a dyn ProcessRunner,
-) -> Result<IbcmdDsl<'a>, AppError> {
-    let connection = IbcmdConnection::from_infobase(&config.infobase).map_err(AppError::from)?;
-
-    Ok(IbcmdDsl::new(
-        binary.to_path_buf(),
-        connection,
-        runner,
-        context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None),
-    ))
+    extension: &ToolExtensionConfig,
+    action: &str,
+) -> Result<PathBuf, AppError> {
+    crate::use_cases::generation_reader::designer_log_file(
+        config,
+        &format!("build-tool-{}-{action}", extension.name),
+    )
 }
 
 fn build_edt_dsl<'a>(
@@ -699,25 +805,29 @@ fn write_edt_export_log(
     Ok(log_path)
 }
 
+/// Итог критической команды: отмену, которую она отложила, учёт получает раньше проверки
+/// итога, так что её не теряет и отказ.
+fn ensure_written(
+    action: &str,
+    extension: &ToolExtensionConfig,
+    result: &PlatformCommandResult,
+    deferrals: &mut Deferrals,
+) -> Result<(), AppError> {
+    deferrals.note_result(action, result);
+    ensure_tool_extension_success(action, extension, result)
+}
+
 fn ensure_tool_extension_success(
     action: &str,
     extension: &ToolExtensionConfig,
     result: &PlatformCommandResult,
 ) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
-        return Ok(());
-    }
-
-    Err(AppError::Platform(format_ibcmd_failure_details(
+    crate::use_cases::ibcmd_diagnostics::ensure_succeeded(
         action,
         "tool extension",
         &extension.name,
-        result.process.exit_code,
-        &result.process.stdout,
-        &result.process.stderr,
-        result.platform_log.as_deref(),
-        result.platform_log_path.as_deref(),
-    )))
+        result,
+    )
 }
 
 fn interruption_before_safe_point(
@@ -731,15 +841,29 @@ fn interruption_before_safe_point(
     )
 }
 
+/// Сообщение удачного шага: подготовлено и применено или только загружено.
+fn prepared(extension: &ToolExtensionConfig, from: &str, apply: ApplyPolicy) -> String {
+    if apply == ApplyPolicy::Apply {
+        format!("prepared extension '{}' {from}", extension.name)
+    } else {
+        format!(
+            "loaded extension '{}' {from} without apply: the next push loads it again, and apply applies it",
+            extension.name
+        )
+    }
+}
+
 fn successful_build_step(
     extension: &ToolExtensionConfig,
     message: String,
     duration_ms: u64,
+    applied: bool,
 ) -> BuildStep {
     BuildStep {
         source_set: format!("tool:{}", extension.name),
         mode: BuildMode::Full,
         ok: true,
+        applied,
         message: Some(message),
         duration_ms,
     }
@@ -754,6 +878,7 @@ fn skipped_build_step(
         source_set: format!("tool:{}", extension.name),
         mode: BuildMode::Skipped,
         ok: true,
+        applied: false,
         message: Some(message),
         duration_ms,
     }
@@ -764,6 +889,7 @@ fn failed_build_step(extension: &ToolExtensionConfig, message: String) -> BuildS
         source_set: format!("tool:{}", extension.name),
         mode: BuildMode::Full,
         ok: false,
+        applied: false,
         message: Some(message),
         duration_ms: 0,
     }

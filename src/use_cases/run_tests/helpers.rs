@@ -3,22 +3,24 @@ use std::time::{Duration, Instant};
 use crate::config::model::AppConfig;
 use crate::domain::artifact::ArtifactSet;
 use crate::domain::execution::{
-    ExecutionInterruptionDetails, ExecutionInterruptionPhase, ExecutionOutcome, ExecutionStatus,
+    ExecutionError, ExecutionInterruptionPhase, ExecutionOutcome, ExecutionStatus,
     ExecutionStepKind, ExecutionStepStatus, StepResult,
 };
-use crate::domain::runner::{LaunchClientModeRequest, LaunchOptions, RunnerKind};
+use crate::domain::runner::{
+    launch_key_alias_matches, LaunchClientModeRequest, LaunchOptions, RunnerKind,
+};
 use crate::domain::test::{
     test_execution_error, TestErrorKind, TestOutputMode, TestReport, TestRunResult, TestTarget,
 };
-use crate::platform::enterprise::{EnterpriseDsl, EnterpriseError};
+use crate::platform::enterprise::{ClientAddress, EnterpriseDsl, EnterpriseError};
 use crate::platform::locator::UtilityType;
-use crate::platform::process::{ProcessError, ProcessInterruptionReason};
+use crate::platform::process::ProcessError;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
 use crate::support::path::is_safe_path_segment;
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
 use crate::use_cases::interruption::{
-    interruption_record, process_interruption_details, SafePoint, SafePointCancel,
+    cancelled_outcome, timed_out_record, SafePoint, SafePointCancel,
 };
 use crate::use_cases::launch_keys::vanessa_enterprise_launch_keys;
 use crate::use_cases::request::{TestRequest as TestArgs, TestScopeRequest as TestScope};
@@ -98,9 +100,9 @@ pub(super) fn interrupted_test_failure(
     started: Instant,
 ) -> Option<super::TestExecutionFailure> {
     let cancel = SafePointCancel::noticed(context, SafePoint::Command)?;
-    let outcome = ExecutionOutcome::new(cancel.status())
-        .with_diagnostics(vec![cancel.message().to_owned()])
-        .with_interruptions(vec![cancel.record()]);
+    let outcome = cancel
+        .outcome()
+        .with_diagnostics(vec![cancel.message().to_owned()]);
     let result = make_test_result(
         target.clone(),
         mode.clone(),
@@ -126,13 +128,8 @@ pub(super) fn build_prerequisite_failure(
     match error.cancellation() {
         Some(at) => (
             step,
-            ExecutionOutcome::new(ExecutionStatus::Cancelled)
-                .with_diagnostics(vec![summary.to_owned()])
-                .with_interruptions(vec![interruption_record(
-                    at,
-                    ExecutionInterruptionPhase::ProviderCommand,
-                    summary,
-                )]),
+            cancelled_outcome(at, ExecutionInterruptionPhase::ProviderCommand, summary)
+                .with_diagnostics(vec![summary.to_owned()]),
         ),
         None => (
             step.with_errors(vec![test_execution_error(
@@ -188,14 +185,14 @@ pub(super) fn validate_target(
     runner_kind: &RunnerKind,
     scope: &TestScope,
 ) -> Result<TestTarget, AppError> {
+    if *runner_kind == RunnerKind::Vanessa && !matches!(scope, TestScope::All) {
+        return Err(AppError::Validation(
+            "Vanessa Automation supports only 'test va' without module scope".to_owned(),
+        ));
+    }
     match scope {
         TestScope::All => Ok(TestTarget::All),
         TestScope::Module { name } => {
-            if *runner_kind == RunnerKind::Vanessa {
-                return Err(AppError::Validation(
-                    "Vanessa Automation supports only 'test va' without module scope".to_owned(),
-                ));
-            }
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
                 return Err(AppError::Validation(
@@ -206,7 +203,43 @@ pub(super) fn validate_target(
                 name: trimmed.to_owned(),
             })
         }
+        TestScope::Procedure { module, name } => {
+            let (module, name) = (module.trim(), name.trim());
+            if !valid_test_identity_component(module) || !valid_test_identity_component(name) {
+                return Err(AppError::Validation(
+                    "test procedure requires separate native module and procedure names".to_owned(),
+                ));
+            }
+            Ok(TestTarget::Procedure {
+                module: module.to_owned(),
+                name: name.to_owned(),
+            })
+        }
+        TestScope::Rerun { tests } => {
+            if tests.is_empty() {
+                return Err(AppError::Validation(
+                    "test rerun requires at least one --test".into(),
+                ));
+            }
+            let mut names = Vec::with_capacity(tests.len());
+            for test in tests {
+                let parts: Vec<_> = test.split('.').map(str::trim).collect();
+                if !(2..=3).contains(&parts.len())
+                    || !parts.iter().copied().all(valid_test_identity_component)
+                {
+                    return Err(AppError::Validation(
+                        "each --test must have native MODULE.PROCEDURE[.CONTEXT] form".to_owned(),
+                    ));
+                }
+                names.push(parts.join("."));
+            }
+            Ok(TestTarget::Rerun { tests: names })
+        }
     }
+}
+
+fn valid_test_identity_component(name: &str) -> bool {
+    !name.is_empty() && !name.contains('.') && !name.chars().any(char::is_control)
 }
 
 pub(super) fn prepare_runner_artifacts(
@@ -214,6 +247,7 @@ pub(super) fn prepare_runner_artifacts(
     args: &TestArgs,
     target: &TestTarget,
     artifacts: &mut RunArtifacts,
+    extension: Option<&str>,
 ) -> Result<PreparedRun, AppError> {
     match args.execution.profile.kind {
         RunnerKind::YaXUnit => {
@@ -221,7 +255,7 @@ pub(super) fn prepare_runner_artifacts(
                 path = %artifacts.config_json.display(),
                 "writing YaXUnit configuration"
             );
-            let config_payload = build_yaxunit_config(target, artifacts);
+            let config_payload = build_yaxunit_config(target, artifacts, extension);
             super::write_json_file(&artifacts.config_json, &config_payload).map_err(|error| {
                 AppError::Runtime(format!("failed to write YaXUnit config: {error}"))
             })?;
@@ -234,6 +268,72 @@ pub(super) fn prepare_runner_artifacts(
     }
 }
 
+pub(super) fn validate_prepared_debug(
+    config: &AppConfig,
+    launch: &LaunchOptions,
+    client_mode: LaunchClientModeRequest,
+) -> Result<(), AppError> {
+    if client_mode == LaunchClientModeRequest::Designer {
+        return Err(AppError::Validation(
+            "a scoped YAxUnit run requires a 1C:Enterprise client".to_owned(),
+        ));
+    }
+    super::super::launch_app::refuse_a_second_debugger(config, launch)
+}
+
+/// The scoped test client must get the same address and runner payload selected by the runner.
+pub(super) fn validate_scoped_launch_keys(
+    config: &AppConfig,
+    launch: &LaunchOptions,
+) -> Result<(), AppError> {
+    let conflicting = |key: &String| {
+        [
+            "c",
+            "execute",
+            "out",
+            "f",
+            "s",
+            "ws",
+            "ibconnectionstring",
+            "ibname",
+            "debug",
+            "debuggerurl",
+        ]
+        .iter()
+        .any(|name| launch_key_alias_matches(key, name))
+    };
+    if config.target_kind() != crate::domain::capability::TargetKind::File {
+        return Err(AppError::Validation(
+            "a scoped YAxUnit run requires a file infobase; the runner cannot confirm that a server's build and client addresses identify the same infobase"
+                .to_owned(),
+        ));
+    }
+    if !config.v8_connection().has_single_file_launch_target() {
+        return Err(AppError::Validation(
+            "a scoped YAxUnit run requires one native infobase address in its selected profile"
+                .to_owned(),
+        ));
+    }
+    if launch.raw_args.iter().any(conflicting)
+        || config
+            .tools
+            .enterprise
+            .additional_launch_keys
+            .iter()
+            .any(conflicting)
+    {
+        return Err(AppError::Validation(
+            "a scoped YAxUnit run owns its infobase address, debugger, /C, /Execute and /Out"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "адрес клиента выбран до сборки и приходит готовым; группировать параметры прогона ради счёта — отдельная правка"
+)]
 pub(super) fn build_enterprise_dsl<'a>(
     context: &ExecutionContext,
     config: &AppConfig,
@@ -242,6 +342,7 @@ pub(super) fn build_enterprise_dsl<'a>(
     launch: &LaunchOptions,
     runner: &'a dyn crate::platform::process::ProcessRunner,
     client_mode: LaunchClientModeRequest,
+    address: ClientAddress,
     timeout_override_ms: Option<u64>,
 ) -> Result<EnterpriseDsl<'a>, AppError> {
     let mut utilities = PlatformUtilities::from_config(config);
@@ -251,14 +352,11 @@ pub(super) fn build_enterprise_dsl<'a>(
         LaunchClientModeRequest::Thick | LaunchClientModeRequest::Ordinary => UtilityType::V8,
     };
     let location = utilities.locate(utility).map_err(AppError::from)?;
-    tracing::debug!(
-        additional_launch_keys = ?config.tools.enterprise.additional_launch_keys,
-        "resolved enterprise additional launch keys"
-    );
     let additional_launch_keys = effective_enterprise_launch_keys(config, prepared_run, launch);
     Ok(EnterpriseDsl::new(
         location.path,
         config.v8_connection(),
+        address,
         additional_launch_keys,
         client_mode.into(),
         runner,
@@ -272,6 +370,17 @@ pub(super) fn build_enterprise_dsl<'a>(
             ),
         ),
     ))
+}
+
+/// Адрес клиента тестов — по тому же правилу, что у `launch` без `--via`: строка
+/// подключения, а без неё — `infobase.web.url`; толстый клиент и обычное приложение против
+/// автономной цели отказывают.
+pub(super) fn test_client_address(
+    config: &AppConfig,
+    mode: crate::platform::enterprise::LaunchClientMode,
+) -> Result<ClientAddress, AppError> {
+    crate::use_cases::client_address::refuse_a_thick_client_on_a_standalone_target(config, mode)?;
+    crate::use_cases::client_address::resolve(config, mode, None)
 }
 
 fn effective_enterprise_launch_keys(
@@ -338,52 +447,60 @@ pub(super) fn collect_diagnostics(
     diagnostics
 }
 
-pub(super) fn enterprise_error_kind(
-    error: EnterpriseError,
-) -> (
-    Option<TestErrorKind>,
-    AppError,
-    Option<ExecutionInterruptionDetails>,
-    ExecutionStatus,
-) {
+/// Отказ прогона Enterprise: ошибка команды и итог исполнения с диагностикой, ошибкой и
+/// записью о прерывании.
+pub(super) struct EnterpriseFailure {
+    pub(super) error: AppError,
+    pub(super) outcome: ExecutionOutcome<TestReport>,
+}
+
+impl EnterpriseFailure {
+    /// Ошибки шага `run`. Отказ прогона — та же ошибка теста, что в итоге исполнения;
+    /// отмена и истёкший срок — запись о прерывании, а не ошибка шага.
+    pub(super) fn step_errors(&self) -> Vec<ExecutionError> {
+        match self.outcome.status {
+            ExecutionStatus::Failed => self.outcome.errors.clone(),
+            ExecutionStatus::Cancelled
+            | ExecutionStatus::TimedOut
+            | ExecutionStatus::Succeeded
+            | ExecutionStatus::InvalidOutput => Vec::new(),
+        }
+    }
+}
+
+pub(super) fn enterprise_failure(error: EnterpriseError) -> EnterpriseFailure {
     let error = AppError::from(error);
     // Отмену и её место называет ошибка: снятый прогон — фаза `run`, отказ запустить его по
     // отмене — безопасная точка.
     if let Some(at) = error.cancellation() {
         let message = "enterprise test run cancelled";
-        return (
-            None,
-            error.with_context(message),
-            Some(interruption_record(
-                at,
-                ExecutionInterruptionPhase::Run,
-                message,
-            )),
-            ExecutionStatus::Cancelled,
-        );
+        let error = error.with_context(message);
+        let outcome = cancelled_outcome(at, ExecutionInterruptionPhase::Run, message)
+            .with_diagnostics(vec![error.to_string()]);
+        return EnterpriseFailure { error, outcome };
     }
     let kind = match &error {
         AppError::PlatformProcess(ProcessError::TimedOut { .. }) => {
-            return (
-                None,
-                AppError::Runtime("enterprise test run timed out".to_owned()),
-                Some(process_interruption_details(
-                    ProcessInterruptionReason::TimedOut,
+            let message = "enterprise test run timed out";
+            let error = AppError::Runtime(message.to_owned());
+            let outcome = ExecutionOutcome::new(ExecutionStatus::TimedOut)
+                .with_diagnostics(vec![error.to_string()])
+                .with_interruptions(vec![timed_out_record(
                     ExecutionInterruptionPhase::Run,
-                    false,
-                    "enterprise test run timed out",
-                )),
-                ExecutionStatus::TimedOut,
-            );
+                    message,
+                )]);
+            return EnterpriseFailure { error, outcome };
         }
         AppError::PlatformProcess(ProcessError::StartupCheckFailed { .. }) => {
             TestErrorKind::EnterpriseStartupCheckFailed
         }
-        AppError::PlatformProcess(ProcessError::ManagedWaitFailed { .. }) => {
-            TestErrorKind::EnterpriseStartupCheckFailed
-        }
         AppError::PlatformProcess(ProcessError::ExitedEarly { .. }) => {
             TestErrorKind::EnterpriseExitedEarly
+        }
+        // Снятый прогон, конец которого не подтвердился, — не отмена, не истёкший срок и не
+        // отказ проверки запуска.
+        AppError::PlatformProcess(ProcessError::InterruptedEndUnconfirmed { .. }) => {
+            TestErrorKind::EnterpriseEndUnconfirmed
         }
         AppError::PlatformProcess(ProcessError::StdoutLogIo { .. }) => {
             TestErrorKind::EnterpriseStdoutLogIo
@@ -392,7 +509,9 @@ pub(super) fn enterprise_error_kind(
             TestErrorKind::EnterpriseStderrLogIo
         }
         AppError::PlatformProcess(
-            ProcessError::SpawnFailed { .. } | ProcessError::ManagedSpawnUnsupported { .. },
+            ProcessError::SpawnFailed { .. }
+            | ProcessError::ManagedSpawnUnsupported { .. }
+            | ProcessError::UnexpressiblePath { .. },
         ) => TestErrorKind::EnterpriseSpawnFailed,
         // Сюда не доходит ничто: отмену разобрали выше, а ошибка прогона — всегда ошибка
         // процесса. Новый вид ошибки процесса должен получить здесь свою строку.
@@ -404,14 +523,18 @@ pub(super) fn enterprise_error_kind(
             TestErrorKind::EnterpriseSpawnFailed
         }
     };
-    (Some(kind), error, None, ExecutionStatus::Failed)
+    let message = error.to_string();
+    let outcome = ExecutionOutcome::new(ExecutionStatus::Failed)
+        .with_errors(vec![test_execution_error(kind, message.clone())])
+        .with_diagnostics(vec![message]);
+    EnterpriseFailure { error, outcome }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::enterprise_error_kind;
+    use super::{enterprise_failure, EnterpriseFailure};
     use crate::domain::execution::{
         ExecutionInterruptionKind, ExecutionInterruptionPhase, ExecutionStatus,
     };
@@ -425,13 +548,21 @@ mod tests {
         expected_kind: TestErrorKind,
         assert_typed_error: impl FnOnce(AppError),
     ) {
-        let (kind, app_error, interruption, status) =
-            enterprise_error_kind(EnterpriseError::Spawn(process_error));
+        let failure = enterprise_failure(EnterpriseError::Spawn(process_error));
+        assert_eq!(failure.step_errors(), failure.outcome.errors);
+        let EnterpriseFailure {
+            error: app_error,
+            outcome,
+        } = failure;
 
-        assert_eq!(kind, Some(expected_kind));
+        let [error] = outcome.errors.as_slice() else {
+            panic!("one test error expected: {:?}", outcome.errors);
+        };
+        assert_eq!(error.code, expected_kind.code());
+        assert_eq!(error.message, app_error.to_string());
         assert_typed_error(app_error);
-        assert!(interruption.is_none());
-        assert_eq!(status, ExecutionStatus::Failed);
+        assert!(outcome.interruptions.is_empty());
+        assert_eq!(outcome.status, ExecutionStatus::Failed);
     }
 
     #[test]
@@ -463,17 +594,15 @@ mod tests {
             },
         );
         assert_process_mapping(
-            ProcessError::ManagedWaitFailed {
+            ProcessError::InterruptedEndUnconfirmed {
                 cmd: "1cv8c ENTERPRISE".to_owned(),
-                interruption: None,
-                observation: Some(std::io::Error::other("observe failed")),
-                cleanup: crate::platform::process::ManagedCleanupFailure::default(),
+                source: std::io::Error::other("wait refused"),
             },
-            TestErrorKind::EnterpriseStartupCheckFailed,
+            TestErrorKind::EnterpriseEndUnconfirmed,
             |error| {
                 assert!(matches!(
                     error,
-                    AppError::PlatformProcess(ProcessError::ManagedWaitFailed { .. })
+                    AppError::PlatformProcess(ProcessError::InterruptedEndUnconfirmed { .. })
                 ));
             },
         );
@@ -526,22 +655,34 @@ mod tests {
             (true, ExecutionInterruptionPhase::Run),
             (false, ExecutionInterruptionPhase::CommandBoundary),
         ] {
-            let (kind, app_error, interruption, status) =
-                enterprise_error_kind(EnterpriseError::Spawn(ProcessError::Cancelled {
-                    cmd: "1cv8c ENTERPRISE".to_owned(),
-                    delivered,
-                }));
+            let failure = enterprise_failure(EnterpriseError::Spawn(ProcessError::Cancelled {
+                cmd: "1cv8c ENTERPRISE".to_owned(),
+                delivered,
+            }));
+            assert!(failure.step_errors().is_empty(), "delivered: {delivered}");
+            let EnterpriseFailure {
+                error: app_error,
+                outcome,
+            } = failure;
 
-            assert_eq!(kind, None);
             assert_eq!(
                 app_error.cancellation(),
                 Some(crate::support::error::CancelledAt::after(delivered))
             );
-            let interruption = interruption.expect("a cancelled run is an interruption");
+            let [interruption] = outcome.interruptions.as_slice() else {
+                panic!(
+                    "a cancelled run is one interruption: {:?}",
+                    outcome.interruptions
+                );
+            };
             assert_eq!(interruption.kind, ExecutionInterruptionKind::Cancelled);
             assert!(!interruption.deferred);
             assert_eq!(interruption.phase, Some(phase), "delivered: {delivered}");
-            assert_eq!(status, ExecutionStatus::Cancelled);
+            assert_eq!(outcome.status, ExecutionStatus::Cancelled);
+            let [error] = outcome.errors.as_slice() else {
+                panic!("one error expected: {:?}", outcome.errors);
+            };
+            assert_eq!(error.code, "cancelled", "delivered: {delivered}");
         }
     }
 
@@ -576,7 +717,10 @@ mod tests {
 
             assert!(step.errors.is_empty(), "{at:?}: {step:?}");
             assert_eq!(outcome.status, ExecutionStatus::Cancelled);
-            assert!(outcome.errors.is_empty(), "{at:?}: {:?}", outcome.errors);
+            let [error] = outcome.errors.as_slice() else {
+                panic!("{at:?}: one error expected: {:?}", outcome.errors);
+            };
+            assert_eq!(error.code, "cancelled", "{at:?}");
             let [interruption] = outcome.interruptions.as_slice() else {
                 panic!("one interruption expected: {:?}", outcome.interruptions);
             };
@@ -597,18 +741,27 @@ mod tests {
 
     #[test]
     fn enterprise_timeout_keeps_interruption_contract() {
-        let (kind, app_error, interruption, status) =
-            enterprise_error_kind(EnterpriseError::Spawn(ProcessError::TimedOut {
-                cmd: "1cv8c ENTERPRISE".to_owned(),
-                timeout_ms: 500,
-            }));
+        let failure = enterprise_failure(EnterpriseError::Spawn(ProcessError::TimedOut {
+            cmd: "1cv8c ENTERPRISE".to_owned(),
+            timeout_ms: 500,
+        }));
+        assert!(failure.step_errors().is_empty());
+        let EnterpriseFailure {
+            error: app_error,
+            outcome,
+        } = failure;
 
-        assert_eq!(kind, None);
         assert!(matches!(app_error, AppError::Runtime(_)));
-        let interruption = interruption.expect("a timed-out run is an interruption");
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let [interruption] = outcome.interruptions.as_slice() else {
+            panic!(
+                "a timed-out run is one interruption: {:?}",
+                outcome.interruptions
+            );
+        };
         assert_eq!(interruption.kind, ExecutionInterruptionKind::TimedOut);
         assert!(!interruption.deferred);
         assert_eq!(interruption.phase, Some(ExecutionInterruptionPhase::Run));
-        assert_eq!(status, ExecutionStatus::TimedOut);
+        assert_eq!(outcome.status, ExecutionStatus::TimedOut);
     }
 }

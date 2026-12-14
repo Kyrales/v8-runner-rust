@@ -11,7 +11,7 @@ window.RUNNER_ARTEFACTS = {
   reports: { label: 'отчёты тестов', kind: 'data' },
   issues:  { label: 'замечания', kind: 'data' },
   extlist: { label: 'состав расширений', kind: 'data' },
-  state:   { label: 'состояние изменений в workPath', kind: 'store' },
+  state:   { label: 'память о базе в localPath', kind: 'store' },
   genid:   { label: 'идентификатор поколения', kind: 'data' },
   pub:     { label: 'публикация на веб-сервере', kind: 'store' },
   browser: { label: 'браузер', kind: 'ext' },
@@ -65,7 +65,7 @@ window.RUNNER_USECASES = [
     pre: 'сборка прошла',
     steps: [
       { id: 'push', in: ['repo'], out: ['ib'], note: 'база приводится к состоянию исходников' },
-      { id: 'make', in: ['repo'], out: ['cf', 'epf'], note: 'пакеты собираются из исходников, база не нужна' },
+      { id: 'make', in: ['repo'], out: ['cf', 'epf'], note: 'пакеты собираются из исходников, база проекта не нужна' },
       { id: 'download', in: ['ib'], out: ['cf'], note: 'если нужна именно конфигурация базы: основная или та, что в базе данных' }
     ] },
 

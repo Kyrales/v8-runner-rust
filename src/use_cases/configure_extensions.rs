@@ -1,23 +1,33 @@
+use crate::use_cases::provider_selection::stamp_session;
 use std::time::Instant;
 
 use crate::config::model::{AppConfig, SourceSetPurpose};
 use crate::domain::extensions::{ExtensionsResult, ExtensionsStep};
+use crate::domain::progress::ProgressPhase;
 use crate::platform::ibcmd::{IbcmdDsl, IbcmdError};
 use crate::platform::locator::UtilityType;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
+use crate::use_cases::dump_config::helpers::build_ibcmd_dsl;
 use crate::use_cases::extension_agent::ExtensionAgent;
 use crate::use_cases::extension_identity::platform_extension_name;
-use crate::use_cases::extension_inventory::Executor;
+use crate::use_cases::extension_inventory::{
+    designer_refusal, select_executor, Executor, ExtensionAction,
+};
 use crate::use_cases::ibcmd_diagnostics::format_ibcmd_failure_details;
-use crate::use_cases::interruption;
+use crate::use_cases::interruption::{
+    self, append_warnings, collecting_deferrals, prefix_warnings,
+};
 use crate::use_cases::progress::log_live_stage;
 use crate::use_cases::request::ConfigureExtensionsRequest;
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
 use tracing::{debug, info};
 
 const DISABLE_SAFETY_ACTION: &str = "disable_safety";
+/// Чем предупреждение об отложенной отмене называет запись свойств — одно слово для обоих
+/// исполнителей; `DISABLE_SAFETY_ACTION` — имя шага в ответе.
+const SAFETY_UPDATE_LABEL: &str = "extension properties update";
 const EXTENSIONS_SUCCESS_LABEL: &str = "Extension properties updated successfully";
 const EXTENSIONS_FAILURE_LABEL: &str = "Extension property update failed";
 
@@ -27,7 +37,10 @@ pub fn execute(
     config: &AppConfig,
     args: &ConfigureExtensionsRequest,
 ) -> UseCaseResult<ExtensionsResult> {
-    stamp_dispatch(run_configure(context, config, args), context.work())
+    stamp_dispatch(
+        stamp_session(run_configure(context, config, args), context),
+        context.work(),
+    )
 }
 
 fn run_configure(
@@ -49,10 +62,10 @@ fn run_configure(
     };
 
     let mut utilities = PlatformUtilities::from_config(config);
-    let selected = match crate::use_cases::provider_selection::select(
+    let selected = match select_executor(
         config,
         &mut utilities,
-        crate::domain::capability::Operation::Extensions,
+        ExtensionAction::RequiresAgentOrIbcmd("property changes"),
     ) {
         Ok(selected) => selected,
         Err((error, receipt)) => {
@@ -96,20 +109,29 @@ fn run_configure(
     }
 
     let mut setter = match executor {
+        Executor::Designer { .. } => {
+            return Err(UseCaseFailure::without_payload(designer_refusal(
+                "property changes",
+            )));
+        }
         Executor::Agent { v8 } => match ExtensionAgent::open(context, config, v8.as_deref()) {
             Ok(agent) => SafetySetter::Agent(Box::new(agent)),
             Err(error) => return Err(UseCaseFailure::without_payload(error)),
         },
-        Executor::Ibcmd { binary, connection } => SafetySetter::Ibcmd(Box::new(IbcmdDsl::new(
-            binary,
-            connection,
+        Executor::Ibcmd { binary, .. } => match build_ibcmd_dsl(
+            context,
+            config,
+            &binary,
             utilities.runner_for(UtilityType::Ibcmd),
-            context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None),
-        ))),
+            InterruptionSafetyClass::CriticalNonAbortable,
+        ) {
+            Ok(dsl) => SafetySetter::Ibcmd(Box::new(dsl)),
+            Err(error) => return Err(UseCaseFailure::without_payload(error)),
+        },
     };
 
     let outcome = disable_safety_for(context, &mut setter, targets, started);
-    setter.close();
+    setter.close(context);
     outcome.map(|steps| ExtensionsResult {
         provider: Some(receipt),
         provider_dispatched: false,
@@ -133,41 +155,44 @@ impl SafetySetter<'_> {
     fn disable(&mut self, target: &str) -> Result<String, StepFailure> {
         match self {
             Self::Ibcmd(dsl) => {
-                match dsl.infobase_extension_update_properties(target, false, false) {
-                    Ok(result) if result.process.exit_code == 0 => {
-                        let mut message =
-                            "безопасный режим и защита от опасных действий отключены".to_owned();
-                        if let Some(warning) = deferred_interruption_warning(&result) {
-                            message.push_str("; ");
-                            message.push_str(&warning);
-                        }
-                        Ok(message)
-                    }
-                    Ok(result) => Err(StepFailure::Platform(format_ibcmd_failure_details(
-                        "extension update",
-                        "extension",
-                        target,
-                        result.process.exit_code,
-                        &result.process.stdout,
-                        &result.process.stderr,
-                        None,
-                        None,
-                    ))),
-                    Err(error) => Err(StepFailure::Error(map_extension_update_error(
-                        target, error,
+                let (result, warnings) = collecting_deferrals(|deferrals| {
+                    let result = dsl
+                        .infobase_extension_update_properties(target, false, Some(false))
+                        .map_err(|error| map_extension_update_error(target, error))?;
+                    deferrals.note_result(SAFETY_UPDATE_LABEL, &result);
+                    Ok(result)
+                })
+                .map_err(StepFailure::Error)?;
+                match result.process.outcome() {
+                    Ok(()) => Ok(append_warnings(SAFETY_DISABLED.to_owned(), &warnings)),
+                    // Отказ несёт текст шага, а не ошибку: отмену, отложенную до конца
+                    // записи, он называет первой.
+                    Err(code) => Err(StepFailure::Platform(prefix_warnings(
+                        &warnings,
+                        format_ibcmd_failure_details(
+                            "extension update",
+                            "extension",
+                            target,
+                            code.get(),
+                            &result.process.stdout,
+                            &result.process.stderr,
+                            None,
+                            None,
+                        ),
                     ))),
                 }
             }
-            Self::Agent(agent) => agent
-                .disable_safety(target)
-                .map(|()| "безопасный режим и защита от опасных действий отключены".to_owned())
-                .map_err(StepFailure::Error),
+            Self::Agent(agent) => collecting_deferrals(|deferrals| {
+                agent.disable_safety(SAFETY_UPDATE_LABEL, target, deferrals)
+            })
+            .map(|((), warnings)| append_warnings(SAFETY_DISABLED.to_owned(), &warnings))
+            .map_err(StepFailure::Error),
         }
     }
 
-    fn close(self) {
+    fn close(self, context: &ExecutionContext) {
         if let Self::Agent(agent) = self {
-            agent.close();
+            agent.close(context);
         }
     }
 }
@@ -283,7 +308,7 @@ fn log_extension_step(step: &ExtensionsStep) {
 fn log_extension_progress(target: &str, action: &str, status: &str, detail: &str) {
     let label = format!("{target}: {action}");
     if status == "running" {
-        log_live_stage(&label, detail);
+        log_live_stage(ProgressPhase::Extensions, None, &label, detail);
         return;
     }
 
@@ -305,14 +330,7 @@ fn log_extensions_summary(ok: bool) {
     );
 }
 
-fn deferred_interruption_warning(
-    result: &crate::platform::result::PlatformCommandResult,
-) -> Option<String> {
-    interruption::deferred_process_interruption_warning(
-        "extension properties updated successfully",
-        result,
-    )
-}
+const SAFETY_DISABLED: &str = "безопасный режим и защита от опасных действий отключены";
 
 fn map_extension_update_error(target: &str, error: IbcmdError) -> AppError {
     AppError::from(error).with_context(format!(
@@ -375,10 +393,12 @@ pub(crate) fn resolve_targets(
 mod tests {
     use super::{execute, map_extension_update_error, resolve_targets};
     use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
-        SourceSetPurpose, TestsConfig, ToolsConfig,
+        AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+        TestsConfig, ToolsConfig,
     };
     use crate::platform::ibcmd::IbcmdError;
+    #[cfg(unix)]
+    use crate::platform::process::HeldCommand;
     use crate::platform::process::ProcessError;
     use crate::support::error::AppError;
     use crate::use_cases::context::{CommandName, ExecutionContext};
@@ -408,6 +428,7 @@ mod tests {
 
     fn sample_config(base: &Path, work: &Path, ibcmd_path: &Path) -> AppConfig {
         AppConfig {
+            local_path: base.join(".local"),
             base_path: base.to_path_buf(),
             work_path: work.to_path_buf(),
             format: SourceFormat::Edt,
@@ -416,19 +437,22 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "configuration".to_owned(),
                     purpose: SourceSetPurpose::Configuration,
                     path: PathBuf::from("configuration"),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "client_mcp".to_owned(),
                     purpose: SourceSetPurpose::Extension,
                     path: PathBuf::from("exts/client-mcp"),
                 },
             ],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(ibcmd_path.to_path_buf()),
@@ -580,7 +604,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn execute_updates_extension_properties_via_ibcmd_server_contract() {
+    /// У кластера `ibcmd` в строке `extensions` нет (#206): ни готовый `ibcmd`, ни секция
+    /// `dbms` не делают его исполнителем, и без платформы для агента команда отказывает.
+    fn extensions_on_a_cluster_target_go_to_the_agent_not_to_ibcmd() {
         let dir = tempdir().expect("tempdir");
         let calls = dir.path().join("ibcmd.calls.log");
         let ibcmd = dir.path().join("ibcmd");
@@ -602,22 +628,33 @@ mod tests {
         )
         .with_credentials(Some("Admin".to_owned()), Some("secret".to_owned()));
 
-        let result = execute(
+        let failure = execute(
             &ExecutionContext::cli(CommandName::Extensions),
             &config,
             &ConfigureExtensionsRequest::default(),
         )
-        .expect("execute");
+        .expect_err("no agent without the platform");
 
-        assert!(result.ok);
-        let calls_text = fs::read_to_string(calls).expect("calls");
-        assert!(calls_text.contains("--dbms PostgreSQL"));
-        assert!(calls_text.contains("--database-server localhost"));
-        assert!(calls_text.contains("--database-name demo"));
-        assert!(calls_text.contains("--database-user postgres"));
-        assert!(calls_text.contains("--database-password pg-secret"));
-        assert!(calls_text.contains("--user Admin"));
-        assert!(calls_text.contains("--password secret"));
+        let receipt = failure
+            .payload
+            .as_ref()
+            .and_then(|result| result.provider.as_ref())
+            .expect("receipt");
+        assert_eq!(receipt.selected, None);
+        let skipped = receipt
+            .skipped
+            .iter()
+            .map(|entry| entry.provider)
+            .collect::<Vec<_>>();
+        use crate::domain::capability::Provider::{Agent, Designer};
+        assert_eq!(skipped, [Agent, Designer]);
+        assert!(receipt.skipped[1]
+            .reason
+            .contains("only supports extensions list"));
+        assert!(
+            !calls.exists(),
+            "ibcmd must not run against a cluster infobase"
+        );
     }
 
     #[cfg(unix)]
@@ -650,6 +687,88 @@ mod tests {
             .error
             .message()
             .contains("stderr: bad extension state"));
+    }
+
+    /// Запись свойств расширения через `ibcmd`, отложившая отмену: удача называет её в
+    /// сообщении шага.
+    #[cfg(unix)]
+    #[test]
+    fn a_safety_update_that_deferred_the_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let (config, held) = config_with_held_update(dir.path(), 0);
+
+        let result = safety_update_interrupted_while_held(&config, &held)
+            .expect("the update finishes despite the cancellation");
+
+        assert!(result.ok);
+        let message = result.steps[0].message.as_deref().expect("step message");
+        assert!(
+            message.contains(
+                "extension properties update completed successfully after cancellation request \
+                 during critical phase"
+            ),
+            "{message}"
+        );
+    }
+
+    /// Запись свойств расширения через `ibcmd`, отложившая отмену и потом не удавшаяся:
+    /// ответ остаётся отказом, а отложенную отмену называет первой.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_safety_update_after_a_deferred_cancellation_names_it() {
+        let dir = tempdir().expect("tempdir");
+        let (config, held) = config_with_held_update(dir.path(), 17);
+
+        let failure =
+            safety_update_interrupted_while_held(&config, &held).expect_err("the update failed");
+
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
+        let message = failure.error.message();
+        assert!(
+            message.starts_with(
+                "extension properties update ended after cancellation request during critical phase"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("exit code 17"), "{message}");
+        let payload = failure.payload.expect("payload");
+        assert_eq!(payload.steps[0].message.as_deref(), Some(message));
+    }
+
+    #[cfg(unix)]
+    fn config_with_held_update(root: &Path, exit_code: i32) -> (AppConfig, HeldCommand) {
+        let ibcmd = root.join("ibcmd");
+        fs::create_dir_all(root.join("exts").join("client-mcp")).expect("ext dir");
+        fs::write(
+            root.join("exts").join("client-mcp").join(".project"),
+            "<projectDescription><name>client_mcp</name></projectDescription>",
+        )
+        .expect("project file");
+        let held = HeldCommand::in_dir(root);
+        write_script(
+            &ibcmd,
+            &format!(
+                "args=\"$*\"\n{}exit 0",
+                held.script_branch("extension update", exit_code)
+            ),
+        );
+        (sample_config(root, root, &ibcmd), held)
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn safety_update_interrupted_while_held(
+        config: &AppConfig,
+        held: &HeldCommand,
+    ) -> crate::use_cases::result::UseCaseResult<crate::domain::extensions::ExtensionsResult> {
+        let cancellation = CancellationToken::new();
+        held.interrupt_during(cancellation.clone(), || {
+            execute(
+                &ExecutionContext::cli(CommandName::Extensions).with_cancellation(cancellation),
+                config,
+                &ConfigureExtensionsRequest::default(),
+            )
+        })
     }
 
     #[cfg(unix)]

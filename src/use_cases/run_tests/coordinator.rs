@@ -1,92 +1,31 @@
-use super::helpers::build_prerequisite_failure;
+use super::helpers::{build_prerequisite_failure, EnterpriseFailure};
 use super::*;
-use crate::domain::execution::{ExecutionInterruptionDetails, ExecutionInterruptionPhase};
-use crate::support::error::CapabilityReason;
-use crate::use_cases::interruption::deferred_command_interruption_details;
+use crate::domain::progress::ProgressPhase;
 use crate::use_cases::progress::log_live_stage;
 use crate::use_cases::request::TestBuildPolicy;
+use crate::use_cases::source_inventory::SourceSetInventory;
 
-fn export_junit(
-    context: &ExecutionContext,
-    output: Option<&JunitOutput>,
-    bytes: Option<&[u8]>,
-    parsed: bool,
-    steps: &mut Vec<StepResult>,
-    warnings: &mut Vec<String>,
-) -> (Option<AppError>, Option<ExecutionInterruptionDetails>) {
-    let Some(output) = output else {
-        return (None, None);
+fn selected_test_extension(
+    config: &AppConfig,
+    args: &TestArgs,
+    client_mode: LaunchClientModeRequest,
+) -> Result<Option<String>, AppError> {
+    let Some(name) = args.source_set.as_deref() else {
+        return Ok(None);
     };
-    let started = Instant::now();
-    let result = match (parsed, bytes) {
-        (true, Some(bytes)) => publish_junit_output(context, output, bytes),
-        _ => Err(AppError::Runtime(
-            "JUnit report cannot be exported because it was not parsed".to_owned(),
-        )),
-    };
-    match result {
-        Ok(published) => {
-            if let Some(warning) = published.cleanup_warning {
-                warnings.push(warning);
-            }
-            steps.push(
-                succeeded_step(
-                    "export_junit",
-                    ExecutionStepKind::Publish,
-                    started.elapsed().as_millis() as u64,
-                    "published JUnit report",
-                )
-                .with_target(output.path().display().to_string()),
-            );
-            let interruption = published.deferred_interruption.map(|interruption| {
-                deferred_command_interruption_details(
-                    interruption,
-                    ExecutionInterruptionPhase::Publication,
-                    "JUnit publication completed after cancellation",
-                )
-            });
-            (None, interruption)
-        }
-        Err(error) => {
-            let message = error.to_string();
-            steps.push(
-                failed_step(
-                    "export_junit",
-                    ExecutionStepKind::Publish,
-                    started.elapsed().as_millis() as u64,
-                    message.clone(),
-                )
-                .with_target(output.path().display().to_string())
-                .with_errors(vec![test_execution_error(
-                    TestErrorKind::JunitExportFailed,
-                    message,
-                )]),
-            );
-            (Some(error), None)
-        }
+    let invalid = |message| AppError::Validation(message);
+    if args.execution.profile.kind != crate::domain::runner::RunnerKind::YaXUnit
+        || args.build_policy != TestBuildPolicy::BuildFirst
+    {
+        return Err(invalid(
+            "a selected test source-set requires YaXUnit with preparation enabled".to_owned(),
+        ));
     }
-}
-
-fn with_junit_export(
-    mut outcome: ExecutionOutcome<TestReport>,
-    error: Option<&AppError>,
-    interruption: Option<ExecutionInterruptionDetails>,
-) -> ExecutionOutcome<TestReport> {
-    if let Some(error) = error {
-        let message = error.to_string();
-        outcome.diagnostics.push(message.clone());
-        outcome.errors.insert(
-            0,
-            test_execution_error(TestErrorKind::JunitExportFailed, message),
-        );
-        if outcome.status == ExecutionStatus::Succeeded {
-            outcome.status = ExecutionStatus::Failed;
-        }
-    }
-    if let Some(interruption) = interruption {
-        outcome.interruptions.push(interruption);
-    }
-    outcome
+    super::helpers::validate_prepared_debug(config, &args.execution.launch, client_mode)?;
+    super::helpers::validate_scoped_launch_keys(config, &args.execution.launch)?;
+    SourceSetInventory::new(config)
+        .test_extension_name(name)
+        .map(Some)
 }
 
 pub(super) fn run_tests(
@@ -96,13 +35,14 @@ pub(super) fn run_tests(
 ) -> UseCaseResult<TestRunResult> {
     let started = Instant::now();
     let runner_kind = args.execution.profile.kind.clone();
+    let yaxunit = runner_kind == crate::domain::runner::RunnerKind::YaXUnit;
     debug!(
         full = args.full,
         scope = ?args.scope,
         runner = ?runner_kind,
         "starting test run"
     );
-    let mode = if args.full {
+    let mode = if args.full || args.source_set.is_some() {
         TestOutputMode::Full
     } else {
         TestOutputMode::Compact
@@ -126,39 +66,6 @@ pub(super) fn run_tests(
 
     let mut steps = Vec::new();
     let mut warnings = Vec::new();
-    let junit_output = match prepare_junit_output(config, args) {
-        Ok(output) => output,
-        Err(error) => {
-            let message = error.to_string();
-            steps.push(
-                failed_step(
-                    "export_junit",
-                    ExecutionStepKind::Validation,
-                    0,
-                    message.clone(),
-                )
-                .with_errors(vec![test_execution_error(
-                    TestErrorKind::JunitExportFailed,
-                    message.clone(),
-                )]),
-            );
-            let outcome = ExecutionOutcome::new(ExecutionStatus::Failed)
-                .with_diagnostics(vec![message.clone()])
-                .with_errors(vec![test_execution_error(
-                    TestErrorKind::JunitExportFailed,
-                    message,
-                )]);
-            let result = make_test_result(
-                target,
-                mode,
-                outcome,
-                warnings,
-                steps,
-                started.elapsed().as_millis() as u64,
-            );
-            return Err(TestExecutionFailure::with_payload(error, result));
-        }
-    };
     if let Some(failure) =
         interrupted_test_failure(context, &target, &mode, &warnings, &steps, started)
     {
@@ -185,30 +92,81 @@ pub(super) fn run_tests(
         }
     };
 
+    // Адрес клиента и его режим проверяются до сборки: отправлять исходники в базу, которую
+    // клиент тестов не откроет, незачем.
+    let client_mode = args
+        .execution
+        .client_mode
+        .unwrap_or(LaunchClientModeRequest::Thin);
+    let retain_junit = yaxunit && args.execution.policy.retain_artifacts_on_success;
+    let preflight = (|| -> Result<_, AppError> {
+        if retain_junit {
+            validate_retained_run_root(config, runner_id)?;
+        }
+        let extension = selected_test_extension(config, args, client_mode)?;
+        let address = super::helpers::test_client_address(config, client_mode.into())?;
+        Ok((extension, address))
+    })();
+    let (extension, client_address) = match preflight {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let outcome = ExecutionOutcome::new(ExecutionStatus::Failed)
+                .with_diagnostics(vec![error.to_string()])
+                .with_errors(vec![test_execution_error(
+                    TestErrorKind::TestSetupFailed,
+                    error.to_string(),
+                )]);
+            let result = make_test_result(
+                target,
+                mode,
+                outcome,
+                warnings,
+                steps,
+                started.elapsed().as_millis() as u64,
+            );
+            return Err(TestExecutionFailure::with_payload(error, result));
+        }
+    };
+
     let build_started = Instant::now();
     match args.build_policy {
         TestBuildPolicy::BuildFirst => {
             debug!("running build prerequisite for tests");
             log_live_stage(
+                ProgressPhase::Infobase,
+                None,
                 "test: build prerequisite",
                 "[Build] preparing test infobase",
             );
-            let build_result = match build_project::execute(
-                context,
-                config,
-                &BuildArgs {
-                    dry_run: false,
-                    full_rebuild: false,
-                    source_set: None,
-                },
-            ) {
+            let build_args = BuildArgs {
+                dry_run: false,
+                load: PushMode::Changes,
+                source_set: args.source_set.clone(),
+                // Клиент тестов работает с конфигурацией базы данных: сборка перед ним
+                // применяет всегда.
+                apply: crate::use_cases::request::ApplyPolicy::Apply,
+            };
+            let preparation = if extension.is_some() {
+                build_project::execute_for_test(context, config, &build_args)
+            } else {
+                build_project::execute(context, config, &build_args)
+            };
+            let build_result = match preparation {
                 Ok(result) => result,
                 Err(failure) => {
-                    let summary = failure
-                        .payload
-                        .as_ref()
-                        .map(build_summary)
-                        .unwrap_or_else(|| failure.error.to_string());
+                    // Отказ обмена с базой шаг называет сам, как отказала бы отправка: это не
+                    // сбой сборки, а остановка до неё.
+                    let summary = match failure.error.kind() {
+                        crate::use_cases::result::UseCaseErrorKind::UntrackedBase
+                        | crate::use_cases::result::UseCaseErrorKind::NonFastForward => {
+                            failure.error.message().to_owned()
+                        }
+                        _ => failure
+                            .payload
+                            .as_ref()
+                            .map(build_summary)
+                            .unwrap_or_else(|| failure.error.to_string()),
+                    };
                     let step = failed_step(
                         "build",
                         ExecutionStepKind::PlatformCommand,
@@ -235,13 +193,33 @@ pub(super) fn run_tests(
                 build_started.elapsed().as_millis() as u64,
                 build_summary(&build_result),
             ));
+            if extension.is_some() {
+                steps.extend(build_result.steps.into_iter().filter_map(|step| {
+                    let status = if step.applied {
+                        crate::domain::execution::ExecutionStepStatus::Succeeded
+                    } else if step.mode == crate::domain::build::BuildMode::Skipped {
+                        crate::domain::execution::ExecutionStepStatus::Skipped
+                    } else {
+                        return None;
+                    };
+                    Some(
+                        StepResult::new(
+                            "prepare_source_set",
+                            ExecutionStepKind::PlatformCommand,
+                            status,
+                            step.duration_ms,
+                        )
+                        .with_target(step.source_set),
+                    )
+                }));
+            }
         }
         TestBuildPolicy::Skip => {
             steps.push(skipped_step(
                 "build",
                 ExecutionStepKind::PlatformCommand,
                 build_started.elapsed().as_millis() as u64,
-                "build prerequisite explicitly skipped by --no-build",
+                "build prerequisite explicitly skipped by --no-push",
             ));
             if let Err(error) = validate_prepared_infobase(config) {
                 let message = error.to_string();
@@ -278,7 +256,13 @@ pub(super) fn run_tests(
 
     debug!("preparing test run artifacts");
     let prepare_artifacts_started = Instant::now();
-    let mut artifacts = match create_run_artifacts(config, runner_id) {
+    let artifacts = (|| {
+        if retain_junit {
+            validate_retained_run_root(config, runner_id).map_err(std::io::Error::other)?;
+        }
+        create_run_artifacts(config, runner_id)
+    })();
+    let mut artifacts = match artifacts {
         Ok(artifacts) => artifacts,
         Err(error) => {
             let app_error =
@@ -328,57 +312,64 @@ pub(super) fn run_tests(
     {
         return Err(failure);
     }
-    let prepared_run = match prepare_runner_artifacts(config, args, &target, &mut artifacts) {
-        Ok(prepared_run) => {
-            steps.push(
-                succeeded_step(
-                    "prepare_runner",
-                    ExecutionStepKind::PrepareWorkspace,
-                    prepare_runner_started.elapsed().as_millis() as u64,
-                    prepared_run_summary(&prepared_run),
-                )
-                .with_target(artifacts.config_json.display().to_string()),
-            );
-            prepared_run
-        }
-        Err(error) => {
-            steps.push(
-                failed_step(
-                    "prepare_runner",
-                    ExecutionStepKind::PrepareWorkspace,
-                    prepare_runner_started.elapsed().as_millis() as u64,
-                    error.to_string(),
-                )
-                .with_target(artifacts.config_json.display().to_string())
-                .with_errors(vec![test_execution_error(
-                    TestErrorKind::TestSetupFailed,
-                    error.to_string(),
-                )]),
-            );
-            let retained_paths = retain_run_artifacts(config, &artifacts).ok();
-            let outcome = with_retained_artifacts(
-                ExecutionOutcome::new(ExecutionStatus::Failed)
-                    .with_diagnostics(vec![error.to_string()])
+    let prepared_run =
+        match prepare_runner_artifacts(config, args, &target, &mut artifacts, extension.as_deref())
+        {
+            Ok(prepared_run) => {
+                steps.push(
+                    succeeded_step(
+                        "prepare_runner",
+                        ExecutionStepKind::PrepareWorkspace,
+                        prepare_runner_started.elapsed().as_millis() as u64,
+                        prepared_run_summary(&prepared_run),
+                    )
+                    .with_target(artifacts.config_json.display().to_string()),
+                );
+                prepared_run
+            }
+            Err(error) => {
+                steps.push(
+                    failed_step(
+                        "prepare_runner",
+                        ExecutionStepKind::PrepareWorkspace,
+                        prepare_runner_started.elapsed().as_millis() as u64,
+                        error.to_string(),
+                    )
+                    .with_target(artifacts.config_json.display().to_string())
                     .with_errors(vec![test_execution_error(
                         TestErrorKind::TestSetupFailed,
                         error.to_string(),
                     )]),
-                retained_paths,
-            );
-            let result = make_test_result(
-                target.clone(),
-                mode,
-                outcome,
-                warnings,
-                steps,
-                started.elapsed().as_millis() as u64,
-            );
-            return Err(TestExecutionFailure::with_payload(error, result));
-        }
-    };
+                );
+                let retained_paths = Some(retain_run_artifacts(&artifacts));
+                let outcome = with_retained_artifacts(
+                    ExecutionOutcome::new(ExecutionStatus::Failed)
+                        .with_diagnostics(vec![error.to_string()])
+                        .with_errors(vec![test_execution_error(
+                            TestErrorKind::TestSetupFailed,
+                            error.to_string(),
+                        )]),
+                    retained_paths,
+                );
+                let result = make_test_result(
+                    target.clone(),
+                    mode,
+                    outcome,
+                    warnings,
+                    steps,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(TestExecutionFailure::with_payload(error, result));
+            }
+        };
 
     debug!(path = %artifacts.run_dir.display(), "launching enterprise test run");
-    log_live_stage("test: enterprise run", "[Enterprise] running test runner");
+    log_live_stage(
+        ProgressPhase::Test,
+        None,
+        "test: enterprise run",
+        "[Enterprise] running test runner",
+    );
     let run_started = Instant::now();
     let enterprise_runner = crate::platform::process::ProcessExecutor;
     let platform_launch = build_platform_launch(&args.execution.launch, &prepared_run, &artifacts);
@@ -389,9 +380,8 @@ pub(super) fn run_tests(
         &prepared_run,
         &platform_launch,
         &enterprise_runner,
-        args.execution
-            .client_mode
-            .unwrap_or(LaunchClientModeRequest::Thin),
+        client_mode,
+        client_address,
         args.execution.timeouts.total_ms,
     ) {
         Ok(dsl) => dsl,
@@ -409,7 +399,7 @@ pub(super) fn run_tests(
                     error.to_string(),
                 )]),
             );
-            let retained_paths = retain_run_artifacts(config, &artifacts).ok();
+            let retained_paths = Some(retain_run_artifacts(&artifacts));
             let outcome = with_retained_artifacts(
                 ExecutionOutcome::new(ExecutionStatus::Failed)
                     .with_diagnostics(vec![error.to_string()])
@@ -439,7 +429,7 @@ pub(super) fn run_tests(
     let platform_result = match enterprise.run_launch(&platform_launch) {
         Ok(result) => {
             steps.push(
-                if result.process.exit_code == 0 {
+                if result.process.outcome().is_ok() {
                     succeeded_step(
                         "run",
                         ExecutionStepKind::PlatformCommand,
@@ -459,85 +449,24 @@ pub(super) fn run_tests(
             result
         }
         Err(error) => {
-            let (kind, app_error, interruption, status) = enterprise_error_kind(error);
-            let mut step = failed_step(
-                "run",
-                ExecutionStepKind::PlatformCommand,
-                run_started.elapsed().as_millis() as u64,
-                app_error.to_string(),
-            )
-            .with_target(artifacts.platform_log.display().to_string());
-            if let Some(kind) = kind.clone() {
-                step = step.with_errors(vec![test_execution_error(kind, app_error.to_string())]);
-            }
-            steps.push(step);
-            let (report, export_error, export_interruption) = if junit_output.is_some() {
-                let parse_started = Instant::now();
-                let parsed = parse_junit_report(&artifacts, true);
-                let report = parsed.result.payload;
-                if let Some(report) = &report {
-                    steps.push(
-                        succeeded_step(
-                            "parse_junit",
-                            ExecutionStepKind::ParseOutput,
-                            parse_started.elapsed().as_millis() as u64,
-                            format!("parsed {} test cases", report.summary.total),
-                        )
-                        .with_target(artifacts.junit_xml.display().to_string()),
-                    );
-                } else {
-                    let message = parsed
-                        .result
-                        .errors
-                        .first()
-                        .map_or("JUnit report could not be parsed", |error| {
-                            error.message.as_str()
-                        });
-                    steps.push(
-                        failed_step(
-                            "parse_junit",
-                            ExecutionStepKind::ParseOutput,
-                            parse_started.elapsed().as_millis() as u64,
-                            message,
-                        )
-                        .with_target(artifacts.junit_xml.display().to_string())
-                        .with_errors(parsed.result.errors),
-                    );
-                }
-                let (export_error, export_interruption) = export_junit(
-                    context,
-                    junit_output.as_ref(),
-                    parsed.bytes.as_deref(),
-                    report.is_some(),
-                    &mut steps,
-                    &mut warnings,
-                );
-                (report, export_error, export_interruption)
-            } else {
-                (None, None, None)
-            };
-            let retained_paths = retain_run_artifacts(config, &artifacts).ok();
-            let mut outcome =
-                ExecutionOutcome::new(status).with_diagnostics(vec![app_error.to_string()]);
-            if let Some(kind) = kind {
-                outcome =
-                    outcome.with_errors(vec![test_execution_error(kind, app_error.to_string())]);
-            }
-            if let Some(interruption) = interruption {
-                outcome = outcome.with_interruptions(vec![interruption]);
-            }
-            if let Some(report) = report {
-                outcome = outcome
-                    .with_metrics(ExecutionMetrics::from(&report.summary))
-                    .with_payload(match mode {
-                        TestOutputMode::Full => report,
-                        TestOutputMode::Compact => compact_report(&report),
-                    });
-            }
-            let outcome = with_retained_artifacts(
-                with_junit_export(outcome, export_error.as_ref(), export_interruption),
-                retained_paths,
+            let failure = enterprise_failure(error);
+            let step_errors = failure.step_errors();
+            let EnterpriseFailure {
+                error: app_error,
+                outcome,
+            } = failure;
+            steps.push(
+                failed_step(
+                    "run",
+                    ExecutionStepKind::PlatformCommand,
+                    run_started.elapsed().as_millis() as u64,
+                    app_error.to_string(),
+                )
+                .with_target(artifacts.platform_log.display().to_string())
+                .with_errors(step_errors),
             );
+            let retained_paths = Some(retain_run_artifacts(&artifacts));
+            let outcome = with_retained_artifacts(outcome, retained_paths);
             let result = make_test_result(
                 target,
                 mode,
@@ -551,17 +480,48 @@ pub(super) fn run_tests(
     };
 
     if matches!(prepared_run, PreparedRun::Vanessa { .. }) {
-        resolve_vanessa_junit_path(&mut artifacts);
         if let Err(warning) = materialize_vanessa_runner_log(&artifacts) {
             warnings.push(warning);
         }
     }
 
-    debug!(path = %artifacts.junit_xml.display(), "parsing JUnit report");
+    let report_path = if yaxunit {
+        super::checked_junit_path(&artifacts).map(|path| {
+            if let Some(path) = path {
+                artifacts.junit_xml = path;
+            }
+        })
+    } else {
+        resolve_vanessa_junit_path(&mut artifacts)
+    };
+
+    let parse_target = if report_path.is_ok() {
+        &artifacts.junit_xml
+    } else {
+        &artifacts.run_dir
+    };
+    debug!(path = %parse_target.display(), "parsing JUnit report");
     let parse_junit_started = Instant::now();
-    let parsed_junit = parse_junit_report(&artifacts, junit_output.is_some());
-    let junit_bytes = parsed_junit.bytes;
-    let junit_parse = parsed_junit.result;
+    let mut junit_parse = match report_path {
+        Ok(()) => parse_junit_report(&artifacts),
+        Err(error) => {
+            crate::parsers::NormalizedParse::default().with_errors(vec![test_execution_error(
+                TestErrorKind::JunitMalformed,
+                error.to_string(),
+            )])
+        }
+    };
+    if !yaxunit
+        && junit_parse.payload.as_ref().is_some_and(|report| {
+            report.summary.total == 0 && report.suites.iter().all(|suite| suite.problems.is_empty())
+        })
+    {
+        junit_parse.payload = None;
+        junit_parse.errors.push(test_execution_error(
+            TestErrorKind::JunitEmpty,
+            "JUnit report is empty",
+        ));
+    }
     let mut report = match junit_parse.payload {
         Some(report) => {
             steps.push(
@@ -571,16 +531,21 @@ pub(super) fn run_tests(
                     parse_junit_started.elapsed().as_millis() as u64,
                     format!("parsed {} test cases", report.summary.total),
                 )
-                .with_target(artifacts.junit_xml.display().to_string()),
+                .with_target(parse_target.display().to_string()),
             );
             report
         }
         None => {
-            let error = junit_parse
+            let mut error = junit_parse
                 .errors
                 .first()
                 .cloned()
                 .expect("junit parse error");
+            error.message = sanitize_text_full(&error.message, config);
+            error.details.extend(junit_parse.diagnostics);
+            for detail in &mut error.details {
+                *detail = sanitize_text_full(detail, config);
+            }
             let kind =
                 TestErrorKind::from_code(&error.code).unwrap_or(TestErrorKind::JunitMalformed);
             let message = error.message.clone();
@@ -591,37 +556,27 @@ pub(super) fn run_tests(
                     parse_junit_started.elapsed().as_millis() as u64,
                     message.clone(),
                 )
-                .with_target(artifacts.junit_xml.display().to_string())
-                .with_errors(vec![error
-                    .clone()
-                    .with_details(junit_parse.diagnostics.clone())]),
+                .with_target(parse_target.display().to_string())
+                .with_errors(vec![error.clone()]),
             );
-            let retained_paths = retain_run_artifacts(config, &artifacts).ok();
+            let retained_paths = Some(retain_run_artifacts(&artifacts));
             let diagnostics = collect_diagnostics(&platform_result, vec![message.clone()], config);
             let outcome = with_retained_artifacts(
                 ExecutionOutcome::new(test_execution_status(Some(kind.clone()), false))
                     .with_diagnostics(diagnostics)
-                    .with_errors(vec![error.with_details(junit_parse.diagnostics)]),
+                    .with_errors(vec![error]),
                 retained_paths,
-            );
-            let (export_error, export_interruption) = export_junit(
-                context,
-                junit_output.as_ref(),
-                junit_bytes.as_deref(),
-                false,
-                &mut steps,
-                &mut warnings,
             );
             let result = make_test_result(
                 target,
                 mode,
-                with_junit_export(outcome, export_error.as_ref(), export_interruption),
+                outcome,
                 warnings,
                 steps,
                 started.elapsed().as_millis() as u64,
             );
             return Err(TestExecutionFailure::with_payload(
-                export_error.unwrap_or(AppError::Runtime(message)),
+                AppError::Runtime(message),
                 result,
             ));
         }
@@ -634,55 +589,54 @@ pub(super) fn run_tests(
         &mut warnings,
         &mut steps,
     );
-
-    let (export_error, export_interruption) = export_junit(
-        context,
-        junit_output.as_ref(),
-        junit_bytes.as_deref(),
-        true,
-        &mut steps,
-        &mut warnings,
-    );
+    mask_report(&mut report, config);
 
     let rendered_report = match mode {
         TestOutputMode::Full => report.clone(),
         TestOutputMode::Compact => compact_report(&report),
     };
 
-    let has_test_failures = report.summary.failed > 0 || report.summary.errors > 0;
-    let process_failed = platform_result.process.exit_code != 0;
+    let has_test_failures = report.summary.failed > 0
+        || report.summary.errors > 0
+        || report.suites.iter().any(|suite| !suite.problems.is_empty());
+    let process_failed = platform_result.process.outcome().is_err();
     let diagnostics = collect_diagnostics(&platform_result, Vec::new(), config);
 
-    if process_failed || has_test_failures {
+    let failed = if has_test_failures && (yaxunit || !process_failed) {
+        Some((
+            TestErrorKind::TestFailures,
+            "test run reported failures".to_owned(),
+        ))
+    } else if process_failed {
+        Some((
+            TestErrorKind::EnterpriseExitedNonZero,
+            format!(
+                "enterprise test run exited with code {}",
+                platform_result.process.exit_code
+            ),
+        ))
+    } else if report.summary.total == 0 && yaxunit {
+        Some((
+            TestErrorKind::NoTestsSelected,
+            "JUnit reported no selected tests".to_owned(),
+        ))
+    } else {
+        None
+    };
+    if let Some((kind, message)) = failed {
         debug!(
             process_failed,
             has_test_failures, "retaining failed test artifacts"
         );
-        let retained_paths = retain_run_artifacts(config, &artifacts).ok();
-        let kind = if process_failed {
-            TestErrorKind::EnterpriseExitedNonZero
-        } else {
-            TestErrorKind::TestFailures
-        };
+        let retained_paths = Some(retain_run_artifacts(&artifacts));
         let outcome = with_retained_artifacts(
             ExecutionOutcome::new(test_execution_status(Some(kind.clone()), false))
                 .with_diagnostics(diagnostics)
-                .with_errors(vec![test_execution_error(
-                    kind,
-                    if process_failed {
-                        format!(
-                            "enterprise test run exited with code {}",
-                            platform_result.process.exit_code
-                        )
-                    } else {
-                        "test run reported failures".to_owned()
-                    },
-                )])
+                .with_errors(vec![test_execution_error(kind, message.clone())])
                 .with_metrics(ExecutionMetrics::from(&report.summary))
                 .with_payload(rendered_report),
             retained_paths,
         );
-        let outcome = with_junit_export(outcome, export_error.as_ref(), export_interruption);
         let result = make_test_result(
             target,
             mode,
@@ -692,79 +646,102 @@ pub(super) fn run_tests(
             started.elapsed().as_millis() as u64,
         );
         return Err(TestExecutionFailure::with_payload(
-            export_error.unwrap_or(AppError::Runtime(if process_failed {
-                format!(
-                    "enterprise test run exited with code {}",
-                    platform_result.process.exit_code
-                )
-            } else {
-                "test run reported failures".to_owned()
-            })),
+            AppError::Runtime(message),
             result,
         ));
     }
 
-    if let Some(error) = export_error {
-        let retained_paths = retain_run_artifacts(config, &artifacts).ok();
-        let outcome = with_retained_artifacts(
-            with_junit_export(
-                ExecutionOutcome::new(ExecutionStatus::Succeeded)
+    if retain_junit {
+        if let Err(error) = validate_retained_junit(config, runner_id, &artifacts) {
+            let result = make_test_result(
+                target,
+                mode,
+                ExecutionOutcome::new(ExecutionStatus::Failed)
                     .with_diagnostics(diagnostics)
+                    .with_errors(vec![test_execution_error(
+                        TestErrorKind::TestSetupFailed,
+                        error.to_string(),
+                    )])
                     .with_metrics(ExecutionMetrics::from(&report.summary))
                     .with_payload(rendered_report),
-                Some(&error),
-                export_interruption,
-            ),
-            retained_paths,
-        );
-        let result = make_test_result(
-            target,
-            mode,
-            outcome,
-            warnings,
-            steps,
-            started.elapsed().as_millis() as u64,
-        );
-        return Err(TestExecutionFailure::with_payload(error, result));
+                warnings,
+                steps,
+                started.elapsed().as_millis() as u64,
+            );
+            return Err(TestExecutionFailure::with_payload(error, result));
+        }
     }
 
-    debug!(path = %artifacts.run_dir.display(), "cleaning successful test run directory");
-    cleanup_run_dir(&artifacts);
+    let outcome = ExecutionOutcome::new(ExecutionStatus::Succeeded)
+        .with_diagnostics(diagnostics)
+        .with_metrics(ExecutionMetrics::from(&report.summary))
+        .with_payload(rendered_report);
+    let outcome = if retain_junit {
+        let _ = fs::remove_file(&artifacts.sentinel);
+        outcome.with_artifacts(retain_run_artifacts(&artifacts))
+    } else {
+        debug!(path = %artifacts.run_dir.display(), "cleaning successful test run directory");
+        cleanup_run_dir(&artifacts);
+        outcome
+    };
     Ok(make_test_result(
         target,
         mode,
-        with_junit_export(
-            ExecutionOutcome::new(ExecutionStatus::Succeeded)
-                .with_diagnostics(diagnostics)
-                .with_metrics(ExecutionMetrics::from(&report.summary))
-                .with_payload(rendered_report),
-            None,
-            export_interruption,
-        ),
+        outcome,
         warnings,
         steps,
         started.elapsed().as_millis() as u64,
     ))
 }
 
+fn validate_retained_run_root(config: &AppConfig, runner_id: &str) -> Result<PathBuf, AppError> {
+    use crate::support::path::nearest_existing_canonical_path;
+
+    let inspect = |path: &Path| {
+        nearest_existing_canonical_path(path).map_err(|error| {
+            AppError::Validation(format!("cannot resolve the test directory: {error}"))
+        })
+    };
+    let root = inspect(&config.base_path)?;
+    let runs = inspect(&test_runs_root(config, runner_id))?;
+    if !runs.starts_with(&root) || runs == root {
+        return Err(AppError::Validation(
+            "--retain-junit requires the test runs directory inside the project".to_owned(),
+        ));
+    }
+    Ok(runs)
+}
+
+fn validate_retained_junit(
+    config: &AppConfig,
+    runner_id: &str,
+    artifacts: &RunArtifacts,
+) -> Result<(), AppError> {
+    let runs = validate_retained_run_root(config, runner_id)?;
+    let run_name = artifacts.run_dir.file_name().expect("the unique run ID");
+    let expected = runs.join(run_name);
+    let dir = artifacts.run_dir.canonicalize().ok();
+    let report = artifacts.junit_xml.canonicalize().ok();
+    if dir.as_ref() != Some(&expected)
+        || report.as_ref() != Some(&expected.join("report.xml"))
+        || !artifacts.junit_xml.is_file()
+    {
+        return Err(AppError::Runtime(
+            "cannot retain the JUnit report in its own project run directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Что можно доказать о готовой базе, не запуская платформу.
 ///
-/// Автономная цель отказывается сразу: тесты поднимают клиент предприятия по строке
-/// подключения, а прямой шлюз автономного сервера раннер пока не использует.
-///
-/// Дальше проверка строгая только у файловой базы: каталог обязан нести `1Cv8.1CD`.
-/// У серверной такой проверки нет, и это принятая уступка по переносимости — публичный
-/// контракт подключения не несёт учётных данных администрирования кластера, поэтому
+/// Проверка строгая только у файловой базы: каталог обязан нести `1Cv8.1CD`.
+/// У серверной и автономной такой проверки нет, и это принятая уступка по переносимости —
+/// публичный контракт подключения не несёт учётных данных администрирования кластера, поэтому
 /// доказать существование именованной серверной базы заранее нечем, кроме
 /// ложноположительной проверки TCP или новой внешней зависимости. Её доступность
 /// устанавливает само подключение движка тестов и его типизированные ошибки процесса.
 fn validate_prepared_infobase(config: &AppConfig) -> Result<(), AppError> {
-    if config.target_kind() == crate::domain::capability::TargetKind::Standalone {
-        return Err(AppError::capability_for(
-            CapabilityReason::Soon,
-            "tests start an enterprise client by the connection string; the direct gate of a standalone server is not used by the runner yet (#205) — run tests against a File= or Srvr= target",
-        ));
-    }
     let connection = config.v8_connection();
     let Some(file_path) = connection.file_path() else {
         return Ok(());
@@ -777,37 +754,5 @@ fn validate_prepared_infobase(config: &AppConfig) -> Result<(), AppError> {
             "prepared file infobase is unavailable: expected '{}'",
             marker.display()
         )))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::with_junit_export;
-    use crate::domain::execution::{ExecutionOutcome, ExecutionStatus};
-    use crate::domain::test::{TestErrorKind, TestReport};
-    use crate::support::error::AppError;
-
-    #[test]
-    fn junit_export_failure_keeps_original_run_status_and_error() {
-        let outcome =
-            ExecutionOutcome::<TestReport>::new(ExecutionStatus::TimedOut).with_errors(vec![
-                crate::domain::test::test_execution_error(
-                    TestErrorKind::EnterpriseTimedOut,
-                    "run timed out",
-                ),
-            ]);
-        let error = AppError::Runtime("failed to publish JUnit".to_owned());
-
-        let outcome = with_junit_export(outcome, Some(&error), None);
-
-        assert_eq!(outcome.status, ExecutionStatus::TimedOut);
-        assert_eq!(
-            outcome.errors[0].code,
-            TestErrorKind::JunitExportFailed.code()
-        );
-        assert_eq!(
-            outcome.errors[1].code,
-            TestErrorKind::EnterpriseTimedOut.code()
-        );
     }
 }

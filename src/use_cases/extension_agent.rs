@@ -11,19 +11,25 @@
 //! 15.09.2026). Перестановка узнаётся по типам значений, а не по тексту, и
 //! выправляется; запись, где ни один из двух ключей не логический, — отказ.
 
+mod gate;
+
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::config::model::AppConfig;
 use crate::domain::extensions::InstalledExtension;
-use crate::platform::agent::{AgentMessageType, AgentReply, WaitPolicy};
+use crate::platform::agent::{
+    AgentError, AgentErrorType, AgentMessageType, AgentReply, WaitPolicy,
+};
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
 use crate::use_cases::agent_session::{
-    argument, connect, run_command, transcript_log, wait_policy, AgentHandle,
+    argument, connect, critical_failure, run_command, run_critical, run_critical_typed,
+    transcript_log, wait_policy, AgentHandle,
 };
 use crate::use_cases::context::ExecutionContext;
+use crate::use_cases::interruption::Deferrals;
 
 pub(crate) struct ExtensionAgent {
     handle: AgentHandle,
@@ -39,13 +45,22 @@ impl ExtensionAgent {
         let wait = wait_policy(context);
         let log = transcript_log(config, "extensions")?;
         let mut utilities = PlatformUtilities::from_config(config);
-        let handle = connect(config, &mut utilities, v8, log, &wait)?;
+        let handle = connect(context, config, &mut utilities, v8, log, &wait, None)?;
         Ok(Self { handle, wait })
     }
 
     /// `properties get --all-extensions | --extension=<name>`.
     pub(crate) fn inventory(
         &mut self,
+        name: Option<&str>,
+    ) -> Result<Vec<InstalledExtension>, AppError> {
+        Self::inventory_on(&mut self.handle, &self.wait, name)
+    }
+
+    /// Тот же запрос в сессии, которой владеет вызывающий сценарий.
+    pub(crate) fn inventory_on(
+        handle: &mut AgentHandle,
+        wait: &WaitPolicy,
         name: Option<&str>,
     ) -> Result<Vec<InstalledExtension>, AppError> {
         let command = match name {
@@ -55,64 +70,143 @@ impl ExtensionAgent {
             ),
             None => "config extensions properties get --all-extensions".to_owned(),
         };
-        let reply = run_command(&mut self.handle, &command, &self.wait)?;
+        let reply = run_command(handle, &command, wait)?;
         parse_properties(&reply)
     }
 
     /// `properties set --safe-mode=no --unsafe-action-protection=no`.
-    pub(crate) fn disable_safety(&mut self, name: &str) -> Result<(), AppError> {
-        self.run(&format!(
-            "config extensions properties set --extension={} --safe-mode=no --unsafe-action-protection=no",
+    pub(crate) fn disable_safety(
+        &mut self,
+        action: &str,
+        name: &str,
+        deferrals: &mut Deferrals,
+    ) -> Result<(), AppError> {
+        let command = format!(
+            "config extensions properties set --extension={} --safe-mode=no \
+             --unsafe-action-protection=no",
             argument(name)
-        ))
+        );
+        self.run(action, &command, deferrals)
     }
 
-    pub(crate) fn set_active(&mut self, name: &str, active: bool) -> Result<(), AppError> {
-        self.run(&format!(
+    pub(crate) fn set_active(
+        &mut self,
+        action: &str,
+        name: &str,
+        active: bool,
+        deferrals: &mut Deferrals,
+    ) -> Result<(), AppError> {
+        let command = format!(
             "config extensions properties set --extension={} --active={}",
             argument(name),
             if active { "yes" } else { "no" }
-        ))
+        );
+        self.run(action, &command, deferrals)
     }
 
-    /// Агент требует синоним в форме `NStr()` и не принимает ни пустой, ни простую строку
-    /// (замер 15.09.2026: `--synonym="ru='X'; en='X'"` проходит, `--synonym=X` — нет).
-    /// Простой синоним заворачивается в обе поставляемые локали; без синонима им
-    /// становится имя.
+    /// Конфигуратор перебирает формы после безопасного `LanguageNotFound` (#518).
+    /// Шлюз сначала читает коды языков, поскольку отказ на создании может оставить
+    /// расширение (#656, #676). Без синонима используется имя.
     pub(crate) fn create(
         &mut self,
+        action: &str,
         name: &str,
         name_prefix: &str,
         synonym: Option<&str>,
         purpose: Option<&str>,
+        deferrals: &mut Deferrals,
     ) -> Result<(), AppError> {
-        let mut command = format!(
-            "config extensions create --extension={} --name-prefix={} --synonym={}",
-            argument(name),
-            argument(name_prefix),
-            argument(&nstr_synonym(synonym.unwrap_or(name)))
-        );
-        if let Some(purpose) = purpose {
-            command.push_str(&format!(" --purpose={}", argument(purpose)));
+        let synonym = synonym.unwrap_or(name);
+        if let Some(exchange) = self.handle.gate_exchange().cloned() {
+            if [name, name_prefix, synonym, purpose.unwrap_or_default()]
+                .iter()
+                .any(|value| value.contains(['\r', '\n', '\0']))
+            {
+                return Err(AppError::Validation(
+                    "SSH gate extension arguments must be a single line without NUL".to_owned(),
+                ));
+            }
+            let form = gate::prepare_synonym(&mut self.handle, &exchange, &self.wait, synonym)?;
+            let command = create_command(name, name_prefix, &form, purpose, gate::shell_argument);
+            return run_critical_typed(&mut self.handle, action, &command, &self.wait, deferrals)
+                .map(|_| ())
+                .map_err(|error| {
+                    let uncertain = matches!(
+                        &error,
+                        AgentError::Command { .. }
+                            | AgentError::Transport { .. }
+                            | AgentError::SessionClosed { .. }
+                            | AgentError::TimedOut { .. }
+                            | AgentError::InvalidReply { .. }
+                            | AgentError::NoTerminalMessage { .. }
+                            | AgentError::Question { .. }
+                            | AgentError::Canceled { .. }
+                    );
+                    let failure = critical_failure(action, error);
+                    if uncertain {
+                        failure.with_context(
+                            "the SSH gate may have changed the extension inventory; check with extensions list",
+                        )
+                    } else {
+                        failure
+                    }
+                });
         }
-        self.run(&command)
+        let (mut form, fallbacks) = synonym_forms(synonym);
+        let tried_every_language = !fallbacks.is_empty();
+        for fallback in fallbacks {
+            let command = create_command(name, name_prefix, &form, purpose, argument);
+            match run_critical_typed(&mut self.handle, action, &command, &self.wait, deferrals) {
+                Ok(_) => return Ok(()),
+                // Отмена, пришедшая за время отказа, останавливает перебор: база не тронута.
+                Err(error) if is_language_refusal(&error) => {
+                    self.wait
+                        .refuse_if_cancelled(action)
+                        .map_err(AppError::from)?;
+                    form = fallback;
+                }
+                Err(error) => return Err(critical_failure(action, error)),
+            }
+        }
+        let command = create_command(name, name_prefix, &form, purpose, argument);
+        run_critical_typed(&mut self.handle, action, &command, &self.wait, deferrals)
+            .map(|_| ())
+            .map_err(|error| {
+                let hint = (tried_every_language && is_language_refusal(&error))
+                    .then_some(NO_SHIPPED_LANGUAGE);
+                let failure = critical_failure(action, error);
+                match hint {
+                    Some(hint) => failure.with_context(hint),
+                    None => failure,
+                }
+            })
     }
 
-    pub(crate) fn delete(&mut self, name: &str) -> Result<(), AppError> {
-        self.run(&format!(
-            "config extensions delete --extension={}",
-            argument(name)
-        ))
+    pub(crate) fn delete(
+        &mut self,
+        action: &str,
+        name: &str,
+        deferrals: &mut Deferrals,
+    ) -> Result<(), AppError> {
+        let command = format!("config extensions delete --extension={}", argument(name));
+        self.run(action, &command, deferrals)
     }
 
-    pub(crate) fn close(self) {
-        self.handle.finish(&self.wait);
+    pub(crate) fn close(self, context: &ExecutionContext) {
+        self.handle.finish(context, &self.wait);
     }
 
     /// Команды, меняющие состав или свойства расширений: фаза критическая, её не
-    /// бросают на полпути. Чтение (`properties`, `list`) идёт мимо этого пути.
-    fn run(&mut self, command: &str) -> Result<(), AppError> {
-        run_command(&mut self.handle, command, &self.wait.critical()).map(|_| ())
+    /// бросают на полпути. Отмену, которую команда отложила, учёт сценария получает под его
+    /// словом `action` — тем же, что у `ibcmd`. Чтение (`properties`, `list`) идёт мимо
+    /// этого пути.
+    fn run(
+        &mut self,
+        action: &str,
+        command: &str,
+        deferrals: &mut Deferrals,
+    ) -> Result<(), AppError> {
+        run_critical(&mut self.handle, action, command, &self.wait, deferrals).map(|_| ())
     }
 }
 
@@ -136,14 +230,62 @@ fn straighten_gate_record(record: &Value) -> Value {
     fixed
 }
 
-/// Уже многоязычная строка (`ru='…'`) передаётся как есть, простая — заворачивается.
-fn nstr_synonym(value: &str) -> String {
-    if value.contains("='") {
-        value.to_owned()
-    } else {
-        let escaped = value.replace('\'', "''");
-        format!("ru='{escaped}'; en='{escaped}'")
+/// Отказ простому синониму, когда в конфигурации нет ни одного из языков, которыми раннер
+/// заворачивает его.
+const NO_SHIPPED_LANGUAGE: &str = "the configuration has neither the ru nor the en language: pass --synonym in the NStr form with a language it has, for example --synonym \"uk='...'\"";
+
+/// Формы синонима в порядке проб: первая и запасные. Уже многоязычная строка (`ru='…'`)
+/// передаётся как есть и без запасных; простая заворачивается в обе поставляемые локали, а
+/// конфигурации, где какой-то из них нет, достаётся форма с одной.
+fn synonym_forms(value: &str) -> (String, Vec<String>) {
+    if names_a_language(value) {
+        return (value.to_owned(), Vec::new());
     }
+    let escaped = value.replace('\'', "''");
+    (
+        format!("ru='{escaped}'; en='{escaped}'"),
+        vec![format!("ru='{escaped}'"), format!("en='{escaped}'")],
+    )
+}
+
+/// Начинается ли строка с кода языка в форме `NStr()`. Сочетание `='` в середине простого текста
+/// языка не называет.
+fn names_a_language(value: &str) -> bool {
+    value
+        .trim_start()
+        .split_once("='")
+        .is_some_and(|(code, _)| {
+            !code.is_empty() && code.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+}
+
+fn create_command(
+    name: &str,
+    name_prefix: &str,
+    synonym: &str,
+    purpose: Option<&str>,
+    quote: fn(&str) -> String,
+) -> String {
+    let mut command = format!(
+        "config extensions create --extension={} --name-prefix={} --synonym={}",
+        quote(name),
+        quote(name_prefix),
+        quote(synonym)
+    );
+    if let Some(purpose) = purpose {
+        command.push_str(&format!(" --purpose={}", quote(purpose)));
+    }
+    command
+}
+
+fn is_language_refusal(error: &AgentError) -> bool {
+    matches!(
+        error,
+        AgentError::Command {
+            error_type: AgentErrorType::LanguageNotFound,
+            ..
+        }
+    )
 }
 
 fn parse_properties(reply: &AgentReply) -> Result<Vec<InstalledExtension>, AppError> {
@@ -208,18 +350,36 @@ fn parse_properties(reply: &AgentReply) -> Result<Vec<InstalledExtension>, AppEr
 
 #[cfg(test)]
 mod tests {
-    use super::{nstr_synonym, parse_properties};
+    use super::{parse_properties, synonym_forms};
 
     #[test]
-    fn a_plain_synonym_is_wrapped_and_an_nstr_one_is_kept() {
-        assert_eq!(nstr_synonym("Проба"), "ru='Проба'; en='Проба'");
-        assert_eq!(nstr_synonym("ru='Проба'"), "ru='Проба'");
+    fn a_plain_synonym_is_wrapped_with_fallbacks_and_an_nstr_one_is_kept() {
+        assert_eq!(
+            synonym_forms("Про'ба"),
+            (
+                "ru='Про''ба'; en='Про''ба'".to_owned(),
+                vec!["ru='Про''ба'".to_owned(), "en='Про''ба'".to_owned()],
+            )
+        );
+        assert_eq!(
+            synonym_forms("uk='Проба'"),
+            ("uk='Проба'".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            synonym_forms("look =' odd"),
+            (
+                "ru='look ='' odd'; en='look ='' odd'".to_owned(),
+                vec![
+                    "ru='look ='' odd'".to_owned(),
+                    "en='look ='' odd'".to_owned(),
+                ],
+            )
+        );
     }
 
     fn reply(json: &str) -> crate::platform::agent::AgentReply {
         crate::platform::agent::AgentReply {
             messages: serde_json::from_str(json).expect("messages"),
-            deferred_interruption: None,
         }
     }
 

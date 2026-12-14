@@ -1,3 +1,6 @@
+mod cfe_target;
+mod vendor_update;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,23 +16,27 @@ use crate::domain::execution::{
 };
 use crate::domain::load::{
     CompatibilityState, LoadExecutionMetadata, LoadMode, LoadResult, LoadTargetKind,
+    UploadArtifactType,
 };
+use crate::domain::progress::ProgressPhase;
 use crate::platform::designer::DesignerDsl;
 use crate::platform::extension_inventory::parse_extension_inventory;
-use crate::platform::ibcmd::{IbcmdConnection, IbcmdDsl};
 use crate::platform::locator::UtilityType;
 use crate::platform::process::ProcessRunner;
 use crate::platform::result::PlatformCommandResult;
 use crate::platform::utilities::PlatformUtilities;
-use crate::support::error::AppError;
+use crate::support::error::{AppError, CancelledAt};
 use crate::support::path::normalize_windows_verbatim_path;
 use crate::support::temp::platform_logs_dir;
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
+use crate::use_cases::dump_config::helpers::build_ibcmd_dsl;
+use crate::use_cases::extension_identity::upload_extension_name;
 use crate::use_cases::ibcmd_diagnostics::format_ibcmd_failure_details;
 use crate::use_cases::interruption::{
-    cancellation_record, deferred_process_interruption, SafePoint, SafePointCancel,
+    cancelled_outcome, deferred_process_interruption, SafePoint, SafePointCancel,
 };
 use crate::use_cases::progress::log_live_stage;
+use crate::use_cases::provider_selection::stamp_session;
 use crate::use_cases::request::LoadRequest;
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
 
@@ -37,8 +44,9 @@ const SUPPORTED_LOAD_ERROR: &str =
     "load currently supports only the Designer provider and format=DESIGNER";
 const UNSUPPORTED_EXTERNAL_ARTIFACTS_ERROR: &str =
     "load currently supports only .cf and .cfe artifacts";
-const UNSUPPORTED_UPDATE_MODE_ERROR: &str =
-    "load --mode update is not supported; use --mode load or --mode merge";
+const CFE_REQUIRES_EXTENSION_ERROR: &str = ".cfe artifacts require --ref <name>";
+const UPDATE_REQUIRES_MAIN: &str =
+    "upload --mode update requires a main-configuration distribution .cf or update .cfu; use --mode combine --ref <name> for extensions";
 
 pub fn execute(
     context: &ExecutionContext,
@@ -53,7 +61,10 @@ pub fn execute(
         extension = args.extension.as_deref().unwrap_or("<none>"),
         "executing load use case"
     );
-    stamp_dispatch(run_load(context, config, args), context.work())
+    stamp_dispatch(
+        stamp_session(run_load(context, config, args), context),
+        context.work(),
+    )
 }
 
 type LoadExecutionFailure = UseCaseFailure<LoadResult>;
@@ -62,12 +73,18 @@ type LoadExecutionFailure = UseCaseFailure<LoadResult>;
 struct ResolvedLoadRequest {
     mode: LoadMode,
     artifact_path: PathBuf,
-    artifact_type: ArtifactBuildMode,
+    artifact_type: UploadArtifactType,
     target_kind: LoadTargetKind,
-    settings_path: Option<PathBuf>,
+    settings: Option<ResolvedSettings>,
     extension: Option<String>,
     /// Name of the vendor configuration, when the caller stated it.
     vendor_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedSettings {
+    Merge(PathBuf),
+    Update { source: PathBuf, bytes: Vec<u8> },
 }
 
 impl ResolvedLoadRequest {
@@ -77,6 +94,9 @@ impl ResolvedLoadRequest {
     /// platform refuses the comparison without that name (measured on 8.3.27.2074). No name,
     /// no probe — and no guess either.
     fn comparison_name(&self) -> Option<&str> {
+        if self.mode == LoadMode::Update {
+            return None;
+        }
         match self.target_kind {
             LoadTargetKind::Configuration => self.vendor_name.as_deref(),
             LoadTargetKind::Extension => self.extension.as_deref(),
@@ -92,6 +112,21 @@ fn run_load(
 ) -> UseCaseResult<LoadResult> {
     let started = Instant::now();
     let request_snapshot = request_snapshot_for_failure_payload(args);
+
+    if let Err(error) = refuse_a_transfer_file(&args.artifact_path) {
+        let message = error.to_string();
+        return Err(LoadExecutionFailure::with_payload(
+            error,
+            empty_result_from_resolved(
+                &request_snapshot,
+                CompatibilityState::NotProbed,
+                started,
+                Some(message),
+                None,
+                false,
+            ),
+        ));
+    }
 
     if let Some(error) = validate_supported_matrix(config) {
         return Err(LoadExecutionFailure::with_payload(
@@ -138,8 +173,10 @@ fn run_load(
             &resolved,
             CompatibilityState::NotProbed,
             started,
+            // Безопасная точка: фаза записи — `command_boundary`, работа не оборвана.
+            CancelledAt::Boundary,
+            ExecutionInterruptionPhase::CommandBoundary,
             cancel.message().to_owned(),
-            cancel.record(),
             None,
         );
         return Err(LoadExecutionFailure::with_payload(
@@ -196,12 +233,34 @@ fn run_load_selected(
 
     if args.dry_run {
         crate::use_cases::progress::log_live_stage(
+            ProgressPhase::Preview,
+            None,
             "load: preview",
             "[Load] preview only, nothing probed or applied",
         );
         // The next step is the compatibility probe, and the probe is a Designer run against
         // the infobase. A preview must not dispatch it, so the compatibility state stays
         // `not_probed` — a named case, not a guess — and nothing is reported as applied.
+        let diagnostic = if let Some(ResolvedSettings::Update { source, .. }) = &resolved.settings {
+            let designer = DesignerDsl::new(
+                location.path.clone(),
+                config.v8_connection(),
+                utilities.runner_for(UtilityType::V8),
+                None,
+                context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None),
+            );
+            format!(
+                "would run {}; Designer reads a private copy of the validated settings, made in a new directory under {}; then /UpdateDBCfg only after a confirmed version change",
+                designer.preview_update_cfg(&resolved.artifact_path, source),
+                crate::support::temp::temp_root_path(&config.work_path).display(),
+            )
+        } else {
+            format!(
+                "would load {} via {}; compatibility not probed and nothing applied",
+                target_label(&resolved),
+                location.path.display()
+            )
+        };
         let execution = ExecutionOutcome::new(ExecutionStatus::Succeeded)
             .with_payload(LoadExecutionMetadata {
                 applied: false,
@@ -209,11 +268,7 @@ fn run_load_selected(
                 compatibility_state: CompatibilityState::NotProbed,
                 update_db_cfg_ran: false,
             })
-            .with_diagnostics(vec![format!(
-                "would load {} via {}; compatibility not probed and nothing applied",
-                target_label(&resolved),
-                location.path.display()
-            )]);
+            .with_diagnostics(vec![diagnostic]);
         return Ok(LoadResult {
             provider: None,
             provider_dispatched: false,
@@ -226,10 +281,14 @@ fn run_load_selected(
         });
     }
 
-    log_live_stage(
-        "load: compatibility probe",
-        "[Конфигуратор] comparing infobase compatibility",
-    );
+    if resolved.mode != LoadMode::Update {
+        log_live_stage(
+            ProgressPhase::Inspect,
+            None,
+            "load: compatibility probe",
+            "[Конфигуратор] comparing infobase compatibility",
+        );
+    }
     let probe_result = match probe_compatibility(
         context,
         config,
@@ -279,16 +338,77 @@ fn run_load_selected(
         ));
     }
 
+    let read_version = |stage| {
+        let dsl = build_designer_dsl(
+            context,
+            config,
+            &location.path,
+            utilities.runner_for(UtilityType::V8),
+            stage,
+            InterruptionSafetyClass::GracefulThenKill,
+        )
+        .map_err(|(error, _)| error)?;
+        vendor_update::read_working_version(&config.work_path, &dsl)
+    };
+    let version_before = if resolved.mode == LoadMode::Update {
+        Some(read_version("update-version-before").map_err(|error| {
+            let error = error.with_context(
+                "cannot establish the working configuration version before /UpdateCfg",
+            );
+            let result = failed_result_from_resolved(
+                &resolved,
+                compatibility_state,
+                started,
+                &error,
+                ExecutionInterruptionPhase::ProviderCommand,
+                None,
+                false,
+            );
+            LoadExecutionFailure::with_payload(error, result)
+        })?)
+    } else {
+        None
+    };
+
+    let checked_cfe =
+        if let (LoadMode::Load, Some(name)) = (resolved.mode, resolved.extension.as_deref()) {
+            Some(
+                cfe_target::check(
+                    context,
+                    &config.work_path,
+                    &location.path,
+                    utilities.runner_for(UtilityType::V8),
+                    &resolved.artifact_path,
+                    name,
+                )
+                .map_err(|error| {
+                    let result = failed_result_from_resolved(
+                        &resolved,
+                        compatibility_state,
+                        started,
+                        &error,
+                        ExecutionInterruptionPhase::ProviderCommand,
+                        probe_log_path.clone(),
+                        false,
+                    );
+                    LoadExecutionFailure::with_payload(error, result)
+                })?,
+            )
+        } else {
+            None
+        };
+
+    let (apply_action, apply_stage) = match resolved.mode {
+        LoadMode::Load => ("load", "load: apply"),
+        LoadMode::Merge => ("merge", "load: merge"),
+        LoadMode::Update => ("update", "load: update"),
+    };
     let apply_dsl = match build_designer_dsl(
         context,
         config,
         location.path.as_path(),
         utilities.runner_for(UtilityType::V8),
-        match resolved.mode {
-            LoadMode::Load => "load",
-            LoadMode::Merge => "merge",
-            LoadMode::Update => unreachable!("update mode is rejected during validation"),
-        },
+        apply_action,
         InterruptionSafetyClass::CriticalNonAbortable,
     ) {
         Ok(dsl) => dsl,
@@ -306,29 +426,43 @@ fn run_load_selected(
         }
     };
 
-    let apply_stage = match resolved.mode {
-        LoadMode::Load => "load: apply",
-        LoadMode::Merge => "load: merge",
-        LoadMode::Update => unreachable!("update mode is rejected during validation"),
-    };
-    log_live_stage(apply_stage, "[Конфигуратор] applying artifact");
-    let apply_result = match resolved.mode {
-        LoadMode::Load => apply_dsl
-            .load_cfg(&resolved.artifact_path, resolved.extension.as_deref())
-            .map_err(|error| (AppError::from(error), None)),
-        LoadMode::Merge => apply_dsl
-            .merge_cfg(
-                &resolved.artifact_path,
-                resolved
-                    .settings_path
-                    .as_deref()
-                    .expect("merge settings were validated"),
+    log_live_stage(
+        ProgressPhase::Load,
+        None,
+        apply_stage,
+        "[Конфигуратор] applying artifact",
+    );
+    let apply_result = match (resolved.mode, &resolved.settings) {
+        (LoadMode::Load, None) => apply_dsl
+            .load_cfg(
+                checked_cfe.as_ref().map_or(
+                    resolved.artifact_path.as_path(),
+                    cfe_target::CheckedCfe::path,
+                ),
                 resolved.extension.as_deref(),
             )
             .map_err(|error| (AppError::from(error), None)),
-        LoadMode::Update => unreachable!("update mode is rejected during validation"),
+        (LoadMode::Merge, Some(ResolvedSettings::Merge(settings))) => apply_dsl
+            .merge_cfg(
+                &resolved.artifact_path,
+                settings,
+                resolved.extension.as_deref(),
+            )
+            .map_err(|error| (AppError::from(error), None)),
+        (LoadMode::Update, Some(ResolvedSettings::Update { bytes, .. })) => vendor_update::apply(
+            &config.work_path,
+            &apply_dsl,
+            &resolved.artifact_path,
+            bytes,
+        )
+        .map_err(|error| (error, None)),
+        _ => Err((
+            AppError::Runtime("upload settings do not match its validated mode".into()),
+            None,
+        )),
     };
 
+    drop(checked_cfe);
     let apply_result = match apply_result {
         Ok(result) => result,
         Err((error, platform_log_path)) => {
@@ -343,12 +477,6 @@ fn run_load_selected(
             );
             return Err(LoadExecutionFailure::with_payload(error, result));
         }
-    };
-
-    let apply_action = match resolved.mode {
-        LoadMode::Load => "load",
-        LoadMode::Merge => "merge",
-        LoadMode::Update => unreachable!("update mode is rejected during validation"),
     };
 
     if let Err(error) = ensure_platform_success(apply_action, &resolved, &apply_result) {
@@ -366,7 +494,7 @@ fn run_load_selected(
             deferred_process_interruption(
                 ExecutionInterruptionPhase::Apply,
                 &format!("{apply_action} ended"),
-                &apply_result,
+                apply_result.process.interruption,
             ),
         );
         return Err(LoadExecutionFailure::with_payload(error, result));
@@ -375,15 +503,54 @@ fn run_load_selected(
     let apply_deferral = deferred_process_interruption(
         ExecutionInterruptionPhase::Apply,
         "apply completed successfully",
-        &apply_result,
+        apply_result.process.interruption,
     );
+    let version_confirmation = if let Some(before) = version_before {
+        let confirmation = crate::use_cases::interruption::pending_interruption_error(
+            context,
+            "the configuration version after /UpdateCfg",
+        )
+        .map_or_else(|| read_version("update-version-after"), Err)
+        .and_then(|after| {
+            if before == after {
+                Err(AppError::Platform(format!(
+                    "the working configuration version stayed at '{before}'"
+                )))
+            } else {
+                Ok(format!(
+                    "working configuration version changed from '{before}' to '{after}'"
+                ))
+            }
+        });
+        Some(confirmation.map_err(|error| {
+            let error = error.with_context(
+                "/UpdateCfg returned success but the change is unconfirmed; the working configuration may have changed; /UpdateDBCfg was not run",
+            );
+            let mut result = failed_result_from_resolved(
+                &resolved,
+                compatibility_state,
+                started,
+                &error,
+                ExecutionInterruptionPhase::ProviderCommand,
+                apply_result.platform_log_path.clone(),
+                false,
+            );
+            name_deferral(&mut result, apply_deferral.clone());
+            LoadExecutionFailure::with_payload(error, result)
+        })?)
+    } else {
+        None
+    };
+
     if let Some(cancel) = SafePointCancel::noticed(context, SafePoint::Before("update_db_cfg")) {
         let mut result = with_loaded_artifact(interrupted_result_from_resolved(
             &resolved,
             compatibility_state,
             started,
+            // Безопасная точка: фаза записи — `command_boundary`, работа не оборвана.
+            CancelledAt::Boundary,
+            ExecutionInterruptionPhase::CommandBoundary,
             cancel.message().to_owned(),
-            cancel.record(),
             apply_result.platform_log_path.or(probe_log_path),
         ));
         // Если отмена пришла во время загрузки, загрузка её отложила и довела дело до конца;
@@ -421,11 +588,16 @@ fn run_load_selected(
     };
 
     log_live_stage(
+        ProgressPhase::UpdateDb,
+        None,
         "load: update_db_cfg",
         "[Конфигуратор] updating database configuration",
     );
     let update_result = update_dsl
-        .update_db_cfg(resolved.extension.as_deref())
+        .update_db_cfg(
+            resolved.extension.as_deref(),
+            crate::platform::session_list::SessionTerminate::Keep,
+        )
         .map_err(AppError::from);
 
     let update_result = match update_result {
@@ -463,7 +635,7 @@ fn run_load_selected(
             deferred_process_interruption(
                 ExecutionInterruptionPhase::UpdateDbCfg,
                 "update_db_cfg ended",
-                &update_result,
+                update_result.process.interruption,
             ),
         );
         return Err(LoadExecutionFailure::with_payload(error, result));
@@ -472,9 +644,9 @@ fn run_load_selected(
     let update_deferral = deferred_process_interruption(
         ExecutionInterruptionPhase::UpdateDbCfg,
         "update_db_cfg completed successfully",
-        &update_result,
+        update_result.process.interruption,
     );
-    let (deferred_warnings, deferred_interruptions): (Vec<_>, Vec<_>) =
+    let (mut diagnostics, deferred_interruptions): (Vec<_>, Vec<_>) =
         [apply_deferral, update_deferral]
             .into_iter()
             .flatten()
@@ -486,8 +658,9 @@ fn run_load_selected(
             compatibility_state,
             update_db_cfg_ran: true,
         });
-    if !deferred_warnings.is_empty() {
-        execution = execution.with_diagnostics(deferred_warnings);
+    diagnostics.extend(version_confirmation);
+    if !diagnostics.is_empty() {
+        execution = execution.with_diagnostics(diagnostics);
     }
     if !deferred_interruptions.is_empty() {
         execution = execution.with_interruptions(deferred_interruptions);
@@ -531,7 +704,7 @@ fn probe_compatibility(
     // and told it in prose.
     if resolved.target_kind == LoadTargetKind::Extension {
         let presence = installed_extension_state(context, config, utilities, resolved)
-            .map_err(|cancelled| (cancelled, None))?;
+            .map_err(|error| (error, None))?;
         let (state, diagnostic) = match presence {
             ExtensionPresence::Absent => (CompatibilityState::Absent, None),
             ExtensionPresence::Present => (CompatibilityState::Supported, None),
@@ -598,10 +771,9 @@ fn probe_compatibility(
     // The whole classification: the comparison either ran or it did not. Exit zero is the
     // platform's own guarantee, and exactly then it writes the comparison report; every other
     // outcome leaves the state unestablished, whatever sentence the log carries.
-    let state = if result.process.exit_code == 0 {
-        CompatibilityState::Supported
-    } else {
-        CompatibilityState::NotEstablished
+    let state = match result.process.outcome() {
+        Ok(()) => CompatibilityState::Supported,
+        Err(_code) => CompatibilityState::NotEstablished,
     };
     let diagnostic = probe_evidence(&result);
     Ok(ProbeResult {
@@ -619,49 +791,71 @@ enum ExtensionPresence {
     NotEstablished(String),
 }
 
-/// Asks the infobase whether the extension is installed, by its own keyed list. `Err` is only a
-/// cancellation of the list read: it answers nothing about the extension, it ends the command.
+/// Asks the infobase whether the extension is installed, by its own keyed list: `ibcmd` at a
+/// file base, the `extensions list` executor of the target elsewhere (#431).
+///
+/// `NotEstablished` is kept for one case only: the platform was asked and did not answer.
+/// Everything that stops the question before it is asked keeps its own kind as `Err` — a
+/// missing or unsuitable `ibcmd` or agent is the environment's
+/// (INV.WIRE.A-MISSING-TOOL-IS-AN-ENVIRONMENT-FAILURE), an incomplete connection config and an
+/// unnamed extension are the request's — and so does a cancellation of the list read.
 fn installed_extension_state(
     context: &ExecutionContext,
     config: &AppConfig,
     utilities: &mut PlatformUtilities,
     resolved: &ResolvedLoadRequest,
 ) -> Result<ExtensionPresence, AppError> {
+    // `resolve_request` already refuses a `.cfe` without `--ref`; this keeps the same
+    // answer should that ever change.
     let Some(name) = resolved.extension.as_deref() else {
-        return Ok(ExtensionPresence::NotEstablished(
-            "the extension is not named".to_owned(),
+        return Err(AppError::Validation(
+            CFE_REQUIRES_EXTENSION_ERROR.to_owned(),
         ));
     };
-    let connection = match IbcmdConnection::from_infobase(&config.infobase) {
-        Ok(connection) => connection,
-        Err(error) => return Ok(ExtensionPresence::NotEstablished(error.to_string())),
-    };
-    let binary = match utilities.locate(UtilityType::Ibcmd) {
-        Ok(location) => location.path,
-        Err(error) => return Ok(ExtensionPresence::NotEstablished(error.to_string())),
-    };
-    let dsl = IbcmdDsl::new(
-        binary,
-        connection,
+    // У кластера и автономного сервера `ibcmd` в строке `extensions` нет
+    // (`INV.USE-CASES.A-CLUSTER-ROW-DOES-NOT-NAME-IBCMD`): список спрашивает исполнитель
+    // `extensions list` этой цели (#431, #428).
+    if config.target_kind() != crate::domain::capability::TargetKind::File {
+        let (_, read) = crate::use_cases::extension_inventory::read_installed(context, config);
+        return match read {
+            Ok(extensions) => Ok(
+                if extensions.iter().any(|extension| extension.name() == name) {
+                    ExtensionPresence::Present
+                } else {
+                    ExtensionPresence::Absent
+                },
+            ),
+            // Исполнитель получил вопрос и не ответил — наличие не установлено, как у
+            // `ibcmd` ниже; отказ до вопроса и отмена сохраняют свой род.
+            Err(error) if context.work().given() && error.cancellation().is_none() => {
+                Ok(ExtensionPresence::NotEstablished(error.to_string()))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let binary = utilities.locate(UtilityType::Ibcmd)?.path;
+    let dsl = build_ibcmd_dsl(
+        context,
+        config,
+        &binary,
         utilities.runner_for(UtilityType::Ibcmd),
-        context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
-    );
+        InterruptionSafetyClass::GracefulThenKill,
+    )?;
     let result = match dsl.infobase_extension_list() {
         Ok(result) => result,
         // Refused before the start or stopped after it: the runner has already marked the
         // work if `ibcmd` started. A cancellation keeps its type — it is not an answer.
         Err(error) => {
             let error = AppError::from(error);
-            if error.cancellation().is_some() {
+            if error.file_access_was_refused() || error.cancellation().is_some() {
                 return Err(error);
             }
             return Ok(ExtensionPresence::NotEstablished(error.to_string()));
         }
     };
-    if result.process.exit_code != 0 {
+    if let Err(code) = result.process.outcome() {
         return Ok(ExtensionPresence::NotEstablished(format!(
-            "reading the extension list exited with {}",
-            result.process.exit_code
+            "reading the extension list exited with {code}"
         )));
     }
     Ok(match parse_extension_inventory(&result.process.stdout) {
@@ -681,20 +875,8 @@ fn installed_extension_state(
 /// Evidence is not a decision: nothing reads this back. It exists so the caller can see which
 /// sentence the runner deliberately refused to interpret.
 fn probe_evidence(result: &PlatformCommandResult) -> Option<String> {
-    if result.process.exit_code == 0 {
-        return None;
-    }
-    let log = result.platform_log.as_deref()?;
-    let text = log
-        .strip_prefix('\u{feff}')
-        .unwrap_or(log)
-        .replace("\r\n", "\n");
-    let lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    (!lines.is_empty()).then(|| lines.join("; "))
+    result.process.outcome().err()?;
+    crate::support::fs::evidence_lines(result.platform_log.as_deref()?)
 }
 
 /// The whole decision, enumerated: target kind, requested mode, and what was established.
@@ -711,24 +893,30 @@ fn validate_probe_mode_compatibility(
     use LoadMode::{Load, Merge, Update};
     use LoadTargetKind::{Configuration, Extension, Unknown};
 
-    let unproven = || {
-        Some(AppError::Validation(format!(
+    let unproven_message = || {
+        format!(
             "{} state was asked and not established, so nothing is changed{}",
             target_label(resolved),
             evidence
                 .map(|line| format!(". The platform said: {line}"))
                 .unwrap_or_default()
-        )))
+        )
     };
+    let unproven = || Some(AppError::Validation(unproven_message()));
 
     match (resolved.target_kind, resolved.mode, state) {
-        (_, Update, _) => Some(AppError::Validation(
-            UNSUPPORTED_UPDATE_MODE_ERROR.to_owned(),
-        )),
-        // Asked and not proven permits no change, in either mode and for either target: the
-        // fail-closed rule carried from DEC.2026-09-02.LOAD-COMPATIBILITY-STATES-ARE-CLOSED-AND-FAIL-CLOSED. An unreadable extension list or an
-        // infobase that will not open stops a load too.
-        (Configuration | Extension, Load | Merge, NotEstablished) => unproven(),
+        (Configuration, Update, NotProbed) => None,
+        (Configuration, Update, Supported | Absent) => unproven(),
+        (Configuration, Update, NotEstablished) => Some(AppError::Platform(unproven_message())),
+        (Extension | Unknown, Update, _) => Some(AppError::Validation(UPDATE_REQUIRES_MAIN.into())),
+        // Asked and not proven permits no change, in either mode and for either target
+        // (DEC.2026-09-02.LOAD-COMPATIBILITY-STATES-ARE-CLOSED-AND-FAIL-CLOSED). The request was
+        // right and the platform did not answer — the infobase did not open or the extension
+        // list did not read — so the refusal is the platform's, not the request's
+        // (INV.USE-CASES.AN-UNESTABLISHED-COMPATIBILITY-IS-A-PLATFORM-FAILURE).
+        (Configuration | Extension, Load | Merge, NotEstablished) => {
+            Some(AppError::Platform(unproven_message()))
+        }
         // An extension the infobase does not list is a first installation; merging into
         // nothing is the caller's mistake.
         (Extension, Load, Absent) => None,
@@ -766,6 +954,9 @@ fn validate_probe_mode_compatibility(
 }
 
 fn validate_supported_matrix(config: &AppConfig) -> Option<AppError> {
+    if let Some(undeclared) = config.undeclared_way(Operation::Load) {
+        return Some(AppError::Validation(undeclared));
+    }
     if config.default_provider(Operation::Load) == Some(Provider::Designer)
         && config.format == SourceFormat::Designer
     {
@@ -776,16 +967,18 @@ fn validate_supported_matrix(config: &AppConfig) -> Option<AppError> {
 }
 
 fn request_snapshot_for_failure_payload(args: &LoadRequest) -> ResolvedLoadRequest {
-    let artifact_type =
-        infer_artifact_type(&args.artifact_path).unwrap_or(ArtifactBuildMode::Unknown);
+    let artifact_type = infer_artifact_type(&args.artifact_path)
+        .unwrap_or(UploadArtifactType::Package(ArtifactBuildMode::Unknown));
     let extension = trim_optional(args.extension.clone());
     let target_kind = match artifact_type {
-        ArtifactBuildMode::ExtensionCfe => LoadTargetKind::Extension,
-        ArtifactBuildMode::ConfigurationCf => LoadTargetKind::Configuration,
-        ArtifactBuildMode::ExternalDataProcessorEpf | ArtifactBuildMode::ExternalReportErf => {
+        UploadArtifactType::Package(ArtifactBuildMode::ExtensionCfe) => LoadTargetKind::Extension,
+        UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf)
+        | UploadArtifactType::VENDOR_UPDATE_CFU => LoadTargetKind::Configuration,
+        UploadArtifactType::Package(ArtifactBuildMode::ExternalDataProcessorEpf)
+        | UploadArtifactType::Package(ArtifactBuildMode::ExternalReportErf) => {
             LoadTargetKind::Unknown
         }
-        ArtifactBuildMode::Unknown => LoadTargetKind::Unknown,
+        UploadArtifactType::Package(ArtifactBuildMode::Unknown) => LoadTargetKind::Unknown,
     };
 
     ResolvedLoadRequest {
@@ -794,7 +987,7 @@ fn request_snapshot_for_failure_payload(args: &LoadRequest) -> ResolvedLoadReque
         artifact_path: PathBuf::from(&args.artifact_path),
         artifact_type,
         target_kind,
-        settings_path: None,
+        settings: None,
         extension,
     }
 }
@@ -803,63 +996,91 @@ fn resolve_request(
     config: &AppConfig,
     args: &LoadRequest,
 ) -> Result<ResolvedLoadRequest, AppError> {
-    if args.mode == LoadMode::Update {
-        return Err(AppError::Validation(
-            UNSUPPORTED_UPDATE_MODE_ERROR.to_owned(),
-        ));
-    }
-
     let artifact_path = resolve_existing_file(config, &args.artifact_path, "--path")?;
     let artifact_type = infer_artifact_type(&args.artifact_path)
         .ok_or_else(|| AppError::Validation(UNSUPPORTED_EXTERNAL_ARTIFACTS_ERROR.to_owned()))?;
     if matches!(
         artifact_type,
-        ArtifactBuildMode::ExternalDataProcessorEpf | ArtifactBuildMode::ExternalReportErf
+        UploadArtifactType::Package(ArtifactBuildMode::ExternalDataProcessorEpf)
+            | UploadArtifactType::Package(ArtifactBuildMode::ExternalReportErf)
     ) {
         return Err(AppError::Validation(
             UNSUPPORTED_EXTERNAL_ARTIFACTS_ERROR.to_owned(),
         ));
     }
 
+    if args.mode == LoadMode::Update
+        && !matches!(
+            artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf)
+                | UploadArtifactType::VENDOR_UPDATE_CFU
+        )
+    {
+        return Err(AppError::Validation(UPDATE_REQUIRES_MAIN.into()));
+    }
+    if args.mode != LoadMode::Update && artifact_type == UploadArtifactType::VENDOR_UPDATE_CFU {
+        return Err(AppError::Validation(
+            ".cfu files require --mode update".into(),
+        ));
+    }
+
     let extension = trim_optional(args.extension.clone());
-    let settings_path = match args.mode {
-        LoadMode::Merge => Some(resolve_existing_file(
+    let settings = match args.mode {
+        LoadMode::Merge => Some(ResolvedSettings::Merge(resolve_existing_file(
             config,
             args.settings_path.as_deref().ok_or_else(|| {
                 AppError::Validation("load --mode merge requires --settings <file>".to_owned())
             })?,
             "--settings",
-        )?),
+        )?)),
         LoadMode::Load => {
             if args.settings_path.is_some() {
                 return Err(AppError::Validation(
-                    "--settings is supported only with --mode merge".to_owned(),
+                    "--settings is supported only with --mode combine or --mode update".to_owned(),
                 ));
             }
             None
         }
-        LoadMode::Update => None,
+        LoadMode::Update => {
+            let settings = resolve_existing_file(
+                config,
+                args.settings_path.as_deref().ok_or_else(|| {
+                    AppError::Validation("upload --mode update requires --settings <file>".into())
+                })?,
+                "--settings",
+            )?;
+            Some(ResolvedSettings::Update {
+                bytes: vendor_update::read_settings(&settings)?,
+                source: settings,
+            })
+        }
     };
 
     let (target_kind, extension) = match artifact_type {
-        ArtifactBuildMode::ConfigurationCf => {
+        UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf)
+        | UploadArtifactType::VENDOR_UPDATE_CFU => {
             if extension.is_some() {
                 return Err(AppError::Validation(
-                    ".cf artifacts do not support --extension".to_owned(),
+                    "main-configuration packages do not support --ref".to_owned(),
                 ));
             }
             (LoadTargetKind::Configuration, None)
         }
-        ArtifactBuildMode::ExtensionCfe => {
-            let extension = extension.ok_or_else(|| {
-                AppError::Validation(".cfe artifacts require --extension <name>".to_owned())
-            })?;
-            (LoadTargetKind::Extension, Some(extension))
+        UploadArtifactType::Package(ArtifactBuildMode::ExtensionCfe) => {
+            let reference = extension
+                .ok_or_else(|| AppError::Validation(CFE_REQUIRES_EXTENSION_ERROR.to_owned()))?;
+            (
+                LoadTargetKind::Extension,
+                Some(upload_extension_name(config, reference)),
+            )
         }
-        ArtifactBuildMode::ExternalDataProcessorEpf | ArtifactBuildMode::ExternalReportErf => {
+        UploadArtifactType::Package(ArtifactBuildMode::ExternalDataProcessorEpf)
+        | UploadArtifactType::Package(ArtifactBuildMode::ExternalReportErf) => {
             unreachable!("external artifacts are rejected above")
         }
-        ArtifactBuildMode::Unknown => unreachable!("unknown artifacts are rejected above"),
+        UploadArtifactType::Package(ArtifactBuildMode::Unknown) => {
+            unreachable!("unknown artifacts are rejected above")
+        }
     };
 
     Ok(ResolvedLoadRequest {
@@ -867,7 +1088,7 @@ fn resolve_request(
         artifact_path,
         artifact_type,
         target_kind,
-        settings_path,
+        settings,
         extension,
         vendor_name: args.vendor_name.clone(),
     })
@@ -884,12 +1105,7 @@ fn resolve_existing_file(
             "{flag} requires a non-empty file path"
         )));
     }
-    let candidate = PathBuf::from(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate
-    } else {
-        config.base_path.join(candidate)
-    };
+    let candidate = crate::support::path::resolve_from(&config.base_path, Path::new(trimmed));
     if !candidate.exists() {
         return Err(AppError::Validation(format!(
             "{flag} file does not exist: {}",
@@ -912,16 +1128,39 @@ fn resolve_existing_file(
         })
 }
 
-fn infer_artifact_type(raw_path: &str) -> Option<ArtifactBuildMode> {
+/// Образ базы — не пакет конфигурации: отказ называет команду, которая такой файл
+/// принимает. Спрашивается первым, до матрицы исполнителей: ответ о соседней команде верен
+/// при любом формате проекта.
+fn refuse_a_transfer_file(raw_path: &str) -> Result<(), AppError> {
+    let is_transfer_file = Path::new(raw_path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("dt"));
+    if is_transfer_file {
+        return Err(AppError::Validation(format!(
+            "'{raw_path}' is a .dt transfer file of the whole infobase; upload takes a .cf or .cfe package, a .dt file is loaded by `infobase restore`"
+        )));
+    }
+    Ok(())
+}
+
+fn infer_artifact_type(raw_path: &str) -> Option<UploadArtifactType> {
     let extension = Path::new(raw_path)
         .extension()
         .and_then(|value| value.to_str())?
         .to_ascii_lowercase();
     match extension.as_str() {
-        "cf" => Some(ArtifactBuildMode::ConfigurationCf),
-        "cfe" => Some(ArtifactBuildMode::ExtensionCfe),
-        "epf" => Some(ArtifactBuildMode::ExternalDataProcessorEpf),
-        "erf" => Some(ArtifactBuildMode::ExternalReportErf),
+        "cf" => Some(UploadArtifactType::Package(
+            ArtifactBuildMode::ConfigurationCf,
+        )),
+        "cfu" => Some(UploadArtifactType::VENDOR_UPDATE_CFU),
+        "cfe" => Some(UploadArtifactType::Package(ArtifactBuildMode::ExtensionCfe)),
+        "epf" => Some(UploadArtifactType::Package(
+            ArtifactBuildMode::ExternalDataProcessorEpf,
+        )),
+        "erf" => Some(UploadArtifactType::Package(
+            ArtifactBuildMode::ExternalReportErf,
+        )),
         _ => None,
     }
 }
@@ -962,9 +1201,9 @@ fn ensure_platform_success(
     resolved: &ResolvedLoadRequest,
     result: &PlatformCommandResult,
 ) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
+    let Err(code) = result.process.outcome() else {
         return Ok(());
-    }
+    };
     Err(AppError::Platform(format_ibcmd_failure_details(
         action,
         match resolved.target_kind {
@@ -973,7 +1212,7 @@ fn ensure_platform_success(
             LoadTargetKind::Unknown => "unknown",
         },
         resolved.extension.as_deref().unwrap_or("main"),
-        result.process.exit_code,
+        code.get(),
         &result.process.stdout,
         &result.process.stderr,
         result.platform_log.as_deref(),
@@ -992,15 +1231,18 @@ fn target_label(resolved: &ResolvedLoadRequest) -> String {
     }
 }
 
-/// Итог загрузки, остановленной отменой: `message` — её текст, `record` — запись о
-/// прерывании. Получил ли исполнитель работу, ставит отметка команды на выходе `execute`;
-/// что пакет уже загружен, отмечает `with_loaded_artifact` у места вызова.
+/// Итог загрузки, остановленной отменой в `at`, с её текстом `message` в диагностике.
+/// Статус, ошибку `cancelled` и запись о прерывании — с фазой `work_phase` у оборванной
+/// работы — ставит владелец, `cancelled_outcome`. Получил ли исполнитель работу, ставит
+/// отметка команды на выходе `execute`; что пакет уже загружен, отмечает
+/// `with_loaded_artifact` у места вызова.
 fn interrupted_result_from_resolved(
     resolved: &ResolvedLoadRequest,
     compatibility_state: CompatibilityState,
     started: Instant,
+    at: CancelledAt,
+    work_phase: ExecutionInterruptionPhase,
     message: String,
-    record: ExecutionInterruptionDetails,
     platform_log_path: Option<PathBuf>,
 ) -> LoadResult {
     LoadResult {
@@ -1012,13 +1254,8 @@ fn interrupted_result_from_resolved(
         extension: resolved.extension.clone(),
         duration_ms: started.elapsed().as_millis() as u64,
         execution: with_platform_log_artifact(
-            ExecutionOutcome::new(ExecutionStatus::Cancelled)
-                .with_diagnostics(vec![message.clone()])
-                .with_errors(vec![ExecutionError::new(
-                    "artifact_load_interrupted",
-                    message,
-                )])
-                .with_interruptions(vec![record])
+            cancelled_outcome(at, work_phase, message.clone())
+                .with_diagnostics(vec![message])
                 .with_payload(LoadExecutionMetadata {
                     applied: false,
                     target_kind: resolved.target_kind,
@@ -1043,13 +1280,14 @@ fn failed_result_from_resolved(
     update_db_cfg_ran: bool,
 ) -> LoadResult {
     let message = error.to_string();
-    match cancellation_record(error, work_phase, message.clone()) {
-        Some(record) => interrupted_result_from_resolved(
+    match error.cancellation() {
+        Some(at) => interrupted_result_from_resolved(
             resolved,
             compatibility_state,
             started,
+            at,
+            work_phase,
             message,
-            record,
             platform_log_path,
         ),
         None => empty_result_from_resolved(
@@ -1116,7 +1354,7 @@ fn empty_result_from_resolved(
 fn empty_result(
     mode: LoadMode,
     artifact_path: PathBuf,
-    artifact_type: ArtifactBuildMode,
+    artifact_type: UploadArtifactType,
     target_kind: LoadTargetKind,
     compatibility_state: CompatibilityState,
     extension: Option<String>,
@@ -1172,7 +1410,7 @@ fn with_platform_log_artifact(
 mod tests {
     use super::{execute, resolve_request, ResolvedLoadRequest};
     use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, TestsConfig, ToolsConfig,
+        AppConfig, PlatformToolConfig, SourceFormat, TestsConfig, ToolsConfig,
     };
     use crate::domain::artifacts::ArtifactBuildMode;
     use crate::domain::execution::{
@@ -1180,16 +1418,19 @@ mod tests {
     };
     use crate::domain::load::{
         CompatibilityState, LoadExecutionMetadata, LoadMode, LoadResult, LoadTargetKind,
+        UploadArtifactType,
     };
-    use crate::platform::process::{DeferralWatch, ProcessResult};
+    #[cfg(unix)]
+    use crate::platform::process::HeldCommand;
+    use crate::platform::process::ProcessResult;
     use crate::platform::result::PlatformCommandResult;
     use crate::use_cases::context::{CommandName, ExecutionContext};
     use crate::use_cases::request::LoadRequest;
     use crate::use_cases::result::UseCaseErrorKind;
     use std::fs;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
     use std::thread;
-    use std::time::{Duration, Instant};
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
@@ -1276,9 +1517,11 @@ mod tests {
                     let resolved = ResolvedLoadRequest {
                         mode,
                         artifact_path: PathBuf::from("dist/main.cf"),
-                        artifact_type: ArtifactBuildMode::ConfigurationCf,
+                        artifact_type: UploadArtifactType::Package(
+                            ArtifactBuildMode::ConfigurationCf,
+                        ),
                         target_kind: kind,
-                        settings_path: None,
+                        settings: None,
                         extension: None,
                         vendor_name: None,
                     };
@@ -1290,10 +1533,11 @@ mod tests {
                             "{kind:?}/{mode:?}/{state:?} must refuse: an unproven state permits no change"
                         );
                     }
-                    if matches!(mode, Update) {
-                        assert!(
-                            verdict.is_some(),
-                            "{kind:?}/{mode:?}/{state:?} must refuse: update mode is not supported"
+                    if mode == Update {
+                        assert_eq!(
+                            verdict.is_none(),
+                            kind == Configuration && state == NotProbed,
+                            "{kind:?}/{mode:?}/{state:?}"
                         );
                     }
                 }
@@ -1306,9 +1550,9 @@ mod tests {
         let configuration = ResolvedLoadRequest {
             mode: LoadMode::Load,
             artifact_path: PathBuf::from("dist/main.cf"),
-            artifact_type: ArtifactBuildMode::ConfigurationCf,
+            artifact_type: UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf),
             target_kind: LoadTargetKind::Configuration,
-            settings_path: None,
+            settings: None,
             extension: None,
             vendor_name: None,
         };
@@ -1396,9 +1640,9 @@ mod tests {
         let configuration = ResolvedLoadRequest {
             mode: LoadMode::Merge,
             artifact_path: PathBuf::from("dist/main.cf"),
-            artifact_type: ArtifactBuildMode::ConfigurationCf,
+            artifact_type: UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf),
             target_kind: LoadTargetKind::Configuration,
-            settings_path: None,
+            settings: None,
             extension: None,
             vendor_name: None,
         };
@@ -1448,8 +1692,24 @@ mod tests {
         make_executable(path);
     }
 
+    #[cfg(unix)]
+    fn write_cfe_probe_designer(path: &Path, calls: &Path, name: &str) {
+        let extra = format!(
+            r#"prev=""
+for arg in "$@"; do
+  if [ "$prev" = /DumpConfigToFiles ]; then
+    printf '%s\n' '<MetaDataObject><Configuration><Properties><Name>{name}</Name></Properties></Configuration></MetaDataObject>' > "$arg/Configuration.xml"
+  fi
+  prev="$arg"
+done
+"#
+        );
+        write_designer_script_with(path, calls, &extra);
+    }
+
     fn sample_config(root: &Path, binary: &Path) -> AppConfig {
         AppConfig {
+            local_path: root.join(".local"),
             base_path: root.to_path_buf(),
             work_path: root.join("work"),
             format: SourceFormat::Designer,
@@ -1458,8 +1718,9 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(binary.to_path_buf()),
@@ -1528,7 +1789,7 @@ mod tests {
         let binary = root.join("1cv8");
         let calls = root.join("calls.log");
         fs::write(root.join("ext.cfe"), "cfe").expect("artifact");
-        write_absent_extension_designer_script(&binary, &calls, None, None, None);
+        write_cfe_probe_designer(&binary, &calls, "FirstExt");
         write_extension_list_ibcmd(&root.join("ibcmd"), &[]);
         let config = sample_config(root, &binary);
         let request = LoadRequest {
@@ -1562,20 +1823,17 @@ mod tests {
         assert!(ordered[0] < ordered[1]);
     }
 
-    /// Four tests used to stand here, each proving that a particular mix of stdout, stderr and
-    /// `/Out` lines kept the state `unknown` and blocked the load. They classified the
-    /// platform's prose, which DEC.2026-09-12.TOOL-PROSE-NEVER-DECIDES forbids, so the rule they protected is proven with a
-    /// structural input instead: the infobase cannot be asked at all, and nothing is applied.
+    /// Загрузка расширения в базу, которую нельзя спросить: перечень расширений не читается,
+    /// и о расширении ничего не установлено. Возвращает отказ сценария.
     #[cfg(unix)]
-    #[test]
-    fn an_extension_whose_presence_cannot_be_read_blocks_the_load() {
-        let dir = tempdir().expect("tempdir");
-        let root = dir.path();
+    fn load_an_extension_whose_presence_cannot_be_read(
+        root: &Path,
+        calls: &Path,
+    ) -> super::LoadExecutionFailure {
         fs::create_dir_all(root.join("work")).expect("work");
         let binary = root.join("1cv8");
-        let calls = root.join("calls.log");
         fs::write(root.join("ext.cfe"), "cfe").expect("artifact");
-        write_absent_extension_designer_script(&binary, &calls, None, None, None);
+        write_absent_extension_designer_script(&binary, calls, None, None, None);
         // The infobase cannot be asked, so nothing about the extension is established.
         let ibcmd = root.join("ibcmd");
         fs::write(&ibcmd, "#!/bin/sh\nexit 7\n").expect("write ibcmd");
@@ -1590,8 +1848,20 @@ mod tests {
             extension: Some("ListedExt".to_owned()),
         };
 
-        let failure = execute(&ExecutionContext::cli(CommandName::Load), &config, &request)
-            .expect_err("an unproven state must not permit a change");
+        execute(&ExecutionContext::cli(CommandName::Load), &config, &request)
+            .expect_err("an unproven state must not permit a change")
+    }
+
+    /// Four tests used to stand here, each proving that a particular mix of stdout, stderr and
+    /// `/Out` lines kept the state `unknown` and blocked the load. They classified the
+    /// platform's prose, which DEC.2026-09-12.TOOL-PROSE-NEVER-DECIDES forbids, so the rule they protected is proven with a
+    /// structural input instead: the infobase cannot be asked at all, and nothing is applied.
+    #[cfg(unix)]
+    #[test]
+    fn an_extension_whose_presence_cannot_be_read_blocks_the_load() {
+        let dir = tempdir().expect("tempdir");
+        let calls = dir.path().join("calls.log");
+        let failure = load_an_extension_whose_presence_cannot_be_read(dir.path(), &calls);
         let payload = failure.payload.expect("payload");
         assert_eq!(
             load_payload(&payload).compatibility_state,
@@ -1601,6 +1871,122 @@ mod tests {
             !calls.exists(),
             "nothing may be applied, or even started, on an unproven state"
         );
+    }
+
+    /// Совместимость спросили и не установили — отказ рода `platform`, а не `validation`:
+    /// запрос верен, не ответила платформа. Перебор закрывает каждую цель и каждый режим.
+    #[test]
+    fn an_unestablished_compatibility_answers_a_platform_failure() {
+        for target_kind in [LoadTargetKind::Configuration, LoadTargetKind::Extension] {
+            for mode in [LoadMode::Load, LoadMode::Merge] {
+                let resolved = ResolvedLoadRequest {
+                    mode,
+                    artifact_path: PathBuf::from("dist/main.cf"),
+                    artifact_type: UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf),
+                    target_kind,
+                    settings: None,
+                    extension: None,
+                    vendor_name: None,
+                };
+                let refusal = super::validate_probe_mode_compatibility(
+                    &resolved,
+                    CompatibilityState::NotEstablished,
+                    None,
+                )
+                .expect("an unproven state permits no change");
+                let error = crate::use_cases::result::UseCaseError::from(refusal);
+                assert_eq!(
+                    error.kind(),
+                    UseCaseErrorKind::Platform,
+                    "{target_kind:?}/{mode:?}: {error}"
+                );
+            }
+        }
+    }
+
+    /// Прогон сценария: род `platform` неустановленной совместимости доезжает до вызывающего.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_extension_list_answers_a_platform_failure() {
+        let dir = tempdir().expect("tempdir");
+        let failure = load_an_extension_whose_presence_cannot_be_read(
+            dir.path(),
+            &dir.path().join("calls.log"),
+        );
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Platform,
+            "{}",
+            failure.error
+        );
+        assert_eq!(failure.error.exit_code(), 4);
+        let payload = failure.payload.expect("payload");
+        assert_eq!(
+            load_payload(&payload).compatibility_state,
+            CompatibilityState::NotEstablished
+        );
+    }
+
+    /// Загрузка расширения, у которой вопрос о его наличии не задан: `ibcmd` не нашёлся
+    /// или конфигурация подключения к базе неполна. Конфигуратор подставной и записывает вызовы.
+    #[cfg(unix)]
+    fn load_an_extension_without_asking(
+        root: &Path,
+        calls: &Path,
+        infobase: crate::config::model::InfobaseConfig,
+    ) -> super::LoadExecutionFailure {
+        fs::create_dir_all(root.join("work")).expect("work");
+        let binary = root.join("1cv8");
+        fs::write(root.join("ext.cfe"), "cfe").expect("artifact");
+        write_absent_extension_designer_script(&binary, calls, None, None, None);
+        let mut config = sample_config(root, &binary);
+        config.infobase = infobase;
+        let request = LoadRequest {
+            vendor_name: None,
+            dry_run: false,
+            mode: LoadMode::Load,
+            artifact_path: "ext.cfe".to_owned(),
+            settings_path: None,
+            extension: Some("ListedExt".to_owned()),
+        };
+
+        execute(&ExecutionContext::cli(CommandName::Load), &config, &request)
+            .expect_err("a question that was never asked permits no change")
+    }
+
+    /// Неполная установка без server tools — норма: `ibcmd` нет рядом с Конфигуратором, и
+    /// отказ несёт род `environment`, а не `platform` — платформу ни о чём не спрашивали
+    /// (INV.WIRE.A-MISSING-TOOL-IS-AN-ENVIRONMENT-FAILURE).
+    #[cfg(unix)]
+    #[test]
+    fn an_extension_load_without_ibcmd_answers_an_environment_failure() {
+        let dir = tempdir().expect("tempdir");
+        let calls = dir.path().join("calls.log");
+        let failure = load_an_extension_without_asking(
+            dir.path(),
+            &calls,
+            crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
+        );
+
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Environment(crate::use_cases::result::EnvironmentReason::Unavailable),
+            "{}",
+            failure.error
+        );
+        assert_eq!(failure.error.exit_code(), 2);
+        assert!(
+            failure.error.message().contains("ibcmd"),
+            "{}",
+            failure.error
+        );
+        let payload = failure.payload.expect("payload");
+        assert_eq!(
+            load_payload(&payload).compatibility_state,
+            CompatibilityState::NotProbed,
+            "nobody asked the infobase"
+        );
+        assert!(!calls.exists(), "nothing may be applied: {calls:?}");
     }
 
     #[cfg(unix)]
@@ -1644,6 +2030,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn update_requires_readable_settings_with_the_platform_xml_structure() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::write(root.join("release.cfu"), "package").expect("write");
+        let config = sample_config(root, &root.join("1cv8"));
+        let mut request = LoadRequest {
+            vendor_name: None,
+            dry_run: true,
+            mode: LoadMode::Update,
+            artifact_path: "release.cfu".to_owned(),
+            settings_path: None,
+            extension: None,
+        };
+        assert!(resolve_request(&config, &request)
+            .expect_err("missing settings")
+            .to_string()
+            .contains("requires --settings"));
+        request.settings_path = Some("settings.xml".to_owned());
+        let settings = root.join("settings.xml");
+        for bad in [
+            "<Settings/>",
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"/>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects/></Settings><extra/>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Configuration></Objects></Settings>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Configuration><MergeRule>bogus</MergeRule></Configuration></Objects></Settings>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects>unexpected text</Objects></Settings>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Configuration><MergeRule>DoNotMerge</MergeRule><MergeRule>GetFromSecondConfiguration</MergeRule></Configuration></Objects></Settings>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Object><Properties/></Object></Objects></Settings>"#,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Configuration><Subsystem configuration="Main" includeObjectsFromSubordinateSubsystems="false"/></Configuration></Objects></Settings>"#,
+            r#"<?xml version="1.0"?><?xml version="1.0"?><Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects/></Settings>"#,
+        ] {
+            fs::write(&settings, bad).expect("write");
+            let error = resolve_request(&config, &request).expect_err("invalid settings");
+            assert!(error.to_string().contains("--settings"), "{error}");
+        }
+        fs::write(
+            &settings,
+            r#"<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.2"><Objects><Configuration><MergeRule>GetFromSecondConfiguration</MergeRule></Configuration></Objects></Settings>"#,
+        )
+        .expect("write");
+        let resolved = resolve_request(&config, &request).expect("valid update request");
+        assert_eq!(resolved.mode, LoadMode::Update);
+        assert_eq!(resolved.target_kind, LoadTargetKind::Configuration);
+    }
+
     #[cfg(unix)]
     #[test]
     fn resolve_request_rejects_unsupported_artifacts_and_missing_flags() {
@@ -1679,9 +2111,7 @@ mod tests {
             },
         )
         .expect_err("cfe without extension should fail");
-        assert!(missing_extension
-            .to_string()
-            .contains("require --extension"));
+        assert!(missing_extension.to_string().contains("require --ref"));
     }
 
     /// `std::fs::canonicalize` returns a `\\?\`-prefixed extended-length path on Windows.
@@ -1742,7 +2172,10 @@ mod tests {
             .expect("load result");
 
         assert!(result.execution.is_ok());
-        assert_eq!(result.artifact_type, ArtifactBuildMode::ConfigurationCf);
+        assert_eq!(
+            result.artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf)
+        );
         assert_eq!(
             load_payload(&result).compatibility_state,
             CompatibilityState::NotProbed
@@ -1788,7 +2221,10 @@ mod tests {
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Validation);
         let payload = failure.payload.expect("payload");
         assert!(!payload.execution.is_ok());
-        assert_eq!(payload.artifact_type, ArtifactBuildMode::ExtensionCfe);
+        assert_eq!(
+            payload.artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::ExtensionCfe)
+        );
         assert_eq!(
             load_payload(&payload).target_kind,
             LoadTargetKind::Extension
@@ -1828,6 +2264,7 @@ mod tests {
         let payload = failure.payload.expect("payload");
 
         assert_eq!(payload.execution.status, ExecutionStatus::Cancelled);
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&payload.execution);
         assert!(payload.execution.errors[0]
             .message
             .contains("before entering load probe"));
@@ -1850,7 +2287,8 @@ mod tests {
     /// Отмена, пришедшая во время загрузки, её не рвёт: пакет догружается, ответ называет
     /// отложенное прерывание, и команда останавливается на безопасной точке перед обновлением
     /// конфигурации базы данных. Порядок задан рукопожатиями: отмена приходит, когда загрузка
-    /// уже идёт, а загрузка кончается, когда раннер уже отложил отмену (`DeferralWatch`).
+    /// уже идёт, а загрузка кончается, когда раннер уже отложил отмену
+    /// (`HeldCommand::interrupt_during`).
     #[cfg(unix)]
     #[test]
     fn execute_reports_cancelled_status_at_update_db_cfg_safe_point() {
@@ -1859,25 +2297,9 @@ mod tests {
         fs::create_dir_all(root.join("work")).expect("work");
         let binary = root.join("1cv8");
         let calls = root.join("calls.log");
-        let load_started = root.join("load-started");
-        let load_release = root.join("load-release");
+        let held = HeldCommand::in_dir(root);
         fs::write(root.join("main.cf"), "cf").expect("artifact");
-        write_designer_script_with(
-            &binary,
-            &calls,
-            &format!(
-                "if printf '%s' \"$args\" | grep -F -q -- '/LoadCfg'; then\n\
-                   : > '{}'\n\
-                   waited=0\n\
-                   while [ ! -e '{}' ] && [ \"$waited\" -lt 300 ]; do\n\
-                     sleep 0.1\n\
-                     waited=$((waited + 1))\n\
-                   done\n\
-                 fi\n",
-                load_started.display(),
-                load_release.display()
-            ),
-        );
+        write_designer_script_with(&binary, &calls, &held.script_branch("/LoadCfg", 0));
         let config = sample_config(root, &binary);
         let request = LoadRequest {
             vendor_name: None,
@@ -1888,26 +2310,9 @@ mod tests {
             extension: None,
         };
         let cancellation = CancellationToken::new();
-        let watch = DeferralWatch::default();
-        let operator = {
-            let cancellation = cancellation.clone();
-            let watch = watch.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !load_started.exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.cancel();
-                while !watch.observed() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                fs::write(&load_release, "").expect("release the load");
-                watch.observed()
-            })
-        };
 
-        let failure = watch
-            .during(|| {
+        let failure = held
+            .interrupt_during(cancellation.clone(), || {
                 execute(
                     &ExecutionContext::cli(CommandName::Load).with_cancellation(cancellation),
                     &config,
@@ -1915,10 +2320,6 @@ mod tests {
                 )
             })
             .expect_err("the command stops before update_db_cfg");
-        assert!(
-            operator.join().expect("operator thread"),
-            "the runner never logged that it deferred the cancellation"
-        );
         assert_eq!(
             failure.error.kind(),
             UseCaseErrorKind::Cancelled(crate::support::error::CancelledAt::Boundary)
@@ -1926,6 +2327,7 @@ mod tests {
         let payload = failure.payload.expect("payload");
 
         assert_eq!(payload.execution.status, ExecutionStatus::Cancelled);
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&payload.execution);
         assert!(payload.execution.errors[0]
             .message
             .contains("before entering update_db_cfg safe point"));
@@ -1971,26 +2373,9 @@ mod tests {
         fs::create_dir_all(root.join("work")).expect("work");
         let binary = root.join("1cv8");
         let calls = root.join("calls.log");
-        let load_started = root.join("load-started");
-        let load_release = root.join("load-release");
+        let held = HeldCommand::in_dir(root);
         fs::write(root.join("main.cf"), "cf").expect("artifact");
-        write_designer_script_with(
-            &binary,
-            &calls,
-            &format!(
-                "if printf '%s' \"$args\" | grep -F -q -- '/LoadCfg'; then\n\
-                   : > '{}'\n\
-                   waited=0\n\
-                   while [ ! -e '{}' ] && [ \"$waited\" -lt 300 ]; do\n\
-                     sleep 0.1\n\
-                     waited=$((waited + 1))\n\
-                   done\n\
-                   exit 5\n\
-                 fi\n",
-                load_started.display(),
-                load_release.display()
-            ),
-        );
+        write_designer_script_with(&binary, &calls, &held.script_branch("/LoadCfg", 5));
         let config = sample_config(root, &binary);
         let request = LoadRequest {
             vendor_name: None,
@@ -2001,26 +2386,9 @@ mod tests {
             extension: None,
         };
         let cancellation = CancellationToken::new();
-        let watch = DeferralWatch::default();
-        let operator = {
-            let cancellation = cancellation.clone();
-            let watch = watch.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !load_started.exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.cancel();
-                while !watch.observed() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                fs::write(&load_release, "").expect("release the load");
-                watch.observed()
-            })
-        };
 
-        let failure = watch
-            .during(|| {
+        let failure = held
+            .interrupt_during(cancellation.clone(), || {
                 execute(
                     &ExecutionContext::cli(CommandName::Load).with_cancellation(cancellation),
                     &config,
@@ -2028,10 +2396,6 @@ mod tests {
                 )
             })
             .expect_err("the load failed");
-        assert!(
-            operator.join().expect("operator thread"),
-            "the runner never logged that it deferred the cancellation"
-        );
 
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Platform);
         let payload = failure.payload.expect("payload");
@@ -2057,49 +2421,49 @@ mod tests {
             .contains("/UpdateDBCfg"));
     }
 
+    /// Отмена ещё не означает, что исполнитель её заметил: проба остаётся
+    /// удержанной, пока выполняется проверяемый вызов.
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_operator_keeps_the_probe_held_for_the_runner() {
+        let dir = tempdir().expect("tempdir");
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let (cancellation, operator) = cancel_once_started(&started);
+        fs::write(&started, "").expect("mark probe start");
+        assert!(operator.join().expect("operator"));
+        assert!(cancellation.is_cancelled());
+        assert!(
+            !release.exists(),
+            "operator released the probe before the runner observed cancellation"
+        );
+    }
+
     /// Подставная программа, которая отмечается, что запущена, и ждёт, пока её не отпустят.
     #[cfg(unix)]
     fn write_waiting_program(path: &Path, started: &Path, release: &Path, when: &str) {
+        let held = crate::platform::process::HeldCommand::with_markers(
+            started.to_owned(),
+            release.to_owned(),
+        );
         fs::write(
             path,
             format!(
-                "#!/bin/sh\nif printf '%s' \"$*\" | grep -F -q -- '{when}'; then\n  : > '{}'\n  while [ ! -e '{}' ]; do sleep 0.05; done\nfi\nexit 0\n",
-                started.display(),
-                release.display()
+                "#!/bin/sh\nargs=\"$*\"\n{}\nexit 0\n",
+                held.script_branch(when, 0)
             ),
         )
         .expect("write program");
         make_executable(path);
     }
 
-    /// Отменяет команду, когда подставная программа отметилась, что запущена, и отпускает её.
+    /// Отменяет начавшуюся пробу, оставляя её удержанной для исполнителя.
+    /// Оператор не выпускает процесс: при отмене его снимает сам раннер.
     #[cfg(unix)]
-    fn cancel_once_started(
-        started: PathBuf,
-        release: PathBuf,
-    ) -> (
-        CancellationToken,
-        thread::JoinHandle<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
+    fn cancel_once_started(started: &Path) -> (CancellationToken, thread::JoinHandle<bool>) {
         let cancellation = CancellationToken::new();
-        let (finished, finished_rx) = std::sync::mpsc::channel();
-        let operator = {
-            let cancellation = cancellation.clone();
-            thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !started.exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.cancel();
-                // Keep the child running until execute observes cancellation; an early
-                // release can turn a cancelled command into a boundary cancellation.
-                if finished_rx.recv_timeout(Duration::from_secs(10)).is_err() {
-                    fs::write(&release, "").expect("release stalled process");
-                }
-            })
-        };
-        (cancellation, operator, finished)
+        let operator = crate::platform::process::cancel_when_started(started, cancellation.clone());
+        (cancellation, operator)
     }
 
     /// Проба списка расширений, отменённая уже после запуска `ibcmd`, работу получила, и ответ
@@ -2125,16 +2489,18 @@ mod tests {
             settings_path: None,
             extension: Some("ExistingExt".to_owned()),
         };
-        let (cancellation, operator, finished) = cancel_once_started(started, release);
+        let (cancellation, operator) = cancel_once_started(&started);
 
-        let result = execute(
+        let failure = execute(
             &ExecutionContext::cli(CommandName::Load).with_cancellation(cancellation),
             &sample_config(root, &binary),
             &request,
+        )
+        .expect_err("the cancelled probe stops the command");
+        assert!(
+            operator.join().expect("operator"),
+            "the command never marked its start"
         );
-        let _ = finished.send(());
-        operator.join().expect("operator");
-        let failure = result.expect_err("the cancelled probe stops the command");
 
         assert_cancelled_probe(failure);
     }
@@ -2160,16 +2526,18 @@ mod tests {
             extension: None,
         };
         fs::write(root.join("merge.xml"), "<settings/>").expect("settings");
-        let (cancellation, operator, finished) = cancel_once_started(started, release);
+        let (cancellation, operator) = cancel_once_started(&started);
 
-        let result = execute(
+        let failure = execute(
             &ExecutionContext::cli(CommandName::Load).with_cancellation(cancellation),
             &sample_config(root, &binary),
             &request,
+        )
+        .expect_err("the cancelled probe stops the command");
+        assert!(
+            operator.join().expect("operator"),
+            "the command never marked its start"
         );
-        let _ = finished.send(());
-        operator.join().expect("operator");
-        let failure = result.expect_err("the cancelled probe stops the command");
 
         assert_cancelled_probe(failure);
     }
@@ -2193,6 +2561,17 @@ mod tests {
         assert_eq!(
             interruption.phase,
             Some(ExecutionInterruptionPhase::ProviderCommand)
+        );
+        let [error] = payload.execution.errors.as_slice() else {
+            panic!(
+                "a cut probe is one cancelled error: {:?}",
+                payload.execution.errors
+            );
+        };
+        assert_eq!(error.code, "cancelled");
+        assert_eq!(
+            interruption.message.as_deref(),
+            Some(error.message.as_str())
         );
         assert_eq!(
             load_payload(&payload).compatibility_state,
@@ -2233,6 +2612,66 @@ mod tests {
         let payload = failure.payload.expect("the refusal carries the form");
         assert!(!payload.provider_dispatched, "no process was started");
         assert!(!calls.exists(), "the platform never ran");
+    }
+
+    /// У кластера список расширений перед `upload .cfe` спрашивает агент, а не `ibcmd`
+    /// (#431): без платформы для агента — отказ выбора, `ibcmd` не запускается.
+    #[cfg(unix)]
+    #[test]
+    fn an_extension_upload_on_a_cluster_never_runs_ibcmd() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("work")).expect("work");
+        let binary = root.join("1cv8");
+        let calls = root.join("calls.log");
+        let ibcmd_calls = root.join("ibcmd.calls.log");
+        fs::write(root.join("ext.cfe"), "cfe").expect("artifact");
+        write_designer_script(&binary, &calls);
+        let ibcmd = root.join("ibcmd");
+        fs::write(
+            &ibcmd,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                ibcmd_calls.display()
+            ),
+        )
+        .expect("ibcmd script");
+        std::fs::set_permissions(&ibcmd, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        let mut config = sample_config(root, &binary);
+        config.infobase = crate::config::model::InfobaseConfig::server(
+            "Srvr=cluster:1541;Ref=demo",
+            crate::config::model::InfobaseDbmsConfig::new("PostgreSQL", "localhost", "demo")
+                .with_credentials(Some("postgres".to_owned()), Some("pg-secret".to_owned())),
+        );
+        // Поддельный Конфигуратор агентом не станет: короткое ожидание вместо двух минут.
+        config.tools.designer_agent.startup_timeout_ms = 200;
+        // Разовый агент: тест о том, что к кластеру не идёт ibcmd, а не о стороже.
+        config.tools.designer_agent.live = Some(false);
+        let request = LoadRequest {
+            vendor_name: None,
+            dry_run: false,
+            mode: LoadMode::Load,
+            artifact_path: "ext.cfe".to_owned(),
+            settings_path: None,
+            extension: Some("ExistingExt".to_owned()),
+        };
+
+        let failure = execute(&ExecutionContext::cli(CommandName::Load), &config, &request)
+            .expect_err("no agent: the list is not read");
+
+        assert!(
+            !ibcmd_calls.exists(),
+            "ibcmd must not run against a cluster infobase"
+        );
+        let calls = fs::read_to_string(&calls).unwrap_or_default();
+        assert!(!calls.contains("/LoadCfg"), "nothing is loaded: {calls}");
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Environment(crate::use_cases::result::EnvironmentReason::Unavailable),
+            "{}",
+            failure.error
+        );
     }
 
     #[cfg(unix)]
@@ -2285,7 +2724,7 @@ mod tests {
         let binary = root.join("1cv8");
         let calls = root.join("calls.log");
         fs::write(root.join("ext.cfe"), "cfe").expect("artifact");
-        write_designer_script(&binary, &calls);
+        write_cfe_probe_designer(&binary, &calls, "UnsupportedExt");
         write_extension_list_ibcmd(&root.join("ibcmd"), &["UnsupportedExt"]);
         let config = sample_config(root, &binary);
         let request = LoadRequest {
@@ -2419,7 +2858,10 @@ mod tests {
 
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Validation);
         let payload = failure.payload.expect("payload");
-        assert_eq!(payload.artifact_type, ArtifactBuildMode::ConfigurationCf);
+        assert_eq!(
+            payload.artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::ConfigurationCf)
+        );
         assert_eq!(
             load_payload(&payload).target_kind,
             LoadTargetKind::Configuration
@@ -2450,7 +2892,10 @@ mod tests {
 
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Validation);
         let payload = failure.payload.expect("payload");
-        assert_eq!(payload.artifact_type, ArtifactBuildMode::ExtensionCfe);
+        assert_eq!(
+            payload.artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::ExtensionCfe)
+        );
         assert_eq!(
             load_payload(&payload).target_kind,
             LoadTargetKind::Extension
@@ -2480,7 +2925,10 @@ mod tests {
 
         assert_eq!(failure.error.kind(), UseCaseErrorKind::Validation);
         let payload = failure.payload.expect("payload");
-        assert_eq!(payload.artifact_type, ArtifactBuildMode::Unknown);
+        assert_eq!(
+            payload.artifact_type,
+            UploadArtifactType::Package(ArtifactBuildMode::Unknown)
+        );
         assert_eq!(load_payload(&payload).target_kind, LoadTargetKind::Unknown);
         assert_eq!(payload.extension.as_deref(), None);
         assert!(load_message(&payload).contains("only .cf and .cfe"));
@@ -2510,7 +2958,7 @@ mod tests {
         let payload = failure.payload.expect("payload");
         assert_eq!(
             payload.artifact_type,
-            ArtifactBuildMode::ExternalDataProcessorEpf
+            UploadArtifactType::Package(ArtifactBuildMode::ExternalDataProcessorEpf)
         );
         assert_eq!(load_payload(&payload).target_kind, LoadTargetKind::Unknown);
         assert_eq!(payload.extension.as_deref(), None);

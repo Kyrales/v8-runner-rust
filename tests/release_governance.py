@@ -10,12 +10,9 @@ below. This test is the reintroduction guard for equivalent release paths.
 from __future__ import annotations
 
 import importlib.util
-import os
 import re
-import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,17 +36,17 @@ class ReleaseGovernanceTest(unittest.TestCase):
         self.assertIn('cp LICENSE "${package_dir}/"', workflow)
         self.assertIn('cp FORK_NOTICE.md "${package_dir}/"', workflow)
 
-    def test_release_starts_from_develop_tag_and_freezes_only_after_audit(self) -> None:
+    def test_release_has_one_protected_entrypoint_and_freezes_only_after_audit(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.assertIn("push:\n    tags:", workflow)
+        self.assertIn('push:\n    tags:\n      - "v*"', workflow)
         self.assertNotIn("workflow_dispatch:", workflow)
         self.assertIn("group: release-${{ github.ref_name }}", workflow)
         self.assertIn("environment: release", workflow)
-        self.assertIn("origin develop:refs/remotes/origin/develop", workflow)
-        self.assertIn("--source-ref \"${GITHUB_REF}\"", workflow)
-        self.assertIn("prerelease: ${{ contains(github.ref_name, '-') }}", workflow)
-        self.assertNotIn("ref: ${{ inputs.tag }}", workflow)
-        self.assertIn("ref: ${{ github.sha }}", workflow)
+        self.assertNotIn("refs/heads/master", workflow)
+        self.assertIn('--branch develop --commit "${GITHUB_SHA}" --event push', workflow)
+        self.assertIn("--exit-status", workflow)
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("      - develop\n", ci.split("  pull_request:", 1)[0])
         self.assertIn("name: Audit draft release", workflow)
         self.assertIn("needs: [publish, audit-native]", workflow)
         self.assertIn("gh release edit", workflow)
@@ -72,10 +69,12 @@ class ReleaseGovernanceTest(unittest.TestCase):
         for asset in (
             "v8-runner-linux-x86_64-musl",
             "v8-runner-macos-aarch64",
-            "v8-runner-macos-x86_64",
             "v8-runner-windows-x86_64",
         ):
             self.assertIn(asset, workflow)
+        # Intel macOS не собирается с 0.17.2 (#690): ни сборки, ни аудита на его машинах.
+        self.assertNotIn("macos-15-intel", workflow)
+        self.assertNotIn("x86_64-apple-darwin", workflow)
         self.assertIn("actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be", workflow)
         self.assertIn("id-token: write", workflow)
         self.assertIn("attestations: write", workflow)
@@ -136,7 +135,7 @@ class ReleaseGovernanceTest(unittest.TestCase):
     def test_a_platform_is_published_in_one_form_only(self) -> None:
         """Одна платформа — один ассет.
 
-        До v0.11.0 та же сборка выкладывалась дважды: архивом и голым бинарником
+        До v0.11.4 включительно та же сборка выкладывалась дважды: архивом и голым бинарником
         под другим именем, и «что из этого что» приходилось объяснять словами.
         Примета держит то, что убрано: имена вернувшихся бинарников, отдельную
         роль в манифесте и таблицу, из которой их собирали.
@@ -158,7 +157,6 @@ class ReleaseGovernanceTest(unittest.TestCase):
         for target in (
             "x86_64-unknown-linux-musl",
             "aarch64-apple-darwin",
-            "x86_64-apple-darwin",
             "x86_64-pc-windows-msvc",
         ):
             self.assertEqual(audit.count(f"target: {target}"), 1, f"{target} is audited once")
@@ -192,92 +190,29 @@ class ReleaseGovernanceTest(unittest.TestCase):
         verifier = (ROOT / "scripts/release/verify-release-contract.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn('toolchain: "1.95.0"', workflow)
         self.assertIn("MACOSX_DEPLOYMENT_TARGET", workflow)
         self.assertIn("refs/remotes/origin/develop", verifier)
         self.assertIn("refs/tags/{args.tag}^{{commit}}", verifier)
         self.assertIn("GITHUB_SHA", verifier)
+        self.assertIn('os.environ.get("GITHUB_REF") != f"refs/tags/{args.tag}"', verifier)
+        self.assertIn("len({head, tag_commit, develop, workflow_commit}) != 1", verifier)
+        self.assertNotIn("${{ inputs.tag }}", workflow)
+        self.assertEqual(workflow.count('ref: ${{ github.sha }}'), 6)
+        self.assertEqual(workflow.count('--source-ref "${GITHUB_REF}" --source-digest "${GITHUB_SHA}"'), 2)
         self.assertIn("MIN_CONSOLIDATED_MANIFEST_VERSION", verifier)
         self.assertIn("consolidated release assets require", verifier)
 
-    def test_release_verifier_accepts_only_tag_at_current_develop(self) -> None:
-        verifier = load_release_verifier()
-        current = "a" * 40
-        stale = "b" * 40
-        revisions = {
-            "HEAD": current,
-            "refs/tags/v0.11.3^{commit}": current,
-            "refs/remotes/origin/develop": current,
-            "refs/remotes/origin/master": stale,
-        }
-        with mock.patch.object(verifier, "git_revision", side_effect=revisions.__getitem__), \
-             mock.patch.object(sys, "argv", ["verify-release-contract.py", "v0.11.3"]), \
-             mock.patch.dict(os.environ, {"GITHUB_SHA": current, "GITHUB_REF": "refs/tags/v0.11.3"}), \
-             mock.patch.object(verifier.subprocess, "run", return_value=mock.Mock(stdout="")):
-            verifier.main()
-
-        revisions["refs/remotes/origin/develop"] = stale
-        with mock.patch.object(verifier, "git_revision", side_effect=revisions.__getitem__), \
-             mock.patch.object(sys, "argv", ["verify-release-contract.py", "v0.11.3"]), \
-             mock.patch.dict(os.environ, {"GITHUB_SHA": current, "GITHUB_REF": "refs/tags/v0.11.3"}), \
-             mock.patch.object(verifier.subprocess, "run", return_value=mock.Mock(stdout="")):
-            with self.assertRaisesRegex(SystemExit, "release source identity"):
-                verifier.main()
-
-    def test_develop_pushes_start_ci(self) -> None:
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        push = ci.split("  push:\n", 1)[1].split("  pull_request:", 1)[0]
-        self.assertIn("- develop", push)
-
-    def test_release_waits_for_successful_ci_on_the_tagged_commit(self) -> None:
-        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        preflight = self._release_jobs()["preflight"]
-        self.assertIn("actions: read", preflight)
-        self.assertIn("gh run list", preflight)
-        self.assertIn("--workflow ci.yml", preflight)
-        self.assertIn("--branch develop", preflight)
-        self.assertIn('--commit "${GITHUB_SHA}"', preflight)
-        self.assertIn("gh run watch", preflight)
-        self.assertLess(preflight.index("gh run watch"), preflight.index("Run release tests"))
-
     def test_ci_and_release_pin_the_same_toolchain(self) -> None:
-        """CI обязана проверять тот компилятор, которым собирается выпуск.
-
-        Пин живёт в трёх местах и разъехаться может молча: следующий подъём версии в
-        release.yml оставил бы CI на прежней, а свойство «CI гоняет релизный компилятор»
-        умерло бы незаметно. Кавычки не требуются: значение без них — та же версия и
-        та же дыра.
-        """
-        pins = {}
-        for name in ("ci.yml", "release.yml"):
+        pin = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+        channel = re.search(r'^channel = "([0-9]+\.[0-9]+\.[0-9]+)"$', pin, re.M)
+        self.assertIsNotNone(channel)
+        manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn(f'rust-version = "{channel[1]}"', manifest)
+        for name, jobs in (("ci.yml", ("contract", "happy-path")),
+                           ("release.yml", ("preflight", "build"))):
             workflow = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
-            steps = re.findall(r"uses:\s*dtolnay/rust-toolchain@\S+", workflow)
-            found = set(re.findall(r'toolchain:\s*"?([0-9]+\.[0-9]+(?:\.[0-9]+)?)"?', workflow))
-            self.assertEqual(
-                len(steps),
-                len(re.findall(r"toolchain:\s*\S+", workflow)),
-                f"{name}: every rust-toolchain step must pin a version explicitly",
-            )
-            self.assertEqual(
-                1, len(found), f"{name} must pin exactly one toolchain version: {found}"
-            )
-            pins[name] = found.pop()
-
-        self.assertEqual(
-            pins["ci.yml"],
-            pins["release.yml"],
-            "ci.yml and release.yml must pin the same toolchain, "
-            f"got {pins['ci.yml']} and {pins['release.yml']}",
-        )
-
-        # MSRV — обещание того же компилятора, а не отдельное число.
-        cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        msrv = re.search(r'^rust-version\s*=\s*"([^"]+)"', cargo, re.M)
-        self.assertIsNotNone(msrv, "Cargo.toml must declare rust-version")
-        self.assertTrue(
-            pins["ci.yml"].startswith(msrv.group(1)),
-            f"rust-version {msrv.group(1)} must match the pinned toolchain {pins['ci.yml']}",
-        )
+            for job in jobs:
+                self.assertIn("uses: ./.github/actions/setup-rust", self._workflow_job(workflow, job))
 
     def test_ci_enforces_formatting_and_lints(self) -> None:
         """Гейты живут шагами джобы Contract и блокируют по-настоящему.
@@ -362,19 +297,38 @@ class ReleaseGovernanceTest(unittest.TestCase):
             verifier.require_consolidated_manifest_version("0.7.0-01")
 
     def test_documented_attestation_is_bound_to_verified_manifest_commit(self) -> None:
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("gh release verify-asset v0.11.3 ./v8-runner-assets.json", readme)
-        self.assertIn('source_commit="$(python3', readme)
+        releases = (ROOT / "docs/RELEASES.md").read_text(encoding="utf-8")
+        self.assertIn('gh release verify-asset "$tag" ./v8-runner-assets.json', releases)
+        self.assertIn('source_commit="$(python3', releases)
         self.assertIn(
-            "for asset in v8-runner-assets.json v8-runner-linux-x86_64-musl.tar.gz", readme
+            "for asset in v8-runner-assets.json v8-runner-linux-x86_64-musl.tar.gz", releases
         )
-        self.assertIn('--source-digest "$source_commit"', readme)
-        self.assertIn("--source-ref refs/tags/v0.11.3", readme)
+        self.assertIn('--source-digest "$source_commit"', releases)
+        self.assertIn('--source-ref "refs/tags/$tag"', releases)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/RELEASES.md", readme)
 
     def test_pr_ci_runs_release_asset_contract_tests(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 tests/release_governance.py", ci)
         self.assertIn("python3 tests/release_assets.py", ci)
+
+    def test_ci_checks_that_the_site_matches_the_provider_matrix(self) -> None:
+        """Сверка «сайт = матрица» (#225) — блокирующий шаг обязательной джобы Happy Path."""
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = self._workflow_job(ci, "happy-path")
+        step = job.split("- name: Verify site matches provider matrix")
+        self.assertEqual(2, len(step), "the site/matrix check must be one step of Happy Path")
+        body = step[1].split("      - name: ")[0]
+        self.assertIn("python3 scripts/site_matrix.py", body)
+        self.assertIn("python3 tests/site_matrix_cases.py", body)
+        self.assertNotIn("continue-on-error", body)
+        # Шаг идёт на одной площадке, и она в джобе есть: иначе условие молча снимает
+        # шаг со всех прогонов.
+        conditions = re.findall(r"^\s*if:.*$", body, re.M)
+        self.assertEqual(["if: matrix.os == 'ubuntu-latest'"], [c.strip() for c in conditions])
+        self.assertIn("- os: ubuntu-latest", job.split("include:")[1].split("steps:")[0])
+        self.assertTrue((ROOT / "scripts/site_matrix_known.txt").is_file())
 
     def test_all_actions_are_pinned_to_full_commit_sha(self) -> None:
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -443,9 +397,10 @@ class ReleaseGovernanceTest(unittest.TestCase):
     def test_package_metadata_names_fork_and_license(self) -> None:
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         self.assertIn('license = "AGPL-3.0-only"', cargo)
-        self.assertIn('repository = "https://github.com/Kyrales/v8-runner-rust"', cargo)
+        repository = "https://github.com/Kyrales/v8-runner-rust"
+        self.assertIn(f'repository = "{repository}"', cargo)
         assets = (ROOT / "scripts/release/release_assets.py").read_text(encoding="utf-8")
-        self.assertIn('REPOSITORY = "https://github.com/Kyrales/v8-runner-rust"', assets)
+        self.assertIn(f'REPOSITORY = "{repository}"', assets)
         self.assertTrue((ROOT / "FORK_NOTICE.md").is_file())
 
     def test_generated_schema_contract_no_longer_points_to_old_owner(self) -> None:

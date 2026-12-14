@@ -7,6 +7,8 @@ on:
       - master
       - develop
   pull_request:
+  # Очередь слияния master проверяет PR поверх master и ждёт тех же обязательных проверок.
+  merge_group:
 
 permissions:
   contents: read
@@ -49,16 +51,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Test Windows installer (PowerShell 5.1)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: ./scripts/test/test_site_install.ps1
+
+      - name: Test Windows installer (PowerShell 7)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./scripts/test/test_site_install.ps1
+
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          # Тот же компилятор, которым собирается релиз: иначе гейт описывает набор
-          # замечаний одной версии, а выпуск собирается другой.
-          toolchain: "1.95.0"
-          components: clippy, rustfmt
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo registry and build output
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci
+          save-if: ${{ github.job == 'contract' && github.ref == 'refs/heads/master' }}
 
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
@@ -133,12 +143,13 @@ jobs:
           python-version: "3.x"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: "1.95.0"
+        uses: ./.github/actions/setup-rust
 
       - name: Cache cargo registry and build output
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci
+          save-if: ${{ github.job == 'contract' && github.ref == 'refs/heads/master' }}
 
       - name: Evaluate trusted live execution mode
         id: trust
@@ -194,6 +205,18 @@ jobs:
         run: |
           python3 tests/release_governance.py
           python3 tests/release_assets.py
+
+      # Сверка «сайт = матрица» (#225): цепочки умолчаний target() из docs/site/data.js и
+      # таблица architecture.html#d-ops против docs/schemas/capability-matrix.json — его
+      # держит равным src/domain/capability.rs тест generated_capability_matrix_is_current
+      # джобы Contract. Известные расхождения записаны с номерами задач в
+      # scripts/site_matrix_known.txt; новое роняет джобу. Сверяются тексты в репозитории,
+      # площадка не важна — хватает одной. node для data.js берётся из образа раннера.
+      - name: Verify site matches provider matrix
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 tests/site_matrix_cases.py
+          python3 scripts/site_matrix.py
 
       - name: Resolve platform bundle live mode
         id: live
@@ -265,19 +288,9 @@ jobs:
         run: |
           bash scripts/test/ci-designer-config.sh
 
-      - name: Bootstrap file infobase through ibsrv
-        if: steps.live.outputs.live_available == 'true'
-        run: |
-          bash scripts/test/ci-ibsrv.sh start
-
       - name: Run happy-path scope
         run: |
           V8_RUNNER_CI_SCOPE=happy-path bash scripts/test/ci-rust.sh
-
-      - name: Stop ibsrv sidecar
-        if: always() && steps.live.outputs.live_available == 'true'
-        run: |
-          bash scripts/test/ci-ibsrv.sh stop
 
       - name: Upload deploy-ready artifacts
         if: success() && steps.live.outputs.live_available == 'true'

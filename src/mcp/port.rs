@@ -10,13 +10,34 @@ use crate::use_cases::build_project;
 use crate::use_cases::check_syntax;
 use crate::use_cases::context::ExecutionContext;
 use crate::use_cases::dump_config;
+use crate::use_cases::infobase_lock::BaseAccess;
 use crate::use_cases::launch_app;
 use crate::use_cases::request::{
     BuildRequest, DumpRequest, LaunchRequest, SyntaxRequest, TestRequest,
 };
 use crate::use_cases::result::{UseCaseFailure, UseCaseResult};
 use crate::use_cases::run_tests;
-use crate::use_cases::transport::dispatch_with_workspace_lock;
+use crate::use_cases::transport::{dispatch_with_workspace_lock, BoundaryNote};
+
+/// Ответ порта: исход сценария и то, что граница сказала сверх него (база другой копии,
+/// взятие базы без метки, смена ушедшего владельца) — те же тексты, что командная строка
+/// кладёт в `warnings` своего ответа.
+#[derive(Debug)]
+pub struct PortAnswer<T> {
+    pub outcome: UseCaseResult<T>,
+    pub notes: Vec<BoundaryNote>,
+}
+
+/// Исход без сказанного границей — у поддельного порта тестов.
+#[cfg(test)]
+impl<T> From<UseCaseResult<T>> for PortAnswer<T> {
+    fn from(outcome: UseCaseResult<T>) -> Self {
+        Self {
+            outcome,
+            notes: Vec::new(),
+        }
+    }
+}
 
 /// Thin indirection layer used by the MCP service to call use cases.
 pub trait McpUseCasePort {
@@ -25,35 +46,35 @@ pub trait McpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &BuildRequest,
-    ) -> UseCaseResult<BuildResult>;
+    ) -> PortAnswer<BuildResult>;
 
     fn run_tests(
         &self,
         context: &ExecutionContext,
         config: &AppConfig,
         request: &TestRequest,
-    ) -> UseCaseResult<TestRunResult>;
+    ) -> PortAnswer<TestRunResult>;
 
     fn dump_config(
         &self,
         context: &ExecutionContext,
         config: &AppConfig,
         request: &DumpRequest,
-    ) -> UseCaseResult<DumpResult>;
+    ) -> PortAnswer<DumpResult>;
 
     fn launch_app(
         &self,
         context: &ExecutionContext,
         config: &AppConfig,
         request: &LaunchRequest,
-    ) -> UseCaseResult<LaunchResult>;
+    ) -> PortAnswer<LaunchResult>;
 
     fn check_syntax(
         &self,
         context: &ExecutionContext,
         config: &AppConfig,
         request: &SyntaxRequest,
-    ) -> UseCaseResult<SyntaxCheckResult>;
+    ) -> PortAnswer<SyntaxCheckResult>;
 }
 
 /// Production port implementation delegating directly to use cases.
@@ -66,8 +87,8 @@ impl McpUseCasePort for DefaultMcpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &BuildRequest,
-    ) -> UseCaseResult<BuildResult> {
-        with_workspace_lock(context, config, || {
+    ) -> PortAnswer<BuildResult> {
+        with_workspace_lock(context, config, BaseAccess::Writes, || {
             build_project::execute(context, config, request)
         })
     }
@@ -77,8 +98,8 @@ impl McpUseCasePort for DefaultMcpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &TestRequest,
-    ) -> UseCaseResult<TestRunResult> {
-        with_workspace_lock(context, config, || {
+    ) -> PortAnswer<TestRunResult> {
+        with_workspace_lock(context, config, BaseAccess::Writes, || {
             run_tests::execute(context, config, request)
         })
     }
@@ -88,8 +109,8 @@ impl McpUseCasePort for DefaultMcpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &DumpRequest,
-    ) -> UseCaseResult<DumpResult> {
-        with_workspace_lock(context, config, || {
+    ) -> PortAnswer<DumpResult> {
+        with_workspace_lock(context, config, BaseAccess::Writes, || {
             dump_config::execute(context, config, request)
         })
     }
@@ -99,8 +120,8 @@ impl McpUseCasePort for DefaultMcpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &LaunchRequest,
-    ) -> UseCaseResult<LaunchResult> {
-        with_workspace_lock(context, config, || {
+    ) -> PortAnswer<LaunchResult> {
+        with_workspace_lock(context, config, BaseAccess::Writes, || {
             launch_app::execute(context, config, request)
         })
     }
@@ -110,21 +131,35 @@ impl McpUseCasePort for DefaultMcpUseCasePort {
         context: &ExecutionContext,
         config: &AppConfig,
         request: &SyntaxRequest,
-    ) -> UseCaseResult<SyntaxCheckResult> {
-        with_workspace_lock(context, config, || {
+    ) -> PortAnswer<SyntaxCheckResult> {
+        with_workspace_lock(context, config, request.base_access(), || {
             check_syntax::execute(context, config, request)
         })
     }
 }
 
+/// Граница порта: замок `workPath`, затем замок базы и проверка владельца — та же, что у
+/// командной строки. Инструменты MCP — команды записи или базу не открывают; то, что
+/// граница говорит сверх ответа, порт отдаёт рядом с исходом.
 fn with_workspace_lock<T>(
     context: &ExecutionContext,
     config: &AppConfig,
+    base: BaseAccess,
     run: impl FnOnce() -> UseCaseResult<T>,
-) -> UseCaseResult<T> {
-    match dispatch_with_workspace_lock(config, context.command(), || Ok(()), run) {
-        Ok(result) => result,
-        Err(error) => Err(UseCaseFailure::without_payload(error)),
+) -> PortAnswer<T> {
+    let mut boundary = Vec::new();
+    let before_dispatch = |notes: &[BoundaryNote]| {
+        boundary = notes.to_vec();
+        Ok(())
+    };
+    let outcome =
+        match dispatch_with_workspace_lock(config, context.command(), base, before_dispatch, run) {
+            Ok(result) => result,
+            Err(refusal) => Err(UseCaseFailure::without_payload(refusal.error)),
+        };
+    PortAnswer {
+        outcome,
+        notes: boundary,
     }
 }
 
@@ -137,7 +172,7 @@ where
         context: &ExecutionContext,
         config: &AppConfig,
         request: &BuildRequest,
-    ) -> UseCaseResult<BuildResult> {
+    ) -> PortAnswer<BuildResult> {
         (**self).build_project(context, config, request)
     }
 
@@ -146,7 +181,7 @@ where
         context: &ExecutionContext,
         config: &AppConfig,
         request: &TestRequest,
-    ) -> UseCaseResult<TestRunResult> {
+    ) -> PortAnswer<TestRunResult> {
         (**self).run_tests(context, config, request)
     }
 
@@ -155,7 +190,7 @@ where
         context: &ExecutionContext,
         config: &AppConfig,
         request: &DumpRequest,
-    ) -> UseCaseResult<DumpResult> {
+    ) -> PortAnswer<DumpResult> {
         (**self).dump_config(context, config, request)
     }
 
@@ -164,7 +199,7 @@ where
         context: &ExecutionContext,
         config: &AppConfig,
         request: &LaunchRequest,
-    ) -> UseCaseResult<LaunchResult> {
+    ) -> PortAnswer<LaunchResult> {
         (**self).launch_app(context, config, request)
     }
 
@@ -173,7 +208,7 @@ where
         context: &ExecutionContext,
         config: &AppConfig,
         request: &SyntaxRequest,
-    ) -> UseCaseResult<SyntaxCheckResult> {
+    ) -> PortAnswer<SyntaxCheckResult> {
         (**self).check_syntax(context, config, request)
     }
 }
@@ -182,9 +217,9 @@ where
 mod tests {
     use super::{DefaultMcpUseCasePort, McpUseCasePort};
     use crate::config::model::{
-        AppConfig, BuildConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig,
-        ToolsConfig,
+        AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, TestsConfig, ToolsConfig,
     };
+    use crate::mcp::error::{McpBusinessError, McpBusinessErrorKind, McpErrorCode};
     use crate::support::fs::acquire_advisory_lock;
     use crate::use_cases::context::{CommandName, ExecutionContext};
     use crate::use_cases::request::BuildRequest;
@@ -196,20 +231,26 @@ mod tests {
 
     fn sample_config(work_path: &Path) -> AppConfig {
         AppConfig {
+            local_path: work_path.join("base").join(".local"),
             base_path: work_path.join("base"),
             work_path: work_path.to_path_buf(),
             format: SourceFormat::Designer,
             providers: Default::default(),
             provider_origins: Default::default(),
-            infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
+            infobase: crate::config::model::InfobaseConfig::file(format!(
+                "File={}",
+                work_path.with_file_name("ib").display()
+            )),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: PathBuf::from("main"),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -232,13 +273,20 @@ mod tests {
                 &config,
                 &BuildRequest {
                     dry_run: false,
-                    full_rebuild: true,
+                    load: crate::use_cases::request::PushMode::Full,
                     source_set: None,
+                    apply: crate::use_cases::request::ApplyPolicy::Apply,
                 },
             )
+            .outcome
             .expect_err("busy workspace");
 
-        assert_eq!(failure.error.kind(), UseCaseErrorKind::Runtime);
+        // Граница замка отказывает своим родом; словарь MCP узок и отвечает
+        // `runtime_failure` — решение владельца в #291.
+        assert_eq!(failure.error.kind(), UseCaseErrorKind::WorkspaceBusy);
+        let mcp_error = McpBusinessError::from_use_case(&failure.error);
+        assert_eq!(mcp_error.code, McpErrorCode::RuntimeFailure);
+        assert_eq!(mcp_error.kind, McpBusinessErrorKind::Runtime);
         assert!(failure.error.to_string().contains("workspace"));
         assert!(failure.error.to_string().contains("already"));
     }

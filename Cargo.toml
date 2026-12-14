@@ -1,11 +1,11 @@
 [package]
 name = "v8-runner"
-version = "0.11.3"
+version = "0.19.14"
 edition = "2021"
 # Тот же компилятор, которым собираются выпуск и CI. Издание 2021 и Cargo.lock версии 4
 # требуют куда меньшего, так что это не техническое ограничение, а обещание: ниже этой
 # версии проект не проверяется никем.
-rust-version = "1.95"
+rust-version = "1.100.1"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Kyrales/v8-runner-rust"
 
@@ -18,6 +18,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 clap = { version = "4", default-features = false, features = ["derive", "env", "help", "std", "usage"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
 serde_yaml = "0.9"
 schemars = "1"
 thiserror = "1"
@@ -25,6 +26,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 walkdir = "2"
+sha1 = "0.10"
 sha2 = "0.10"
 redb = "2"
 quick-xml = { version = "0.36", features = ["serialize"] }
@@ -34,6 +36,7 @@ chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
+getrandom = "0.4"
 url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rmcp = { version = "1.2.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-io", "transport-streamable-http-server"] }
@@ -42,13 +45,17 @@ tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 russh = { version = "0.63", default-features = false, features = ["ring", "rsa"] }
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 unicode-casefold = "0.2"
 unicode-normalization = "0.1"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+
 [target.'cfg(windows)'.dependencies]
+junction = { version = "2", default-features = false }
 process-wrap = { version = "9.1.0", default-features = false, features = ["std", "job-object", "creation-flags"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 russh-sftp = "3"

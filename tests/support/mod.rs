@@ -1,6 +1,11 @@
 #![allow(dead_code)]
 
 pub mod command_data;
+#[cfg(unix)]
+pub mod mcp;
+pub mod memory;
+#[cfg(unix)]
+pub mod previews;
 
 use std::fs;
 use std::future::Future;
@@ -14,6 +19,11 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::prelude::*;
 use tempfile::{tempdir, TempDir};
+
+/// Блок `providers:`, который ставит Конфигуратор первым там, где цепочка умолчаний
+/// начинается с агента (#206). Двойник платформы в этих тестах — пакетный Конфигуратор:
+/// агента он не поднимает.
+pub const DESIGNER_LEADS: &str = "providers:\n  push: designer\n  apply: designer\n  pull: designer\n  download: designer\n  infobase.dump: designer\n  infobase.restore: designer\n";
 
 pub fn temp_workspace() -> TempDir {
     tempdir().expect("tempdir")
@@ -33,8 +43,59 @@ pub fn hold_workspace_lock(work: &Path) {
     .expect("workspace lock");
 }
 
+/// Фиксирует всё, что лежит под `dir`, в репозитории гита (заводит его, если нет). Каталог
+/// исходников без незафиксированного сторож замены и перезаписи пропускает без согласия;
+/// каталог вне системы контроля версий с файлами — отказывает.
+pub fn commit_sources(dir: &Path) {
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed in {}", dir.display());
+    };
+    if !dir.join(".git").exists() {
+        git(&["init", "-q", "-b", "main", "."]);
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "sources"]);
+}
+
+/// Срок простоя живых агентов тестов: сторож, оставшийся после теста, уходит сам вскоре после
+/// него, а команды одного теста, идущие подряд, агента ещё застают.
+pub const TEST_AGENT_IDLE_MS: &str = "10000";
+
+/// Команда раннера с каталогом состояния учётной записи этого теста: живые агенты тестов не
+/// попадают в каталог состояния пользователя, не встречаются с ним и друг с другом — предел
+/// живых агентов у каждого теста свой.
 pub fn v8_runner_command() -> Command {
-    Command::cargo_bin("v8-runner").expect("binary")
+    let mut command = Command::cargo_bin("v8-runner").expect("binary");
+    command
+        .env("V8_RUNNER_STATE_DIR", test_state_dir())
+        .env("V8_RUNNER_AGENT_IDLE_MS", TEST_AGENT_IDLE_MS);
+    command
+}
+
+/// Каталог состояния этого теста: свой у каждого потока теста, удаляется, когда тест кончился.
+/// На Unix — короткий путь в `/tmp`: путь сокета сторожа живого агента ограничен.
+pub fn test_state_dir() -> PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = if cfg!(unix) {
+            tempfile::Builder::new()
+                .prefix("v8rs")
+                .tempdir_in("/tmp")
+                .expect("state dir")
+        } else {
+            tempfile::tempdir().expect("state dir")
+        };
+    }
+    DIR.with(|dir| dir.path().to_path_buf())
 }
 
 pub fn v8_runner_binary() -> PathBuf {
@@ -58,6 +119,18 @@ pub fn write_shell_script(path: &Path, body: &str) {
     }
     fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
     make_executable(path);
+}
+
+#[cfg(unix)]
+pub fn write_empty_cluster_rac(path: &Path) {
+    write_shell_script(
+        path,
+        r#"case "$1 $2" in
+  'cluster list') printf 'cluster : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nhost : cluster\nport : 1541\n';;
+  'infobase summary') exit 0;;
+  *) exit 98;;
+esac"#,
+    );
 }
 
 #[cfg(unix)]
@@ -115,14 +188,20 @@ pub fn interruptible_stub(started: &Path, release: &Path) -> String {
     )
 }
 
-/// Шлёт раннеру SIGTERM и ждёт его выхода; `true` — вышел вовремя.
+/// Шлёт процессу SIGTERM — сигнал, которым оператор отменяет команду.
 #[cfg(unix)]
-pub fn terminate_and_wait(runner: &mut std::process::Child, timeout: Duration) -> bool {
+pub fn send_sigterm(process: &std::process::Child) {
     let signalled = Command::new("kill")
-        .args(["-TERM", &runner.id().to_string()])
+        .args(["-TERM", &process.id().to_string()])
         .status()
         .expect("kill");
     assert!(signalled.success(), "SIGTERM was not delivered");
+}
+
+/// Шлёт раннеру SIGTERM и ждёт его выхода; `true` — вышел вовремя.
+#[cfg(unix)]
+pub fn terminate_and_wait(runner: &mut std::process::Child, timeout: Duration) -> bool {
+    send_sigterm(runner);
     wait_until(timeout, Duration::from_millis(20), || {
         runner.try_wait().expect("wait runner").is_some()
     })
@@ -231,3 +310,166 @@ pub async fn wait_for_line_count(path: &Path, expected: usize) {
 /// Поддельный процесс платформы внутри него помечен `cfg(unix)` поимённо — он нужен
 /// только управляемому режиму.
 pub mod fake_agent;
+
+/// Строка журнала, с которой раннер откладывает прерывание критической фазы.
+pub const CRITICAL_INTERRUPTION_DEFERRED: &str =
+    "interruption requested during critical process phase; waiting for terminal outcome";
+
+/// Строка журнала, с которой раннер бросает ответ некритической команды агента по отмене.
+pub const AGENT_COMMAND_ABANDONED: &str = "agent command abandoned: the command was cancelled";
+
+/// Строка журнала, которой раннер отмечает, что прерывание оператора дошло до команды.
+pub const OPERATOR_INTERRUPT_RECEIVED: &str =
+    "operator interrupt received; the command is cancelled";
+
+/// Раннер, которого прерывают посреди работы, удержанной двойником: ждёт `started`, шлёт
+/// SIGTERM, ждёт в журнале действий строку `logged` — раннер уже видел сигнал, — отпускает
+/// двойника (`release`) и ждёт выхода. Порядок задают знаки, а не часы. Возвращает код
+/// выхода и конверт.
+#[cfg(unix)]
+pub fn interrupt_at_hold(
+    command: Command,
+    action_log: &Path,
+    started: &Path,
+    release: &Path,
+    logged: &str,
+) -> (i32, serde_json::Value) {
+    interrupt_at_hold_waiting_for_any(command, action_log, started, release, &[logged])
+}
+
+/// Прерывает раннер дважды на удержанной работе двойника: первый SIGTERM — когда работа
+/// началась (`started`), второй — когда в журнале появилась строка `waiting`. Работу
+/// двойник не отпускает, пока раннер не вышел: так видно, что раннер её бросил, а не
+/// дождался. Возвращает код выхода и конверт.
+#[cfg(unix)]
+pub fn interrupt_twice_at_hold(
+    mut command: Command,
+    action_log: &Path,
+    started: &Path,
+    release: &Path,
+    waiting: &str,
+) -> (i32, serde_json::Value) {
+    use std::io::Read;
+
+    /// Отпускает двойника и тогда, когда тест упал раньше: иначе тот ждал бы полминуты.
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, "");
+        }
+    }
+
+    let _release = ReleaseOnDrop(release);
+    let mut runner = RunnerGuard(
+        command
+            .env("V8TR_ACTION_LOG_FILE", action_log)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn runner"),
+    );
+    let mut stdout = runner.0.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let timeout = Duration::from_secs(30);
+    assert!(
+        wait_for_file(started, timeout),
+        "the held work never started"
+    );
+    send_sigterm(&runner.0);
+    let first = std::time::Instant::now();
+    let waited = wait_until(timeout, Duration::from_millis(20), || {
+        fs::read_to_string(action_log).is_ok_and(|log| log.contains(waiting))
+    });
+    assert!(
+        waited,
+        "the runner never logged {waiting:?}: {}",
+        fs::read_to_string(action_log).unwrap_or_default()
+    );
+    // Второй сигнал — после строки ожидания и не раньше секунды после первого: раннер
+    // считает сигнал в пределах секунды тем же нажатием (`SECOND_SIGNAL_GAP`).
+    std::thread::sleep(Duration::from_millis(1500).saturating_sub(first.elapsed()));
+    send_sigterm(&runner.0);
+    let exited = wait_until(timeout, Duration::from_millis(20), || {
+        runner.0.try_wait().expect("wait runner").is_some()
+    });
+    assert!(
+        exited,
+        "the runner kept waiting for the held work after the second interrupt: {}",
+        fs::read_to_string(action_log).unwrap_or_default()
+    );
+    let stdout = reader
+        .join()
+        .expect("stdout reader")
+        .expect("runner stdout");
+    let code = runner.0.wait().expect("exit status").code().unwrap_or(-1);
+    let payload = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("no json envelope: {error}: {stdout}"));
+    (code, payload)
+}
+
+#[cfg(unix)]
+pub fn interrupt_at_hold_waiting_for_any(
+    mut command: Command,
+    action_log: &Path,
+    started: &Path,
+    release: &Path,
+    logged: &[&str],
+) -> (i32, serde_json::Value) {
+    use std::io::Read;
+
+    /// Отпускает двойника и тогда, когда тест упал раньше: иначе тот ждал бы полминуты.
+    struct ReleaseOnDrop<'a>(&'a Path);
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0, "");
+        }
+    }
+
+    let _release = ReleaseOnDrop(release);
+    let mut runner = RunnerGuard(
+        command
+            .env("V8TR_ACTION_LOG_FILE", action_log)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn runner"),
+    );
+    // Конверт читается в своём потоке: большой ответ не упрётся в буфер канала, пока тест
+    // ждёт выхода раннера.
+    let mut stdout = runner.0.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let timeout = Duration::from_secs(30);
+    assert!(
+        wait_for_file(started, timeout),
+        "the held work never started"
+    );
+    send_sigterm(&runner.0);
+    let seen = wait_until(timeout, Duration::from_millis(20), || {
+        fs::read_to_string(action_log).is_ok_and(|log| logged.iter().any(|line| log.contains(line)))
+    });
+    fs::write(release, "").expect("release the held work");
+    assert!(
+        seen,
+        "the runner never logged any of {logged:?}: {}",
+        fs::read_to_string(action_log).unwrap_or_default()
+    );
+    // Оборванная сессия оставляет раннеру ждать своего агента до конца грации закрытия.
+    let exited = wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        runner.0.try_wait().expect("wait runner").is_some()
+    });
+    assert!(exited, "the runner did not exit after the release");
+    let stdout = reader
+        .join()
+        .expect("stdout reader")
+        .expect("runner stdout");
+    let code = runner.0.wait().expect("exit status").code().unwrap_or(-1);
+    let payload = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("no json envelope: {error}: {stdout}"));
+    (code, payload)
+}

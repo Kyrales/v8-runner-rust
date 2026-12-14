@@ -2,9 +2,14 @@ use serde::Serialize;
 
 use crate::domain::execution::StepResult;
 use crate::domain::next_step::NextStep;
+use crate::domain::platforms::PlatformReleaseRefusal;
+use crate::domain::sessions::InfobaseSessions;
 use crate::domain::test::{
     RetainedPaths, TestErrorKind, TestOutputMode, TestReport, TestRunResult, TestTarget,
 };
+use crate::domain::tools_download::DownloadReason;
+use crate::domain::warning::{CodedWarning, Warning};
+use crate::support::error::EnvironmentLayer;
 
 /// Род отказа. Набор закрыт: новый род приходит вместе с версией конверта, а не молча.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -18,19 +23,10 @@ pub enum ErrorKind {
     Validation,
     Runtime,
     Platform,
-    /// Отправка в базу, ушедшую вперёд. Производителя пока нет: его приносит сравнение
-    /// поколений.
-    #[allow(
-        dead_code,
-        reason = "заведён под будущего производителя: набор закрыт целиком"
-    )]
+    /// Отправка в базу, ушедшую вперёд записанного поколения.
     NonFastForward,
-    /// Памяти о прошлом разе нет. Производителя пока нет: его приносит память по базе.
-    #[allow(
-        dead_code,
-        reason = "заведён под будущего производителя: набор закрыт целиком"
-    )]
-    NoMemory,
+    /// Отправка в базу, о которой у рабочей копии нет памяти.
+    UntrackedBase,
 }
 
 /// Код отказа — та же причина подробнее. Набор закрыт вместе с родом.
@@ -45,7 +41,21 @@ pub enum ErrorCode {
     /// Пока не умеет.
     Soon,
     EnvironmentUnavailable,
+    InfobaseNotFound,
+    ConnectionFailed,
+    CredentialsRejected,
+    /// Пара к роду `environment`: при `tools.platform.version: sources` выпуска, который пишет
+    /// формат исходников, среди установок нет.
+    PlatformReleaseMissing,
+    DebugServerExternalUnavailable,
+    DebugServerExternalTargetUnverified,
     WorkspaceBusy,
+    /// Файловую базу держит другая команда; как `workspace_busy`, можно повторить.
+    InfobaseBusy,
+    /// Применению нужен монопольный доступ, а базу держат чужие сеансы; кто — в `sessions`.
+    InfobaseSessions,
+    /// Файловую базу держит чужой Конфигуратор; его раннер не закрывает.
+    InfobaseDesignerBusy,
     InvalidOutput,
     Cancelled,
     TimedOut,
@@ -53,18 +63,24 @@ pub enum ErrorCode {
     UnsupportedValue,
     RuntimeFailure,
     PlatformFailure,
-    /// Пара к роду `non_fast_forward`; производителя пока нет.
-    #[allow(
-        dead_code,
-        reason = "заведён под будущего производителя: набор закрыт целиком"
-    )]
+    /// Род `platform`: второй сигнал бросил ожидание команды чужого агента, и она, возможно,
+    /// ещё идёт.
+    AgentCommandAbandoned,
+    /// Пара к роду `non_fast_forward`: база ушла вперёд записанного поколения.
     NonFastForward,
-    /// Пара к роду `no_memory`; производителя пока нет.
-    #[allow(
-        dead_code,
-        reason = "заведён под будущего производителя: набор закрыт целиком"
-    )]
-    NoMemory,
+    /// Пара к роду `untracked_base`: памяти о базе нет.
+    UntrackedBase,
+    /// `agent hold`: живых агентов уже `live-max`, и снять некого.
+    AgentLimit,
+    /// `agent hold` при `tools.designer_agent.live: false`.
+    LiveAgentOff,
+    /// `agent hold` в Job, из которого сторож не может выйти.
+    LiveAgentJob,
+    /// Правило игнорирования git прячет файл набора; род `validation`.
+    SourceSetIgnoredByGit,
+    /// Каталог набора и `workPath` на разных томах: выгрузка не начинается; род `validation`.
+    WorkPathOnAnotherVolume,
+    TargetExists,
 }
 
 impl ErrorKind {
@@ -81,7 +97,7 @@ impl ErrorKind {
             Self::Runtime => "runtime",
             Self::Platform => "platform",
             Self::NonFastForward => "non_fast_forward",
-            Self::NoMemory => "no_memory",
+            Self::UntrackedBase => "untracked_base",
         }
     }
 
@@ -97,7 +113,7 @@ impl ErrorKind {
         Self::Runtime,
         Self::Platform,
         Self::NonFastForward,
-        Self::NoMemory,
+        Self::UntrackedBase,
     ];
 }
 
@@ -112,7 +128,16 @@ impl ErrorCode {
             Self::Target => "target",
             Self::Soon => "soon",
             Self::EnvironmentUnavailable => "environment_unavailable",
+            Self::InfobaseNotFound => "infobase_not_found",
+            Self::ConnectionFailed => "connection_failed",
+            Self::CredentialsRejected => "credentials_rejected",
+            Self::PlatformReleaseMissing => "platform_release_missing",
+            Self::DebugServerExternalUnavailable => "debug_server_external_unavailable",
+            Self::DebugServerExternalTargetUnverified => "debug_server_external_target_unverified",
             Self::WorkspaceBusy => "workspace_busy",
+            Self::InfobaseBusy => "infobase_busy",
+            Self::InfobaseSessions => "infobase_sessions",
+            Self::InfobaseDesignerBusy => "infobase_designer_busy",
             Self::InvalidOutput => "invalid_output",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
@@ -120,8 +145,15 @@ impl ErrorCode {
             Self::UnsupportedValue => "unsupported_value",
             Self::RuntimeFailure => "runtime_failure",
             Self::PlatformFailure => "platform_failure",
+            Self::AgentCommandAbandoned => "agent_command_abandoned",
             Self::NonFastForward => "non_fast_forward",
-            Self::NoMemory => "no_memory",
+            Self::UntrackedBase => "untracked_base",
+            Self::AgentLimit => "agent_limit",
+            Self::LiveAgentOff => "live_agent_off",
+            Self::LiveAgentJob => "live_agent_job",
+            Self::SourceSetIgnoredByGit => "source_set_ignored_by_git",
+            Self::TargetExists => "target_exists",
+            Self::WorkPathOnAnotherVolume => "work_path_on_another_volume",
         }
     }
 
@@ -133,7 +165,16 @@ impl ErrorCode {
         Self::Target,
         Self::Soon,
         Self::EnvironmentUnavailable,
+        Self::InfobaseNotFound,
+        Self::ConnectionFailed,
+        Self::CredentialsRejected,
+        Self::PlatformReleaseMissing,
+        Self::DebugServerExternalUnavailable,
+        Self::DebugServerExternalTargetUnverified,
         Self::WorkspaceBusy,
+        Self::InfobaseBusy,
+        Self::InfobaseSessions,
+        Self::InfobaseDesignerBusy,
         Self::InvalidOutput,
         Self::Cancelled,
         Self::TimedOut,
@@ -141,8 +182,15 @@ impl ErrorCode {
         Self::UnsupportedValue,
         Self::RuntimeFailure,
         Self::PlatformFailure,
+        Self::AgentCommandAbandoned,
         Self::NonFastForward,
-        Self::NoMemory,
+        Self::UntrackedBase,
+        Self::AgentLimit,
+        Self::LiveAgentOff,
+        Self::LiveAgentJob,
+        Self::SourceSetIgnoredByGit,
+        Self::WorkPathOnAnotherVolume,
+        Self::TargetExists,
     ];
 }
 
@@ -161,6 +209,19 @@ pub struct EnvelopeError {
     /// Поколение, записанное после прошлого обмена; заполняется тем же отказом.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_generation: Option<String>,
+    /// Формат исходников и опись установок; заполняется отказом `platform_release_missing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_release: Option<Box<PlatformReleaseRefusal>>,
+    /// Кто держит базу; заполняется отказами `infobase_sessions` и `infobase_designer_busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Box<InfobaseSessions>>,
+    /// Слой окружения, который отказал; заполняется отказом `environment_unavailable`, когда
+    /// слой определён. Без поля слой не определён.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<EnvironmentLayer>,
+    /// Confirmed reason for a pinned tool download failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_reason: Option<DownloadReason>,
 }
 
 impl EnvelopeError {
@@ -172,6 +233,10 @@ impl EnvelopeError {
             next: None,
             base_generation: None,
             local_generation: None,
+            platform_release: None,
+            sessions: None,
+            layer: None,
+            download_reason: None,
         }
     }
 
@@ -191,6 +256,12 @@ pub struct Envelope<T: Serialize> {
     pub duration_ms: u64,
     pub data: T,
     pub warnings: Vec<String>,
+    /// Предупреждения из `warnings`, у которых есть машинный код, — в том же порядке и с тем же
+    /// текстом в `message`. Поля нет, когда таких предупреждений нет. Пишет его только
+    /// `follow_with`; типом это не закреплено — держат тесты превью, прогона, MCP и внешней
+    /// выгрузки.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_details: Vec<CodedWarning>,
     pub steps: Vec<StepResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<EnvelopeError>,
@@ -204,6 +275,7 @@ impl<T: Serialize> Envelope<T> {
             duration_ms,
             data,
             warnings: vec![],
+            warning_details: vec![],
             steps: vec![],
             error: None,
         }
@@ -216,6 +288,7 @@ impl<T: Serialize> Envelope<T> {
             duration_ms,
             data,
             warnings: vec![],
+            warning_details: vec![],
             steps: vec![],
             error: None,
         }
@@ -224,6 +297,18 @@ impl<T: Serialize> Envelope<T> {
     pub fn with_error(mut self, error: EnvelopeError) -> Self {
         self.error = Some(error);
         self
+    }
+
+    /// Дописывает предупреждения после уже названных: текст — в `warnings`, предупреждение с
+    /// кодом — ещё и в `warning_details`. Этим путём предупреждение с кодом попадает в конверт у
+    /// presenter CLI, MCP и внешней выгрузки, поэтому два поля не расходятся.
+    pub fn follow_with<'a>(&mut self, warnings: impl IntoIterator<Item = &'a Warning>) {
+        for warning in warnings {
+            self.warnings.push(warning.message().to_owned());
+            if let Some(coded) = warning.coded() {
+                self.warning_details.push(coded.clone());
+            }
+        }
     }
 }
 
@@ -268,6 +353,7 @@ pub fn test_envelope(result: &TestRunResult) -> Envelope<TestEnvelopeData> {
         command: "test".to_owned(),
         duration_ms: result.duration_ms,
         warnings: result.warnings.clone(),
+        warning_details: vec![],
         steps: result.steps.clone(),
         error: None,
         data: TestEnvelopeData::from_result(result),
@@ -332,9 +418,118 @@ mod schema_tests {
         }
         let actual = std::fs::read_to_string(artifact_path()).expect("envelope schema artifact");
         assert_eq!(
-            actual.replace("\r\n", "\n"), generated,
+            actual, generated,
             "{COMMAND_ENVELOPE_SCHEMA_PATH} is stale; rerun UPDATE_ENVELOPE_SCHEMA=1 cargo test generated_envelope_schema_is_current"
         );
+    }
+
+    /// Набор слоёв окружения закрыт: схема перечисляет ровно четыре согласованных значения,
+    /// литералами (`INV.WIRE.AN-ENVIRONMENT-REFUSAL-NAMES-ITS-LAYER`). Новое значение или
+    /// переименование меняет контракт и валит проверку, а не уходит потребителю молча.
+    #[test]
+    fn the_environment_layer_set_is_closed_and_named_by_the_schema() {
+        let schema = generated_envelope_schema();
+        let layers = crate::support::schema::enum_values(
+            schema
+                .pointer("/$defs/EnvironmentLayer")
+                .expect("EnvironmentLayer is defined by the schema"),
+        );
+        assert_eq!(
+            layers,
+            ["infobase_user", "agent_endpoint", "agent_start", "platform"]
+        );
+        use crate::support::error::EnvironmentLayer;
+        for (layer, name) in [
+            (EnvironmentLayer::InfobaseUser, "infobase_user"),
+            (EnvironmentLayer::AgentEndpoint, "agent_endpoint"),
+            (EnvironmentLayer::AgentStart, "agent_start"),
+            (EnvironmentLayer::Platform, "platform"),
+        ] {
+            assert_eq!(serde_json::to_value(layer).unwrap(), name);
+        }
+    }
+
+    /// Набор кодов предупреждений закрыт по кругу, как набор кодов отказа: каждый код,
+    /// который умеет выдать раннер, назван схемой, и схема не называет кода, которого нет.
+    /// Объект каждого кода закрыт: новое поле — новая версия конверта.
+    #[test]
+    fn every_warning_code_is_named_by_the_schema_and_by_a_producer() {
+        use crate::domain::status::HolderStatus;
+        let schema = generated_envelope_schema();
+        let variants = schema
+            .pointer("/$defs/CodedWarning/oneOf")
+            .and_then(serde_json::Value::as_array)
+            .expect("CodedWarning is a closed set of tagged objects");
+        let named: Vec<String> = variants
+            .iter()
+            .map(|variant| {
+                assert_eq!(
+                    variant["additionalProperties"],
+                    serde_json::Value::Bool(false),
+                    "{variant}"
+                );
+                variant
+                    .pointer("/properties/code/const")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| panic!("a variant names its code: {variant}"))
+                    .to_owned()
+            })
+            .collect();
+
+        // Каждый производитель — по примеру: код на проводе берётся из сериализации, а не из
+        // таблицы, которую можно забыть поправить.
+        let produced = [
+            CodedWarning::InfobaseOfAnotherCopy {
+                message: "push writes the infobase '/srv/ib' of another working copy".to_owned(),
+                name: Some("origin".to_owned()),
+                address: "file:/srv/ib".to_owned(),
+                owners: vec![HolderStatus {
+                    project: "/home/dev/other".into(),
+                    host: Some("dev-box".to_owned()),
+                    since: chrono::DateTime::parse_from_rfc3339("2026-10-01T09:00:00Z")
+                        .expect("since")
+                        .to_utc(),
+                    this_copy: false,
+                    this_machine: true,
+                }],
+            },
+            CodedWarning::external_reference_types_may_change(),
+        ];
+        let produced_codes: Vec<String> = produced
+            .iter()
+            .map(|warning| {
+                let value = serde_json::to_value(warning).expect("serialize");
+                assert_eq!(value["code"], warning.code(), "{value}");
+                assert_eq!(value["message"], warning.message(), "{value}");
+                warning.code().to_owned()
+            })
+            .collect();
+        assert_eq!(named, produced_codes);
+
+        // Конверт с таким предупреждением проходит свою схему.
+        let mut envelope = Envelope::ok("push", 1, serde_json::json!({}));
+        envelope.follow_with(&produced.map(Warning::Coded));
+        let value = serde_json::to_value(&envelope).expect("envelope");
+        assert_eq!(
+            value["warnings"][0], value["warning_details"][0]["message"],
+            "{value}"
+        );
+        let validator = jsonschema::validator_for(&schema).expect("schema");
+        assert!(validator.is_valid(&value), "{value}");
+        // Строка соединения базу не называет: `name: null`, и поле при этом есть.
+        let mut ad_hoc = value.clone();
+        ad_hoc["warning_details"][0]["name"] = serde_json::Value::Null;
+        assert!(validator.is_valid(&ad_hoc), "{ad_hoc}");
+        let mut unnamed = value.clone();
+        unnamed["warning_details"][0]
+            .as_object_mut()
+            .expect("detail")
+            .remove("name");
+        assert!(!validator.is_valid(&unnamed), "{unnamed}");
+        // Без предупреждения с кодом поля нет — прежний конверт не меняется.
+        let plain =
+            serde_json::to_value(Envelope::ok("push", 1, serde_json::json!({}))).expect("envelope");
+        assert!(plain.get("warning_details").is_none(), "{plain}");
     }
 
     /// Набор родов и кодов закрыт по кругу: что умеет назвать код, то перечисляет схема, и
@@ -364,8 +559,23 @@ mod schema_tests {
         // Соответствие рода отказа паре «код, род» на проводе проверяется целиком и по
         // литералам: иначе можно поменять местами два кода, и набор останется тем же.
         use crate::support::error::{CancelledAt, CapabilityReason};
-        use crate::use_cases::result::UseCaseErrorKind;
+        use crate::use_cases::result::{EnvironmentReason, UseCaseErrorKind};
         let cli: Vec<(UseCaseErrorKind, &str, &str)> = vec![
+            (
+                UseCaseErrorKind::InfobaseNotFound,
+                "infobase_not_found",
+                "environment",
+            ),
+            (
+                UseCaseErrorKind::ConnectionFailed,
+                "connection_failed",
+                "platform",
+            ),
+            (
+                UseCaseErrorKind::CredentialsRejected,
+                "credentials_rejected",
+                "platform",
+            ),
             (
                 UseCaseErrorKind::Capability(CapabilityReason::Unavailable),
                 "capability_unavailable",
@@ -387,14 +597,78 @@ mod schema_tests {
                 "capability",
             ),
             (
-                UseCaseErrorKind::Environment,
+                UseCaseErrorKind::Environment(EnvironmentReason::Unavailable),
                 "environment_unavailable",
+                "environment",
+            ),
+            (
+                UseCaseErrorKind::Environment(EnvironmentReason::PlatformReleaseMissing),
+                "platform_release_missing",
+                "environment",
+            ),
+            (
+                UseCaseErrorKind::Environment(EnvironmentReason::DebugServerExternalUnavailable),
+                "debug_server_external_unavailable",
+                "environment",
+            ),
+            (
+                UseCaseErrorKind::Environment(
+                    EnvironmentReason::DebugServerExternalTargetUnverified,
+                ),
+                "debug_server_external_target_unverified",
                 "environment",
             ),
             (
                 UseCaseErrorKind::WorkspaceBusy,
                 "workspace_busy",
                 "workspace",
+            ),
+            (UseCaseErrorKind::InfobaseBusy, "infobase_busy", "workspace"),
+            (
+                UseCaseErrorKind::InfobaseSessions,
+                "infobase_sessions",
+                "workspace",
+            ),
+            (
+                UseCaseErrorKind::InfobaseDesignerBusy,
+                "infobase_designer_busy",
+                "workspace",
+            ),
+            (
+                UseCaseErrorKind::NonFastForward,
+                "non_fast_forward",
+                "non_fast_forward",
+            ),
+            (
+                UseCaseErrorKind::UntrackedBase,
+                "untracked_base",
+                "untracked_base",
+            ),
+            (UseCaseErrorKind::AgentLimit, "agent_limit", "environment"),
+            (
+                UseCaseErrorKind::LiveAgentOff,
+                "live_agent_off",
+                "capability",
+            ),
+            (
+                UseCaseErrorKind::LiveAgentJob,
+                "live_agent_job",
+                "environment",
+            ),
+            (
+                UseCaseErrorKind::SourceSetIgnoredByGit,
+                "source_set_ignored_by_git",
+                "validation",
+            ),
+            (
+                UseCaseErrorKind::TargetExists,
+                "target_exists",
+                "validation",
+            ),
+            (
+                UseCaseErrorKind::WorkPathOnAnotherVolume,
+                "work_path_on_another_volume",
+                "validation",
             ),
             (
                 UseCaseErrorKind::InvalidOutput,
@@ -419,6 +693,11 @@ mod schema_tests {
             ),
             (UseCaseErrorKind::Runtime, "runtime_failure", "runtime"),
             (UseCaseErrorKind::Platform, "platform_failure", "platform"),
+            (
+                UseCaseErrorKind::AgentCommandAbandoned,
+                "agent_command_abandoned",
+                "platform",
+            ),
         ];
         let mut produced_codes: Vec<&str> = Vec::new();
         let mut produced_kinds: Vec<&str> = Vec::new();
@@ -439,6 +718,8 @@ mod schema_tests {
             (McpErrorCode::RuntimeFailure, "runtime_failure"),
             (McpErrorCode::PlatformFailure, "platform_failure"),
             (McpErrorCode::Internal, "runtime_failure"),
+            (McpErrorCode::InfobaseNotFound, "infobase_not_found"),
+            (McpErrorCode::ConnectionFailed, "connection_failed"),
         ] {
             let rendered: ErrorCode = code.into();
             assert_eq!(rendered.as_str(), name, "{code:?}");
@@ -457,8 +738,8 @@ mod schema_tests {
         // Что не назвала ни одна таблица — перечислено здесь как заведённое под будущего
         // производителя. Иначе набор растёт молча: порождение схемы повторяет типы и само
         // этого не ловит.
-        const RESERVED_KINDS: &[&str] = &["non_fast_forward", "no_memory"];
-        const RESERVED_CODES: &[&str] = &["non_fast_forward", "no_memory"];
+        const RESERVED_KINDS: &[&str] = &[];
+        const RESERVED_CODES: &[&str] = &[];
         for kind in ErrorKind::ALL {
             let name = kind.as_str();
             assert_eq!(

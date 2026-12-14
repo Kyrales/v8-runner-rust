@@ -1,7 +1,11 @@
-use std::path::{Path, PathBuf};
+//! Build packages from source sets in the runner-owned build infobase.
+
+use std::path::PathBuf;
 use std::time::Instant;
 
-mod agent;
+mod all;
+
+pub use self::all::execute_all;
 use tracing::debug;
 
 use crate::config::model::{AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose};
@@ -9,23 +13,31 @@ use crate::domain::artifact::{
     ArtifactKind, ArtifactRef, ArtifactSet, ARTIFACT_ROLE_PACKAGE_FILE, ARTIFACT_ROLE_PLATFORM_LOG,
     ARTIFACT_ROLE_STAGE_FILE,
 };
-use crate::domain::artifacts::{ArtifactBuildMetadata, ArtifactBuildMode, ArtifactsResult};
-use crate::domain::capability::{Operation, Provider};
+use crate::domain::artifacts::{
+    ArtifactBuildMetadata, ArtifactBuildMode, ArtifactsResult, BuildReport,
+};
+use crate::domain::capability::{Operation, Provider, ProviderPlan};
 use crate::domain::execution::{
     ExecutionError, ExecutionInterruptionPhase, ExecutionOutcome, ExecutionStatus,
 };
+use crate::domain::progress::ProgressPhase;
 use crate::domain::runner::RunnerKind;
-use crate::platform::designer::DesignerDsl;
 use crate::platform::locator::UtilityType;
 use crate::platform::process::ProcessRunner;
 use crate::platform::result::PlatformCommandResult;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
-use crate::support::fs::{acquire_advisory_lock, write_temp_dir_metadata, TempDirKind};
+use crate::support::fs::{
+    acquire_advisory_lock, metadata_sidecar_path, remove_path_if_exists, write_temp_dir_metadata,
+    TempDirKind,
+};
 use crate::support::path::{
     hashed_lock_path, is_filesystem_root, nearest_existing_canonical_path, stable_path_identity,
 };
 use crate::support::temp::platform_logs_dir;
+use crate::use_cases::build_infobase::{
+    self, ensure_platform_success, BuildEnvironment, BuildSession,
+};
 use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
 use crate::use_cases::dump_config::run_external_dump_designer;
 use crate::use_cases::extension_identity::platform_extension_name;
@@ -34,40 +46,84 @@ use crate::use_cases::external_artifacts::{
     source_set_external_kind, ExternalArtifactDescriptor,
 };
 use crate::use_cases::interruption::{
-    cancellation_record, deferred_command_interruption_details,
-    deferred_interruption_warning_for_command, interruption_before_safe_point,
+    deferred_command_interruption_details, deferred_interruption_warning_for_command,
+    interruption_before_safe_point, record_cancellation,
 };
 use crate::use_cases::progress::log_live_stage;
+use crate::use_cases::provider_selection::SelectedProvider;
 use crate::use_cases::request::{ArtifactsModeRequest, ArtifactsRequest};
 use crate::use_cases::result::{stamp_dispatch, UseCaseFailure, UseCaseResult};
 use crate::use_cases::source_inventory::SourceSetInventory;
+use crate::use_cases::throwaway_infobase::Builder;
 
 use super::staged_publication::{
     cleanup_owned_orphan_files, interruption_before_publish, StagedPublication,
     StagedPublicationOutcome,
 };
 
-const SUPPORTED_ARTIFACTS_ERROR: &str =
-    "artifacts currently supports only the Designer provider with the designer backend profile";
+const UNSUPPORTED_PROFILE_ERROR: &str =
+    "make supports only the cf, cfe, epf and erf runner profiles of the designer backend";
 const ARTIFACTS_BACKUP_PREFIX: &str = ".artifacts-backup";
+
+/// Process utilities and the build policy shared by the sets of one make command.
+pub struct MakeSession {
+    utilities: PlatformUtilities,
+    bases: BuildSession,
+}
+
+impl MakeSession {
+    pub(super) fn new(config: &AppConfig) -> Self {
+        Self {
+            utilities: PlatformUtilities::from_config(config),
+            bases: BuildSession::default(),
+        }
+    }
+}
 
 pub fn execute(
     context: &ExecutionContext,
     config: &AppConfig,
     args: &ArtifactsRequest,
 ) -> UseCaseResult<ArtifactsResult> {
-    debug!(
-        command = context.command().as_str(),
-        transport = ?context.transport(),
-        mode = ?args.mode,
-        source_set = args.source_set.as_deref().unwrap_or("<auto>"),
-        extension = args.extension.as_deref().unwrap_or("<none>"),
-        "executing artifacts use case"
-    );
-    stamp_dispatch(run_artifacts(context, config, args), context.work())
+    let mut session = MakeSession::new(config);
+    stamp_dispatch(
+        run_artifacts(context, config, args, &mut session),
+        context.work(),
+    )
+}
+
+/// Build one source set using the same build policy as the other sets in this command.
+pub fn execute_in(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &ArtifactsRequest,
+    session: &mut MakeSession,
+) -> UseCaseResult<ArtifactsResult> {
+    stamp_dispatch(
+        run_artifacts(context, config, args, session),
+        context.work(),
+    )
 }
 
 type ArtifactsExecutionFailure = UseCaseFailure<ArtifactsResult>;
+
+/// Сборка пакета отказывает, если правило игнорирования git прячет файл набора: изменения
+/// набора берутся у git, и такой файл не дошёл бы до базы при отправке
+/// (`INV.USE-CASES.A-SET-HIDDEN-BY-A-GIT-IGNORE-RULE-IS-REFUSED`).
+fn refuse_hidden_set(config: &AppConfig, source_set: &str, preview: bool) -> Result<(), AppError> {
+    if config.format != crate::config::model::SourceFormat::Designer {
+        return Ok(());
+    }
+    let inventory = crate::use_cases::source_inventory::SourceSetInventory::new(config);
+    let Some(set) = inventory.designer_context(source_set) else {
+        return Ok(());
+    };
+    crate::use_cases::source_changes::refuse_hidden_sets(
+        std::slice::from_ref(set),
+        &config.work_path,
+        preview,
+    )
+}
 
 #[derive(Debug, Clone)]
 struct ResolvedArtifactsTarget {
@@ -84,15 +140,33 @@ struct ResolvedArtifactsTarget {
     lock_path: PathBuf,
 }
 
+impl ResolvedArtifactsTarget {
+    fn is_external(&self) -> bool {
+        matches!(
+            self.mode,
+            ArtifactBuildMode::ExternalDataProcessorEpf | ArtifactBuildMode::ExternalReportErf
+        )
+    }
+}
+
 fn run_artifacts(
     context: &ExecutionContext,
     config: &AppConfig,
     args: &ArtifactsRequest,
+    session: &mut MakeSession,
 ) -> UseCaseResult<ArtifactsResult> {
+    debug!(
+        command = context.command().as_str(),
+        transport = ?context.transport(),
+        mode = ?args.mode,
+        source_set = args.source_set.as_deref().unwrap_or("<auto>"),
+        extension = args.extension.as_deref().unwrap_or("<none>"),
+        "executing artifacts use case"
+    );
     let started = Instant::now();
     let mode = map_mode(args.mode);
 
-    if let Some(error) = validate_supported_matrix(config, args) {
+    if let Some(error) = validate_supported_matrix(args) {
         return Err(ArtifactsExecutionFailure::with_payload(
             error,
             empty_result(
@@ -101,7 +175,7 @@ fn run_artifacts(
                 None,
                 args.extension.clone(),
                 PathBuf::from(&args.output_path),
-                Some(SUPPORTED_ARTIFACTS_ERROR.to_owned()),
+                Some(UNSUPPORTED_PROFILE_ERROR.to_owned()),
             ),
         ));
     }
@@ -124,7 +198,10 @@ fn run_artifacts(
         }
     };
 
-    if let Err(error) = validate_publish_target(&resolved) {
+    if let Err(error) = build_infobase::validate_project(config)
+        .and_then(|()| validate_publish_target(&resolved))
+        .and_then(|()| refuse_hidden_set(config, &resolved.source_set_name, args.dry_run))
+    {
         let message = error.to_string();
         return Err(ArtifactsExecutionFailure::with_payload(
             error,
@@ -139,11 +216,20 @@ fn run_artifacts(
         ));
     }
 
-    let mut utilities = PlatformUtilities::from_config(config);
-    let selected = match crate::use_cases::provider_selection::select(
+    // Внешние обработки и отчёты собирает только Конфигуратор: у `ibcmd` такой команды нет,
+    // поэтому ключ `providers.make` их не касается.
+    let plan = if resolved.is_external() {
+        ProviderPlan::Default {
+            chain: vec![Provider::Designer],
+        }
+    } else {
+        config.provider_plan(Operation::Make)
+    };
+    let selected = match crate::use_cases::provider_selection::select_from(
         config,
-        &mut utilities,
-        crate::domain::capability::Operation::Make,
+        &mut session.utilities,
+        Operation::Make,
+        plan,
     ) {
         Ok(selected) => selected,
         Err((error, receipt)) => {
@@ -161,9 +247,8 @@ fn run_artifacts(
         }
     };
     let receipt = selected.receipt.clone();
-    let outcome = run_artifacts_selected(
-        context, config, args, started, resolved, utilities, selected,
-    );
+    let outcome =
+        run_artifacts_selected(context, config, args, started, resolved, session, selected);
     crate::use_cases::provider_selection::attach(outcome, &receipt)
 }
 
@@ -173,32 +258,47 @@ fn run_artifacts_selected(
     args: &ArtifactsRequest,
     started: Instant,
     resolved: ResolvedArtifactsTarget,
-    utilities: PlatformUtilities,
-    selected: crate::use_cases::provider_selection::SelectedProvider,
+    session: &mut MakeSession,
+    selected: SelectedProvider,
 ) -> UseCaseResult<ArtifactsResult> {
-    // Только агентский исполнитель может обходиться без утилиты: к чужому агенту
-    // подключаются по сети. Любому другому без утилиты делать нечего.
-    let executable = selected.location.map(|location| location.path);
-    if executable.is_none() && selected.provider != Provider::Agent {
+    let Some(binary) = selected.location.map(|location| location.path) else {
         return Err(UseCaseFailure::without_payload(
-            crate::use_cases::unimplemented_provider(
-                crate::domain::capability::Operation::Make,
-                selected.provider,
-            ),
+            crate::use_cases::unimplemented_provider(Operation::Make, selected.provider),
         ));
-    }
-    let executor_label = executable
-        .as_deref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "the designer agent".to_owned());
+    };
+    let builder = Builder {
+        provider: selected.provider,
+        binary,
+    };
 
     if args.dry_run {
+        // Исходники EDT сборка сперва переводит `1cedtcli`: без него превью отказывает так
+        // же, как отказал бы прогон.
+        if config.format == SourceFormat::Edt {
+            if let Err(error) = session.utilities.locate(UtilityType::EdtCli) {
+                let error = AppError::from(error);
+                let message = error.to_string();
+                return Err(ArtifactsExecutionFailure::with_payload(
+                    error,
+                    empty_result(
+                        resolved.mode,
+                        started,
+                        Some(resolved.source_set_name.clone()),
+                        resolved.extension.clone(),
+                        resolved.output_path.clone(),
+                        Some(message),
+                    ),
+                ));
+            }
+        }
         crate::use_cases::progress::log_live_stage(
+            ProgressPhase::Preview,
+            None,
             "make: preview",
             "[Artifacts] preview only, nothing built or published",
         );
-        // The artifacts lock below is this command's first filesystem write, and Designer is
-        // already located, so an absent platform refuses in the preview.
+        // The artifacts lock below is this command's first filesystem write, and the
+        // executor is already located, so an absent platform refuses in the preview.
         let metadata = ArtifactBuildMetadata {
             artifact_type: resolved.mode,
             output_path: resolved.output_path.clone(),
@@ -208,6 +308,7 @@ fn run_artifacts_selected(
                 .map(|value| vec![value.to_string_lossy().into_owned()])
                 .unwrap_or_default(),
             published: false,
+            build: None,
         };
         return Ok(ArtifactsResult {
             provider: None,
@@ -219,10 +320,15 @@ fn run_artifacts_selected(
             execution: ExecutionOutcome::new(ExecutionStatus::Succeeded)
                 .with_payload(metadata)
                 .with_diagnostics(vec![format!(
-                    "would build {:?} into '{}' via {}; nothing published",
+                    "would build {:?} into '{}' via {} in the build infobase{}; nothing published",
                     resolved.mode,
                     resolved.output_path.display(),
-                    executor_label
+                    builder.binary.display(),
+                    if args.full {
+                        " (recreated by --full)"
+                    } else {
+                        ""
+                    },
                 )]),
         });
     }
@@ -263,28 +369,18 @@ fn run_artifacts_selected(
         ));
     }
 
-    let execution_result = match (selected.provider, executable.as_deref()) {
-        (Provider::Agent, v8) => agent::run_agent_export(context, config, &resolved, v8),
-        (_, Some(binary)) => run_designer_export(
-            context,
-            config,
-            &resolved,
-            binary,
-            utilities.runner_for(UtilityType::V8),
-        ),
-        (provider, None) => Err((
-            crate::use_cases::unimplemented_provider(
-                crate::domain::capability::Operation::Make,
-                provider,
-            ),
-            ArtifactSet::default(),
-            None,
-        )),
+    if args.full {
+        session.bases.request_full();
+    }
+    let execution_result = if resolved.is_external() {
+        run_external_build(context, config, &resolved, builder, session)
+    } else {
+        run_package_build(context, config, &resolved, builder, session)
     };
     drop(lock_guard);
 
     match execution_result {
-        Ok((platform_result, mut artifacts, message)) => {
+        Ok((platform_result, mut artifacts, message, build, warnings)) => {
             let platform_log_path = platform_result.platform_log_path.clone();
             if let Some(path) = platform_log_path.as_ref() {
                 artifacts.push(
@@ -297,8 +393,10 @@ fn run_artifacts_selected(
                 output_path: resolved.output_path.clone(),
                 file_names: published_file_names(&artifacts),
                 published: true,
+                build: Some(build),
             };
-            let execution = published_execution(context, artifacts, metadata, message);
+            let mut execution = published_execution(context, artifacts, metadata, message);
+            execution.diagnostics.extend(warnings);
             Ok(ArtifactsResult {
                 provider: None,
                 provider_dispatched: false,
@@ -320,7 +418,8 @@ fn run_artifacts_selected(
 }
 
 /// Отказ сборки артефакта формой команды. Отмену и её место называет ошибка: безопасная
-/// точка — `command_boundary`, снятый экспорт — `provider_command`. Отказ, пришедший, когда
+/// точка — `command_boundary`, снятый экспорт — `provider_command`; статус, ошибку
+/// `cancelled` и запись ставит `record_cancellation`. Отказ, пришедший, когда
 /// отмена уже ожидала, остаётся отказом со своим кодом: сигнал сюда не доходит вовсе.
 fn export_refusal(
     resolved: &ResolvedArtifactsTarget,
@@ -343,36 +442,33 @@ fn export_refusal(
         output_path: resolved.output_path.clone(),
         file_names: published_file_names(&artifacts),
         published: false,
+        build: None,
     };
     let artifact_for_error = artifacts
         .get_by_role(ARTIFACT_ROLE_PLATFORM_LOG)
         .or_else(|| artifacts.get_by_role(ARTIFACT_ROLE_STAGE_FILE))
         .map(|path| ArtifactRef::new(ArtifactKind::Other("diagnostic".to_owned()), path));
-    let interruption = cancellation_record(
-        &error,
-        ExecutionInterruptionPhase::ProviderCommand,
-        message.clone(),
-    );
-    let status = if interruption.is_some() {
-        ExecutionStatus::Cancelled
-    } else {
-        ExecutionStatus::Failed
-    };
-    let execution = ExecutionOutcome::new(status)
+    let mut execution = ExecutionOutcome::new(ExecutionStatus::Failed)
         .with_artifacts(artifacts.clone())
         .with_payload(metadata);
-    let execution = match interruption {
-        Some(interruption) => execution
-            .with_diagnostics(vec![message.clone()])
-            .with_interruptions(vec![interruption]),
-        None => execution.with_errors(vec![ExecutionError {
+    match error.cancellation() {
+        Some(at) => {
+            execution.diagnostics.push(message.clone());
+            record_cancellation(
+                &mut execution,
+                at,
+                ExecutionInterruptionPhase::ProviderCommand,
+                message,
+            );
+        }
+        None => execution.errors.push(ExecutionError {
             code: "designer_export_failed".to_owned(),
-            message: message.clone(),
+            message,
             details: Vec::new(),
             artifact: artifact_for_error,
             retryable: false,
-        }]),
-    };
+        }),
+    }
     let payload = ArtifactsResult {
         provider: None,
         provider_dispatched: false,
@@ -388,24 +484,36 @@ fn export_refusal(
 /// Исход публикации артефактов: и успех, и отказ несут уже разложенный набор, чтобы
 /// вызывающий мог убрать за собой и назвать, что успело лечь на диск.
 type PublicationAttempt = Result<
-    (PlatformCommandResult, ArtifactSet, PublicationOutcome),
+    (
+        PlatformCommandResult,
+        ArtifactSet,
+        PublicationOutcome,
+        BuildReport,
+        Vec<String>,
+    ),
     (AppError, ArtifactSet, Option<PathBuf>),
 >;
 
-fn run_designer_export(
+/// Исполнитель процессов для утилиты исполнителя; исполнителю без утилиты `make` нечего
+/// делать.
+fn runner_of<'u>(
+    config: &AppConfig,
+    utilities: &'u PlatformUtilities,
+    provider: Provider,
+) -> Result<&'u dyn ProcessRunner, AppError> {
+    crate::use_cases::provider_selection::utilities_of(provider, config)
+        .and_then(|needed| needed.into_iter().next())
+        .map(|utility| utilities.runner_for(utility))
+        .ok_or_else(|| crate::use_cases::unimplemented_provider(Operation::Make, provider))
+}
+
+fn run_package_build(
     context: &ExecutionContext,
     config: &AppConfig,
     resolved: &ResolvedArtifactsTarget,
-    binary: &Path,
-    runner: &dyn ProcessRunner,
+    builder: Builder,
+    session: &mut MakeSession,
 ) -> PublicationAttempt {
-    if matches!(
-        resolved.mode,
-        ArtifactBuildMode::ExternalDataProcessorEpf | ArtifactBuildMode::ExternalReportErf
-    ) {
-        return run_external_designer_export(context, config, resolved, binary, runner);
-    }
-
     if let Some(error) = interruption_before_safe_point(
         context,
         format!(
@@ -416,6 +524,51 @@ fn run_designer_export(
     ) {
         return Err((error, ArtifactSet::default(), None));
     }
+    let runner = runner_of(config, &session.utilities, builder.provider)
+        .map_err(|error| (error, ArtifactSet::default(), None))?;
+    build_package_in(
+        context,
+        config,
+        resolved,
+        builder,
+        &mut session.bases,
+        runner,
+    )
+}
+
+/// Сборка пакета в базе прогона `base` процессами `runner`.
+fn build_package_in(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    resolved: &ResolvedArtifactsTarget,
+    builder: Builder,
+    bases: &mut BuildSession,
+    runner: &dyn ProcessRunner,
+) -> PublicationAttempt {
+    let fail = |error: AppError| (error, ArtifactSet::default(), None);
+    let inventory = SourceSetInventory::new(config);
+    let source_set = inventory.named(&resolved.source_set_name).map_err(fail)?;
+    let extension = resolved.extension.as_deref();
+    let parent = extension
+        .map(|_| configuration_source_set(&inventory))
+        .transpose()
+        .map_err(fail)?;
+    let log_file = designer_log_file(
+        config,
+        builder.provider,
+        &resolved.source_set_name,
+        resolved.mode,
+    )
+    .map_err(fail)?;
+    let env = BuildEnvironment {
+        context,
+        config,
+        builder: &builder,
+        runner,
+    };
+    let mut prepared = bases
+        .prepare(&env, source_set, extension, parent, log_file.clone())
+        .map_err(fail)?;
 
     let publication = StagedPublication::prepare_file(
         &resolved.output_path,
@@ -423,7 +576,7 @@ fn run_designer_export(
         ".artifacts-stage",
         resolved.mode.file_extension(),
     )
-    .map_err(|error| (error, ArtifactSet::default(), None))?;
+    .map_err(fail)?;
     let staging_file = publication.staging_path().to_path_buf();
     let cleanup_unmaterialized_stage = |error: AppError| {
         if staging_file.is_file() {
@@ -433,27 +586,11 @@ fn run_designer_export(
         }
     };
 
-    let dsl = build_designer_dsl(
-        context,
-        config,
-        binary,
-        runner,
-        &resolved.source_set_name,
-        resolved.mode,
-    )
-    .map_err(|error| {
-        (
-            cleanup_unmaterialized_stage(error),
-            ArtifactSet::default(),
-            None,
-        )
-    })?;
-    log_live_stage("make: export", "[Конфигуратор] exporting artifact package");
-    let dump_result = dsl
-        .dump_cfg(&staging_file, resolved.extension.as_deref())
+    let build_result = prepared
+        .dump(&env, &staging_file, extension, log_file)
         .map_err(|error| {
             (
-                cleanup_unmaterialized_stage(AppError::from(error)),
+                cleanup_unmaterialized_stage(error),
                 ArtifactSet::default(),
                 None,
             )
@@ -469,29 +606,38 @@ fn run_designer_export(
             .with_role(ARTIFACT_ROLE_STAGE_FILE),
         );
     }
-    if let Some(path) = dump_result.platform_log_path.as_ref() {
+    if let Some(path) = build_result.platform_log_path.as_ref() {
         artifacts.push(
             ArtifactRef::new(ArtifactKind::PlatformLog, path).with_role(ARTIFACT_ROLE_PLATFORM_LOG),
         );
     }
 
-    if let Err(error) = ensure_platform_success(&resolved.source_set_name, &dump_result) {
+    if let Err(error) = ensure_platform_success(&resolved.source_set_name, &build_result) {
         return Err((
             cleanup_unmaterialized_stage(error),
             artifacts,
-            dump_result.platform_log_path.clone(),
+            build_result.platform_log_path.clone(),
         ));
     }
     if !staging_file.is_file() {
         return Err((
             cleanup_unmaterialized_stage(AppError::Platform(format!(
-                "designer did not produce artifact file '{}'",
+                "{} did not produce artifact file '{}'",
+                builder.provider,
                 staging_file.display()
             ))),
             artifacts,
-            dump_result.platform_log_path.clone(),
+            build_result.platform_log_path.clone(),
         ));
     }
+
+    prepared.record_successful_access().map_err(|error| {
+        (
+            error,
+            artifacts.clone(),
+            build_result.platform_log_path.clone(),
+        )
+    })?;
 
     if let Some(error) = refusal_before_publication(
         context,
@@ -502,7 +648,7 @@ fn run_designer_export(
             resolved.output_path.display()
         ),
     ) {
-        return Err((error, artifacts, dump_result.platform_log_path.clone()));
+        return Err((error, artifacts, build_result.platform_log_path.clone()));
     }
 
     let publish_phase = publication
@@ -511,7 +657,7 @@ fn run_designer_export(
             (
                 error,
                 artifacts.clone(),
-                dump_result.platform_log_path.clone(),
+                build_result.platform_log_path.clone(),
             )
         })?;
 
@@ -522,18 +668,21 @@ fn run_designer_export(
     );
 
     Ok((
-        dump_result,
+        build_result,
         published_artifacts,
         publication_message(context, publish_phase),
+        prepared.report,
+        prepared.warnings,
     ))
 }
 
-fn run_external_designer_export(
+/// Внешние обработки и отчёты: Конфигуратор собирает их в базе сборки.
+fn run_external_build(
     context: &ExecutionContext,
     config: &AppConfig,
     resolved: &ResolvedArtifactsTarget,
-    binary: &Path,
-    runner: &dyn ProcessRunner,
+    builder: Builder,
+    session: &mut MakeSession,
 ) -> PublicationAttempt {
     if let Some(error) = interruption_before_safe_point(
         context,
@@ -546,6 +695,52 @@ fn run_external_designer_export(
         return Err((error, ArtifactSet::default(), None));
     }
 
+    let runner = match runner_of(config, &session.utilities, builder.provider) {
+        Ok(runner) => runner,
+        Err(error) => return Err((error, ArtifactSet::default(), None)),
+    };
+    build_external_in(
+        context,
+        config,
+        resolved,
+        builder,
+        &mut session.bases,
+        runner,
+    )
+}
+
+/// Внешние обработки в базе сборки: сперва основная конфигурация проекта —
+/// как в базе проекта, на которой их собирали прежде, — затем каждая обработка.
+fn build_external_in(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    resolved: &ResolvedArtifactsTarget,
+    builder: Builder,
+    bases: &mut BuildSession,
+    runner: &dyn ProcessRunner,
+) -> PublicationAttempt {
+    let inventory = SourceSetInventory::new(config);
+    let main = configuration_source_set(&inventory)
+        .map_err(|error| (error, ArtifactSet::default(), None))?;
+    let env = BuildEnvironment {
+        context,
+        config,
+        builder: &builder,
+        runner,
+    };
+    let main_log = platform_logs_dir(&config.work_path)
+        .map(|dir| dir.join(format!("artifacts-{}-configuration.log", main.name)))
+        .map_err(|error| {
+            (
+                AppError::Runtime(format!("failed to create platform logs dir: {error}")),
+                ArtifactSet::default(),
+                None,
+            )
+        })?;
+    let mut prepared = bases
+        .prepare(&env, main, None, None, Some(main_log))
+        .map_err(|error| (error, ArtifactSet::default(), None))?;
+
     let publication = StagedPublication::prepare_dir(
         &resolved.output_path,
         &resolved.target_identity,
@@ -554,18 +749,23 @@ fn run_external_designer_export(
     .map_err(|error| (error, ArtifactSet::default(), None))?;
     let staging_dir = publication.staging_path().to_path_buf();
 
-    let dsl = build_designer_dsl(
-        context,
+    let log_file = designer_log_file(
         config,
-        binary,
-        runner,
+        Provider::Designer,
         &resolved.source_set_name,
         resolved.mode,
     )
     .map_err(|error| (error, ArtifactSet::default(), None))?;
+    let dsl = prepared.base.designer(
+        context,
+        runner,
+        log_file,
+        InterruptionSafetyClass::GracefulThenKill,
+    );
     let descriptors = external_descriptors(context, config, resolved)
         .map_err(|error| (error, ArtifactSet::default(), None))?;
     let mut artifacts = ArtifactSet::default();
+    let mut stage_sidecars = Vec::with_capacity(descriptors.len());
     let mut last_result = PlatformCommandResult {
         process: crate::platform::process::ProcessResult {
             exit_code: 0,
@@ -600,8 +800,11 @@ fn run_external_designer_export(
                 None,
             )
         })?;
+        stage_sidecars.push(metadata_sidecar_path(&staging_file));
 
         log_live_stage(
+            ProgressPhase::Package,
+            None,
             "make: external export",
             "[Конфигуратор] exporting external artifact package",
         );
@@ -639,6 +842,8 @@ fn run_external_designer_export(
         }
 
         log_live_stage(
+            ProgressPhase::Package,
+            None,
             "make: external dump",
             "[Конфигуратор] dumping external artifact descriptor",
         );
@@ -663,6 +868,14 @@ fn run_external_designer_export(
         })?;
     }
 
+    prepared.record_successful_access().map_err(|error| {
+        (
+            error,
+            artifacts.clone(),
+            last_result.platform_log_path.clone(),
+        )
+    })?;
+
     if let Some(error) = refusal_before_publication(
         context,
         resolved,
@@ -675,13 +888,27 @@ fn run_external_designer_export(
         return Err((error, artifacts, last_result.platform_log_path.clone()));
     }
 
+    // Метки файлов лежат внутри промежуточного каталога и уехали бы с ним в выгрузку; на
+    // случай сбоя каталог покрывает его собственная метка рядом.
+    for sidecar in &stage_sidecars {
+        remove_path_if_exists(sidecar).map_err(|error| {
+            (
+                AppError::Runtime(format!("failed to remove staging metadata: {error}")),
+                artifacts.clone(),
+                last_result.platform_log_path.clone(),
+            )
+        })?;
+    }
+
     let publish_phase = publication
         .publish_dir(
             context,
             ARTIFACTS_BACKUP_PREFIX,
             "failed to publish staged external directory",
             // Путь вывода — место для порождённого, а не для чьей-то работы.
-            crate::use_cases::destruction_guard::DestructionConsent::RunnerOwned,
+            &crate::use_cases::destruction_guard::DestructionConsent::RunnerOwned,
+            &[],
+            crate::use_cases::staged_publication::BackupRemoval::Inline,
         )
         .map_err(|error| {
             (
@@ -708,7 +935,18 @@ fn run_external_designer_export(
         last_result,
         artifacts,
         publication_message(context, publish_phase),
+        prepared.report,
+        prepared.warnings,
     ))
+}
+
+fn requested_extension_name(extension: Option<&str>) -> Result<&str, AppError> {
+    extension
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Validation("artifacts cfe export requires non-empty --extension".to_owned())
+        })
 }
 
 fn resolve_target(
@@ -722,9 +960,7 @@ fn resolve_target(
         ArtifactsModeRequest::ConfigurationCf => {
             let source_set = match args.source_set.as_deref() {
                 Some(name) => {
-                    let source_set = inventory.source_set(name).ok_or_else(|| {
-                        AppError::Validation(format!("unknown source-set '{name}'"))
-                    })?;
+                    let source_set = inventory.named(name)?;
                     if source_set.purpose != SourceSetPurpose::Configuration {
                         return Err(AppError::Validation(format!(
                             "source-set '{name}' is not a configuration source-set"
@@ -737,27 +973,20 @@ fn resolve_target(
             (source_set, None)
         }
         ArtifactsModeRequest::ExtensionCfe => {
-            let requested_extension = args
-                .extension
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    AppError::Validation(
-                        "artifacts cfe export requires non-empty --extension".to_owned(),
-                    )
-                })?;
-
             if let Some(source_set_name) = args.source_set.as_deref() {
-                let source_set = inventory.source_set(source_set_name).ok_or_else(|| {
-                    AppError::Validation(format!("unknown source-set '{source_set_name}'"))
-                })?;
+                let source_set = inventory.named(source_set_name)?;
                 if source_set.purpose != SourceSetPurpose::Extension {
                     return Err(AppError::Validation(format!(
                         "source-set '{source_set_name}' is not an extension source-set"
                     )));
                 }
                 let resolved_extension_name = platform_extension_name(source_set);
+                // Набор расширения называет и само расширение: `--extension` лишь сверяется
+                // с ним, когда назван.
+                let requested_extension = match args.extension.as_deref() {
+                    None => resolved_extension_name,
+                    Some(extension) => requested_extension_name(Some(extension))?,
+                };
                 if resolved_extension_name != requested_extension {
                     return Err(AppError::Validation(format!(
                         "source-set '{source_set_name}' resolves to extension '{resolved_extension_name}', expected '{requested_extension}'"
@@ -765,6 +994,7 @@ fn resolve_target(
                 }
                 (source_set, Some(requested_extension.to_owned()))
             } else {
+                let requested_extension = requested_extension_name(args.extension.as_deref())?;
                 let candidates = inventory
                     .source_sets_with_purpose(SourceSetPurpose::Extension)
                     .into_iter()
@@ -808,11 +1038,9 @@ fn resolve_target(
                 ));
             }
             let source_set_name = args.source_set.as_deref().ok_or_else(|| {
-                AppError::Validation("external artifacts export requires --source-set".to_owned())
+                AppError::Validation("external artifacts export requires <SET>".to_owned())
             })?;
-            let source_set = inventory.source_set(source_set_name).ok_or_else(|| {
-                AppError::Validation(format!("unknown source-set '{source_set_name}'"))
-            })?;
+            let source_set = inventory.named(source_set_name)?;
             let expected_purpose = match args.mode {
                 ArtifactsModeRequest::ExternalDataProcessorEpf => {
                     SourceSetPurpose::ExternalDataProcessors
@@ -871,16 +1099,11 @@ fn resolve_target(
     })
 }
 
-fn validate_supported_matrix(config: &AppConfig, args: &ArtifactsRequest) -> Option<AppError> {
-    // Агент — тот же профиль Конфигуратора (те же виды артефактов), только через shell.
-    if !matches!(
-        config.selected_provider(Operation::Make),
-        Provider::Designer | Provider::Agent
-    ) {
-        return Some(AppError::Validation(SUPPORTED_ARTIFACTS_ERROR.to_owned()));
-    }
+/// Профиль сборки соответствует виду пакета. Исполнителя здесь не проверяют: строку
+/// `make` матрицы держит валидация конфигурации, а готовность — выбор исполнителя.
+fn validate_supported_matrix(args: &ArtifactsRequest) -> Option<AppError> {
     if args.execution.profile.backend_hint.as_deref() != Some("designer") {
-        return Some(AppError::Validation(SUPPORTED_ARTIFACTS_ERROR.to_owned()));
+        return Some(AppError::Validation(UNSUPPORTED_PROFILE_ERROR.to_owned()));
     }
     let expected_kind = match args.mode {
         ArtifactsModeRequest::ConfigurationCf => RunnerKind::Cf,
@@ -889,7 +1112,7 @@ fn validate_supported_matrix(config: &AppConfig, args: &ArtifactsRequest) -> Opt
         ArtifactsModeRequest::ExternalReportErf => RunnerKind::Erf,
     };
     if args.execution.profile.kind != expected_kind {
-        return Some(AppError::Validation(SUPPORTED_ARTIFACTS_ERROR.to_owned()));
+        return Some(AppError::Validation(UNSUPPORTED_PROFILE_ERROR.to_owned()));
     }
     None
 }
@@ -924,7 +1147,10 @@ fn validate_output_path(args: &ArtifactsRequest) -> Result<PathBuf, AppError> {
         }
         ArtifactsModeRequest::ExternalDataProcessorEpf
         | ArtifactsModeRequest::ExternalReportErf => {
-            if output_path.extension().is_some() && !output_path.is_dir() {
+            if !args.output_is_directory
+                && output_path.extension().is_some()
+                && !output_path.is_dir()
+            {
                 return Err(AppError::Validation(
                     "external artifacts output must be a directory".to_owned(),
                 ));
@@ -945,7 +1171,7 @@ fn resolve_single_configuration_source_set<'a>(
             .map(|source_set| source_set.name.as_str())
             .collect::<Vec<_>>();
         return Err(AppError::Validation(format!(
-            "artifacts cf export requires exactly one configuration source-set when --source-set is omitted; found [{}]",
+            "artifacts cf export requires exactly one configuration source-set when <SET> is omitted; found [{}]",
             candidates.join(", ")
         )));
     }
@@ -986,6 +1212,7 @@ fn validate_publish_target(resolved: &ResolvedArtifactsTarget) -> Result<(), App
             "artifacts output must not equal workPath".to_owned(),
         ));
     }
+    build_infobase::reject_overlap(&resolved.canonical_work_path, &resolved.output_path)?;
     if is_filesystem_root(&resolved.canonical_output_path) {
         return Err(AppError::Validation(
             "artifacts output must not equal filesystem root".to_owned(),
@@ -1005,7 +1232,7 @@ fn validate_publish_target(resolved: &ResolvedArtifactsTarget) -> Result<(), App
 
 fn cleanup_orphan_files(resolved: &ResolvedArtifactsTarget) -> Result<(), AppError> {
     let mut scan_roots = Vec::new();
-    if let Some(parent) = resolved.output_path.parent() {
+    if let Some(parent) = crate::support::fs::parent_dir(&resolved.output_path) {
         scan_roots.push(parent.to_path_buf());
     }
     if resolved.is_directory_output {
@@ -1021,61 +1248,35 @@ fn cleanup_orphan_files(resolved: &ResolvedArtifactsTarget) -> Result<(), AppErr
     )
 }
 
-fn build_designer_dsl<'a>(
-    context: &ExecutionContext,
+/// Журнал `/Out` Конфигуратора у набора; `ibcmd` отвечает в свой вывод, журнала у него нет.
+fn designer_log_file(
     config: &AppConfig,
-    binary: &Path,
-    runner: &'a dyn ProcessRunner,
+    provider: Provider,
     source_set_name: &str,
     mode: ArtifactBuildMode,
-) -> Result<DesignerDsl<'a>, AppError> {
+) -> Result<Option<PathBuf>, AppError> {
+    if provider != Provider::Designer {
+        return Ok(None);
+    }
     let log_dir = platform_logs_dir(&config.work_path).map_err(|error| {
         AppError::Runtime(format!("failed to create platform logs dir: {error}"))
     })?;
     let suffix = mode.file_extension();
-    let log_file = log_dir.join(format!("artifacts-{source_set_name}-{suffix}.log"));
-    Ok(DesignerDsl::new(
-        binary.to_path_buf(),
-        config.v8_connection(),
-        runner,
-        Some(log_file),
-        context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
+    Ok(Some(
+        log_dir.join(format!("artifacts-{source_set_name}-{suffix}.log")),
     ))
 }
 
-fn ensure_platform_success(
-    source_set_name: &str,
-    result: &PlatformCommandResult,
-) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
-        return Ok(());
-    }
-
-    let mut details = vec![format!(
-        "designer artifact export failed for source-set '{source_set_name}' with exit code {}",
-        result.process.exit_code
-    )];
-    if !result.process.stdout.trim().is_empty() {
-        details.push(format!("stdout: {}", result.process.stdout.trim()));
-    }
-    if !result.process.stderr.trim().is_empty() {
-        details.push(format!("stderr: {}", result.process.stderr.trim()));
-    }
-    if let Some(log) = result
-        .platform_log
-        .as_deref()
-        .map(str::trim)
-        .filter(|log| !log.is_empty())
-    {
-        details.push(format!("platform log: {log}"));
-    } else if let Some(path) = result.platform_log_path.as_ref() {
-        details.push(format!("platform log path: {}", path.display()));
-    }
-    if let Some(error) = result.platform_log_read_error.as_deref() {
-        details.push(error.to_owned());
-    }
-
-    Err(AppError::Platform(details.join("; ")))
+/// Набор основной конфигурации: на нём Конфигуратор собирает расширения. Валидация
+/// конфигурации не пускает расширение без него.
+fn configuration_source_set<'a>(
+    inventory: &SourceSetInventory<'a>,
+) -> Result<&'a SourceSetConfig, AppError> {
+    inventory.main_configuration().ok_or_else(|| {
+            AppError::Validation(
+                "make requires a configuration source-set: an extension package is built on top of its configuration".to_owned(),
+            )
+        })
 }
 
 fn empty_result(
@@ -1094,6 +1295,7 @@ fn empty_result(
             .map(|value| vec![value.to_string_lossy().into_owned()])
             .unwrap_or_default(),
         published: false,
+        build: None,
     };
     let mut execution = ExecutionOutcome::new(ExecutionStatus::Failed).with_payload(metadata);
     if let Some(message) = message.clone() {
@@ -1144,6 +1346,8 @@ fn publication_message(
 ) -> PublicationOutcome {
     let StagedPublicationOutcome {
         cleanup_warning,
+        // Выход `make` — каталог раннера: сторож его не спрашивает, уничтоженного нет.
+        discarded: _,
         deferred_interruption,
         previous_target_present: _,
     } = published;
@@ -1260,19 +1464,21 @@ fn published_file_names(artifacts: &ArtifactSet) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_orphan_files, export_refusal, publication_message, publication_warning,
-        published_execution, resolve_target, run_artifacts, run_designer_export,
-        validate_supported_matrix, ResolvedArtifactsTarget, StagedPublicationOutcome,
+        build_external_in, build_package_in, cleanup_orphan_files, export_refusal,
+        publication_message, publication_warning, published_execution, resolve_target,
+        run_artifacts, validate_supported_matrix, BuildSession, MakeSession,
+        ResolvedArtifactsTarget, StagedPublicationOutcome,
     };
     use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
-        SourceSetPurpose, TestsConfig, ToolsConfig,
+        AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+        TestsConfig, ToolsConfig,
     };
     use crate::domain::artifact::{
         ArtifactSet, ARTIFACT_ROLE_PACKAGE_FILE, ARTIFACT_ROLE_PLATFORM_LOG,
         ARTIFACT_ROLE_STAGE_FILE,
     };
     use crate::domain::artifacts::{ArtifactBuildMetadata, ArtifactBuildMode, ArtifactsResult};
+    use crate::domain::capability::Provider;
     use crate::domain::execution::{ExecutionInterruptionPhase, ExecutionStatus};
     use crate::platform::process::{
         ProcessError, ProcessExecutionPolicy, ProcessRequest, ProcessResult, ProcessRunner,
@@ -1284,6 +1490,7 @@ mod tests {
     };
     use crate::use_cases::context::{CommandName, ExecutionContext};
     use crate::use_cases::request::{ArtifactsModeRequest, ArtifactsRequest};
+    use crate::use_cases::throwaway_infobase::Builder;
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
@@ -1305,7 +1512,14 @@ mod tests {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create dirs");
         }
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let create = r#"if [ "$1" = CREATEINFOBASE ]; then
+  db=${2#File=\'}
+  db=${db%\'}
+  mkdir -p "$db"
+  printf database > "$db/1Cv8.1CD"
+  exit 0
+fi"#;
+        fs::write(path, format!("#!/bin/sh\n{create}\n{body}\n")).expect("write script");
         make_executable(path);
     }
 
@@ -1354,6 +1568,8 @@ mod tests {
         ) -> Result<ProcessResult, ProcessError> {
             // Как настоящий исполнитель, двойник отмечает работу, едва «запустил» процесс.
             policy.mark_started_for_test();
+            record_creation(&request.args);
+            let dumps = request.args.iter().any(|arg| arg == "/DumpCfg");
             let mut previous = "";
             for arg in &request.args {
                 if previous == "/DumpCfg" {
@@ -1369,6 +1585,16 @@ mod tests {
                     })?;
                 }
                 previous = arg;
+            }
+            // Создание базы и загрузка исходников проходят чисто: задуманное случается на
+            // выгрузке пакета.
+            if !dumps {
+                return Ok(ProcessResult {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    interruption: None,
+                });
             }
             (self.then)(policy);
             Ok(ProcessResult {
@@ -1388,6 +1614,13 @@ mod tests {
         }
     }
 
+    fn fake_designer() -> crate::use_cases::throwaway_infobase::Builder {
+        crate::use_cases::throwaway_infobase::Builder {
+            provider: crate::domain::capability::Provider::Designer,
+            binary: PathBuf::from("/tmp/8.3.27.2074/bin/1cv8"),
+        }
+    }
+
     fn sample_config(
         base: &Path,
         work: &Path,
@@ -1395,6 +1628,7 @@ mod tests {
         format: SourceFormat,
     ) -> AppConfig {
         AppConfig {
+            local_path: base.join(".local"),
             base_path: base.to_path_buf(),
             work_path: work.to_path_buf(),
             format,
@@ -1403,19 +1637,22 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "configuration".to_owned(),
                     purpose: SourceSetPurpose::Configuration,
                     path: PathBuf::from("configuration"),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "ext-sales".to_owned(),
                     purpose: SourceSetPurpose::Extension,
                     path: PathBuf::from("extensions/ext-sales"),
                 },
             ],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: Some(platform_path.to_path_buf()),
@@ -1431,7 +1668,9 @@ mod tests {
 
     fn cf_request(output: &str) -> ArtifactsRequest {
         ArtifactsRequest {
+            full: false,
             dry_run: false,
+            output_is_directory: false,
             execution: ArtifactsRequest::default_execution(ArtifactsModeRequest::ConfigurationCf),
             mode: ArtifactsModeRequest::ConfigurationCf,
             output_path: output.to_owned(),
@@ -1446,7 +1685,9 @@ mod tests {
         source_set: &str,
     ) -> ArtifactsRequest {
         ArtifactsRequest {
+            full: false,
             dry_run: false,
+            output_is_directory: false,
             execution: ArtifactsRequest::default_execution(mode),
             mode,
             output_path: output.to_owned(),
@@ -1457,6 +1698,7 @@ mod tests {
 
     fn add_external_source_set(config: &mut AppConfig, name: &str, purpose: SourceSetPurpose) {
         config.source_sets.push(SourceSetConfig {
+            depends_on: Vec::new(),
             name: name.to_owned(),
             purpose,
             path: PathBuf::from(name),
@@ -1475,9 +1717,10 @@ mod tests {
             SourceFormat::Designer,
         );
 
-        let error = validate_supported_matrix(&config, &request).expect("error");
+        let _ = config;
+        let error = validate_supported_matrix(&request).expect("error");
 
-        assert!(error.to_string().contains("the Designer provider"));
+        assert!(error.to_string().contains("runner profiles"));
     }
 
     #[test]
@@ -1497,7 +1740,9 @@ mod tests {
         );
         config.source_sets[1].name = "SalesAddon".to_owned();
         let request = ArtifactsRequest {
+            full: false,
             dry_run: false,
+            output_is_directory: false,
             execution: ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe),
             mode: ArtifactsModeRequest::ExtensionCfe,
             output_path: "dist/sales.cfe".to_owned(),
@@ -1522,7 +1767,9 @@ mod tests {
             SourceFormat::Designer,
         );
         let request = ArtifactsRequest {
+            full: false,
             dry_run: false,
+            output_is_directory: false,
             execution: ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe),
             mode: ArtifactsModeRequest::ExtensionCfe,
             output_path: "dist/sales.cfe".to_owned(),
@@ -1533,6 +1780,40 @@ mod tests {
         let error = resolve_target(&config, &request).expect_err("blank extension should fail");
 
         assert!(error.to_string().contains("non-empty --extension"));
+    }
+
+    /// Отказ называет позиционный `<SET>`: прежний ключ `--source-set` скрыт и в текстах
+    /// отказов не звучит.
+    #[test]
+    fn resolve_target_refusals_name_the_positional_set() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = sample_config(
+            dir.path(),
+            dir.path(),
+            Path::new("/tmp/1cv8"),
+            SourceFormat::Designer,
+        );
+        let mut external = cf_request("dist/external");
+        external.mode = ArtifactsModeRequest::ExternalDataProcessorEpf;
+        external.execution =
+            ArtifactsRequest::default_execution(ArtifactsModeRequest::ExternalDataProcessorEpf);
+        let without_set = resolve_target(&config, &external)
+            .expect_err("external export without a set")
+            .to_string();
+        assert!(without_set.contains("requires <SET>"), "{without_set}");
+        assert!(!without_set.contains("--source-set"), "{without_set}");
+
+        config.source_sets.push(SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "configuration-2".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: PathBuf::from("configuration-2"),
+        });
+        let ambiguous = resolve_target(&config, &cf_request("dist/main.cf"))
+            .expect_err("several configuration sets")
+            .to_string();
+        assert!(ambiguous.contains("when <SET> is omitted"), "{ambiguous}");
+        assert!(!ambiguous.contains("--source-set"), "{ambiguous}");
     }
 
     #[cfg(unix)]
@@ -1556,6 +1837,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Artifacts),
             &config,
             &request,
+            &mut MakeSession::new(&config),
         )
         .expect("result");
 
@@ -1587,7 +1869,8 @@ mod tests {
         cancellation.cancel();
         let context = ExecutionContext::cli(CommandName::Artifacts).with_cancellation(cancellation);
 
-        let failure = run_artifacts(&context, &config, &request).expect_err("failure");
+        let failure = run_artifacts(&context, &config, &request, &mut MakeSession::new(&config))
+            .expect_err("failure");
         let error_text = failure.error.to_string();
         let kind = failure.error.kind();
         let payload = failure.payload.expect("payload");
@@ -1600,6 +1883,7 @@ mod tests {
             )
         );
         assert_eq!(payload.execution.status, ExecutionStatus::Cancelled);
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&payload.execution);
         let [interruption] = payload.execution.interruptions.as_slice() else {
             panic!(
                 "one interruption expected: {:?}",
@@ -1621,7 +1905,7 @@ mod tests {
         let script = dir.path().join("1cv8");
         write_script(
             &script,
-            "out=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '/Out' ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then printf 'designer log' > \"$out\"; fi\nexit 12",
+            "out=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '/Out' ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$out\" ]; then printf 'designer log' > \"$out\"; fi\ncase \" $* \" in *' /DumpCfg '*) exit 12 ;; esac\nexit 0",
         );
         let base = dir.path().join("base");
         let work = dir.path().join("work");
@@ -1634,6 +1918,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Artifacts),
             &config,
             &request,
+            &mut MakeSession::new(&config),
         )
         .expect_err("failure");
         let payload = failure.payload.expect("payload");
@@ -1671,11 +1956,12 @@ mod tests {
         let resolved = resolve_target(&config, &request).expect("resolved");
         let context = ExecutionContext::cli(CommandName::Artifacts);
 
-        let failure = run_designer_export(
+        let failure = build_package_in(
             &context,
             &config,
             &resolved,
-            Path::new("/tmp/fake-1cv8"),
+            fake_designer(),
+            &mut BuildSession::default(),
             &DumpThen::new(|policy: &ProcessExecutionPolicy| policy.cancellation.cancel()),
         )
         .expect_err("interrupted before publish");
@@ -1719,11 +2005,12 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, &target).expect("plant a link");
         });
 
-        let (error, artifacts, _platform_log_path) = run_designer_export(
+        let (error, artifacts, _platform_log_path) = build_package_in(
             &context,
             &config,
             &resolved,
-            Path::new("/tmp/fake-1cv8"),
+            fake_designer(),
+            &mut BuildSession::default(),
             &runner,
         )
         .expect_err("a moved target must stop the publication");
@@ -1770,11 +2057,12 @@ mod tests {
         let runner = DumpThen::new(|policy: &ProcessExecutionPolicy| policy.cancellation.cancel())
             .exiting(12);
 
-        let (error, artifacts, platform_log_path) = run_designer_export(
+        let (error, artifacts, platform_log_path) = build_package_in(
             &context,
             &config,
             &resolved,
-            Path::new("/tmp/fake-1cv8"),
+            fake_designer(),
+            &mut BuildSession::default(),
             &runner,
         )
         .expect_err("the export failed");
@@ -1816,7 +2104,7 @@ mod tests {
         write_script(
             &script,
             &format!(
-                ": > '{}'\nwaited=0\nwhile [ \"$waited\" -lt 300 ]; do sleep 0.1; waited=$((waited + 1)); done\nexit 0",
+                "case \" $* \" in *' /DumpCfg '*) ;; *) exit 0 ;; esac\n: > '{}'\nwaited=0\nwhile [ \"$waited\" -lt 300 ]; do sleep 0.1; waited=$((waited + 1)); done\nexit 0",
                 started.display()
             ),
         );
@@ -1827,16 +2115,8 @@ mod tests {
         let config = sample_config(&base, &work, &script, SourceFormat::Designer);
         let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
         let cancellation = CancellationToken::new();
-        let operator = {
-            let cancellation = cancellation.clone();
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !started.exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                cancellation.cancel();
-            })
-        };
+        let operator =
+            crate::platform::process::cancel_when_started(&started, cancellation.clone());
 
         let failure = super::execute(
             &ExecutionContext::cli(CommandName::Artifacts).with_cancellation(cancellation),
@@ -1844,7 +2124,10 @@ mod tests {
             &request,
         )
         .expect_err("the export was cancelled");
-        operator.join().expect("operator");
+        assert!(
+            operator.join().expect("operator"),
+            "the command never marked its start"
+        );
 
         assert_eq!(
             failure.error.kind(),
@@ -1865,6 +2148,1247 @@ mod tests {
             interruption.phase,
             Some(ExecutionInterruptionPhase::ProviderCommand)
         );
+        assert!(!interruption.deferred);
+        let [error] = payload.execution.errors.as_slice() else {
+            panic!(
+                "a cut export is one cancelled error: {:?}",
+                payload.execution.errors
+            );
+        };
+        assert_eq!(error.code, "cancelled");
+        assert_eq!(
+            interruption.message.as_deref(),
+            Some(error.message.as_str())
+        );
+    }
+
+    /// Подставной исполнитель, который записывает каждый вызов: пишет пакет по доводу
+    /// `/DumpCfg` и по ключу `--out=`, а на шаге `cancel_on` просит остановиться.
+    #[derive(Default)]
+    enum DumpEffect {
+        #[default]
+        Normal,
+        Fail,
+        TouchDatabase,
+        ResizeDatabase,
+    }
+
+    struct Recorder {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        cancel_on: Option<&'static str>,
+        dump_effect: DumpEffect,
+        reject_partial_argv: bool,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                cancel_on: None,
+                dump_effect: DumpEffect::Normal,
+                reject_partial_argv: false,
+            }
+        }
+
+        fn cancelling_on(step: &'static str) -> Self {
+            Self {
+                cancel_on: Some(step),
+                ..Self::new()
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    impl ProcessRunner for Recorder {
+        fn run_with_policy(
+            &self,
+            request: &ProcessRequest,
+            policy: &ProcessExecutionPolicy,
+        ) -> Result<ProcessResult, ProcessError> {
+            self.calls.lock().expect("calls").push(request.args.clone());
+            if self.reject_partial_argv && request.args.iter().any(|arg| arg == "--partial") {
+                #[cfg(windows)]
+                let code = windows_sys::Win32::Foundation::ERROR_FILENAME_EXCED_RANGE as i32;
+                #[cfg(unix)]
+                let code = libc::E2BIG;
+                return Err(ProcessError::SpawnFailed {
+                    cmd: "ibcmd".to_owned(),
+                    source: std::io::Error::from_raw_os_error(code),
+                });
+            }
+            policy.mark_started_for_test();
+            record_creation(&request.args);
+            if matches!(self.dump_effect, DumpEffect::Fail)
+                && after(&request.args, "/DumpCfg").is_some()
+            {
+                return Ok(ProcessResult {
+                    exit_code: 17,
+                    stdout: String::new(),
+                    stderr: "failed to open cached infobase".to_owned(),
+                    interruption: None,
+                });
+            }
+            if matches!(
+                self.dump_effect,
+                DumpEffect::TouchDatabase | DumpEffect::ResizeDatabase
+            ) && after(&request.args, "/DumpCfg").is_some()
+            {
+                let database = designer_database_path(&request.args).expect("database path");
+                let file = fs::File::options()
+                    .write(true)
+                    .open(Path::new(database).join("1Cv8.1CD"))
+                    .expect("database file");
+                let metadata = file.metadata().expect("metadata");
+                if matches!(self.dump_effect, DumpEffect::ResizeDatabase) {
+                    file.set_len(metadata.len() + 1).expect("resize database");
+                } else {
+                    let modified = metadata.modified().expect("modified");
+                    file.set_modified(modified + std::time::Duration::from_secs(1))
+                        .expect("touch database");
+                }
+            }
+            let external_load = after(&request.args, "/LoadExternalDataProcessorOrReportFromFiles")
+                .and_then(|_| request.args.last());
+            if let Some(binary) = external_load {
+                fs::write(binary, "epf").expect("external package");
+            }
+            if let Some(xml) = after(&request.args, "/DumpExternalDataProcessorOrReportToFiles") {
+                let name = Path::new(xml)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                fs::create_dir_all(Path::new(xml).parent().expect("parent")).expect("dump dir");
+                fs::write(
+                    xml,
+                    format!(
+                        "<ExternalDataProcessor><Properties><Name>{name}</Name></Properties></ExternalDataProcessor>"
+                    ),
+                )
+                .expect("external descriptor");
+            }
+            if request.args.iter().any(|arg| arg == "save") {
+                fs::write(request.args.last().expect("save target"), "package").expect("package");
+            }
+            let mut previous = "";
+            for arg in &request.args {
+                let package = if previous == "/DumpCfg" {
+                    Some(arg.as_str())
+                } else {
+                    arg.strip_prefix("--out=")
+                };
+                if let Some(package) = package {
+                    fs::write(package, "package").expect("package");
+                }
+                previous = arg;
+            }
+            if self
+                .cancel_on
+                .is_some_and(|step| request.args.iter().any(|arg| arg == step))
+            {
+                // Сборка снимаема: зависшую загрузку отмена обязана останавливать.
+                assert_ne!(
+                    policy.safety,
+                    crate::platform::process::ProcessInterruptionSafety::CriticalNonAbortable
+                );
+                policy.cancellation.cancel();
+            }
+            Ok(ProcessResult {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                interruption: None,
+            })
+        }
+
+        fn spawn(
+            &self,
+            _request: &ProcessRequest,
+            _work: &crate::platform::process::WorkGiven,
+        ) -> Result<SpawnResult, ProcessError> {
+            unreachable!("a package build runs every step to its end")
+        }
+    }
+
+    fn build_root(work: &Path) -> PathBuf {
+        super::build_infobase::root(work)
+    }
+
+    fn record_creation(args: &[String]) {
+        let db = after(args, "CREATEINFOBASE")
+            .and_then(|arg| arg.strip_prefix("File='"))
+            .and_then(|arg| arg.strip_suffix('\''))
+            .or_else(|| {
+                args.iter()
+                    .any(|arg| arg == "create")
+                    .then(|| after(args, "--db-path"))
+                    .flatten()
+            });
+        if let Some(db) = db {
+            fs::create_dir_all(db).expect("database directory");
+            fs::write(Path::new(db).join("1Cv8.1CD"), "database").expect("database file");
+        }
+    }
+
+    fn after<'a>(call: &'a [String], key: &str) -> Option<&'a str> {
+        call.iter()
+            .position(|arg| arg == key)
+            .and_then(|index| call.get(index + 1))
+            .map(String::as_str)
+    }
+
+    fn designer_database_path(call: &[String]) -> Option<&str> {
+        after(call, "/F").or_else(|| after(call, "/IBConnectionString")?.strip_prefix("File="))
+    }
+
+    fn project(dir: &Path) -> (AppConfig, PathBuf) {
+        let base = dir.join("base");
+        let work = dir.join("work");
+        fs::create_dir_all(base.join("configuration")).expect("configuration");
+        fs::create_dir_all(base.join("extensions/ext-sales")).expect("extension");
+        fs::create_dir_all(&work).expect("work");
+        let config = sample_config(
+            &base,
+            &work,
+            Path::new("/tmp/fake-1cv8"),
+            SourceFormat::Designer,
+        );
+        (config, work)
+    }
+
+    /// Конфигуратор собирает `.cf` в базе под `workPath`: создаёт её, загружает
+    /// исходники без файла версий и выгружает пакет — базу проекта не трогает.
+    #[test]
+    fn designer_builds_a_cf_from_the_sources_in_the_build_infobase() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let runner = Recorder::new();
+        let mut base = BuildSession::default();
+
+        build_package_in(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut base,
+            &runner,
+        )
+        .expect("built");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let root = build_root(&work);
+        let created = calls[0].iter().position(|arg| arg == "CREATEINFOBASE");
+        let address = created
+            .and_then(|index| calls[0].get(index + 1))
+            .expect("address");
+        assert!(address.contains(&root.display().to_string()), "{address}");
+        assert!(!address.contains("/tmp/ib"), "{address}");
+        let database = designer_database_path(&calls[1]).expect("Designer database path");
+        assert_eq!(Path::new(database), root.join("ib"));
+        assert_eq!(
+            after(&calls[1], "/LoadConfigFromFiles"),
+            Some(
+                config
+                    .base_path
+                    .join("configuration")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert!(
+            !calls[1].iter().any(|arg| arg == "-updateConfigDumpInfo"),
+            "{calls:?}"
+        );
+        assert!(
+            !calls[1].iter().any(|arg| arg == "/UpdateDBCfg"),
+            "{calls:?}"
+        );
+        assert!(after(&calls[2], "/DumpCfg").is_some(), "{calls:?}");
+        assert!(resolved.output_path.is_file());
+
+        assert!(work.join("temp/build-infobase/ib/1Cv8.1CD").is_file());
+    }
+
+    #[test]
+    fn a_second_make_only_dumps_and_a_modified_module_loads_partially() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let xml = config.base_path.join("configuration");
+        let module = xml.join("CommonModules/build/Ext/Module.bsl");
+        fs::create_dir_all(module.parent().expect("module parent")).expect("module dir");
+        fs::write(xml.join("Configuration.xml"), "<Configuration/>").expect("descriptor");
+        fs::write(xml.join("CommonModules/build.xml"), "<CommonModule/>").expect("module xml");
+        fs::write(&module, "// first").expect("module");
+        // Previously allowed outputs inside a source set must not become XML load inputs.
+        let request = cf_request(&xml.join("release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+
+        let run = || {
+            let mut runner = Recorder::new();
+            runner.dump_effect = DumpEffect::TouchDatabase;
+            build_package_in(
+                &ExecutionContext::cli(CommandName::Artifacts),
+                &config,
+                &resolved,
+                fake_designer(),
+                &mut BuildSession::default(),
+                &runner,
+            )
+            .expect("built");
+            runner.calls()
+        };
+        assert_eq!(run().len(), 3);
+        let second = run();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(after(&second[0], "/DumpCfg").is_some());
+
+        fs::write(&module, "// changed").expect("module");
+        let modified = run();
+        assert_eq!(modified.len(), 2, "{modified:?}");
+        assert!(after(&modified[0], "-listFile").is_some());
+        assert!(!modified[0].iter().any(|arg| arg == "-updateConfigDumpInfo"));
+        assert!(after(&modified[1], "/DumpCfg").is_some());
+        assert!(work.join("temp/build-infobase/ib/1Cv8.1CD").is_file());
+
+        fs::remove_file(&module).expect("remove module");
+        let unknown = run();
+        assert_eq!(position(&unknown, "CREATEINFOBASE"), [0]);
+        assert_eq!(position(&unknown, "/LoadConfigFromFiles"), [1]);
+        assert!(after(&unknown[1], "-listFile").is_none());
+    }
+
+    #[test]
+    fn a_failed_dump_invalidates_the_build_base_for_the_next_make() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let build = |runner: &Recorder| {
+            build_package_in(
+                &context,
+                &config,
+                &resolved,
+                fake_designer(),
+                &mut BuildSession::default(),
+                runner,
+            )
+        };
+        build(&Recorder::new()).expect("first make");
+        let ready = build_root(&work).join("ready.json");
+        assert!(ready.is_file());
+
+        let mut rejected = Recorder::new();
+        rejected.dump_effect = DumpEffect::Fail;
+        let (error, _, _) = build(&rejected).expect_err("dump rejected");
+        assert!(error.to_string().contains("exit code 17"), "{error}");
+        assert_eq!(position(&rejected.calls(), "/DumpCfg"), [0]);
+        assert!(!ready.exists());
+        assert!(
+            resolved.output_path.is_file(),
+            "previous package remains published"
+        );
+
+        let recovered = Recorder::new();
+        let (_, _, _, report, _) = build(&recovered).expect("recovered");
+        assert_eq!(position(&recovered.calls(), "CREATEINFOBASE"), [0]);
+        assert_eq!(report.mode, crate::domain::artifacts::BuildMode::Full);
+    }
+
+    #[test]
+    fn a_dump_that_resized_the_database_publishes_the_package_and_drops_the_memory() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        fs::create_dir_all(resolved.output_path.parent().expect("output parent"))
+            .expect("output dir");
+        fs::write(&resolved.output_path, "previous package").expect("previous package");
+        let mut runner = Recorder::new();
+        runner.dump_effect = DumpEffect::ResizeDatabase;
+
+        let (_, _, _, _, warnings) = build_package_in(
+            &context,
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .unwrap_or_else(|(error, _, _)| panic!("the export succeeded: {error}"));
+
+        assert!(
+            warnings.iter().any(|note| note.contains("changed size")),
+            "{warnings:?}"
+        );
+        assert_ne!(
+            fs::read_to_string(&resolved.output_path).expect("package"),
+            "previous package"
+        );
+        assert!(!build_root(&work).join("ready.json").exists());
+    }
+
+    /// Другая платформа не доверяет прежней базе сборки: команда создаёт свежую и называет причину.
+    #[test]
+    fn another_platform_rebuilds_the_build_infobase() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let runner = Recorder::new();
+        build_package_in(
+            &context,
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .unwrap_or_else(|(error, _, _)| panic!("first build: {error}"));
+        let ready = build_root(&work).join("ready.json");
+        let mut memory: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ready).expect("memory")).expect("json");
+        memory["platform"] = serde_json::json!("another platform");
+        fs::write(&ready, serde_json::to_vec(&memory).expect("json")).expect("rewrite");
+
+        let (_, _, _, build, _) = build_package_in(
+            &context,
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .unwrap_or_else(|(error, _, _)| panic!("second build: {error}"));
+
+        assert_eq!(build.mode, crate::domain::artifacts::BuildMode::Full);
+        assert_eq!(build.reason, "platform version changed");
+    }
+
+    /// Перевод EDT — результат конкретной установки: другая установка меняет тождество памяти.
+    #[test]
+    fn another_edt_installation_changes_the_identity_of_the_translation() {
+        let dir = tempdir().expect("tempdir");
+        let (mut config, _work) = project(dir.path());
+        let identity_at = |config: &mut crate::config::model::AppConfig, name: &str| {
+            let install = dir.path().join(name);
+            fs::create_dir_all(&install).expect("installation");
+            let edt = install.join(format!("1cedtcli{}", std::env::consts::EXE_SUFFIX));
+            fs::write(&edt, "").expect("edt");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&edt, fs::Permissions::from_mode(0o755)).expect("executable");
+            }
+            config.tools.edt_cli = crate::config::model::EdtCliConfig {
+                path: Some(edt),
+                auto_start: false,
+                ..Default::default()
+            };
+            crate::use_cases::build_infobase::edt_identity(config)
+        };
+
+        let first = identity_at(&mut config, "edt-one");
+        assert_ne!(first, "no-edt");
+        assert_ne!(first, identity_at(&mut config, "edt-two"));
+    }
+
+    /// Расширение Конфигуратор загружает поверх основной конфигурации: сперва она, затем
+    /// расширение с `-Extension`, затем выгрузка расширения.
+    #[test]
+    fn designer_loads_the_configuration_before_the_extension() {
+        let dir = tempdir().expect("tempdir");
+        let (config, _work) = project(dir.path());
+        let mut request = cf_request(&dir.path().join("dist/sales.cfe").display().to_string());
+        request.mode = ArtifactsModeRequest::ExtensionCfe;
+        request.execution = ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe);
+        request.source_set = Some("ext-sales".to_owned());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let extension = resolved.extension.clone().expect("extension name");
+        let runner = Recorder::new();
+
+        build_package_in(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .expect("built");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(
+            after(&calls[1], "/LoadConfigFromFiles"),
+            Some(
+                config
+                    .base_path
+                    .join("configuration")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(after(&calls[1], "-Extension"), None, "{calls:?}");
+        assert_eq!(
+            after(&calls[2], "/LoadConfigFromFiles"),
+            Some(
+                config
+                    .base_path
+                    .join("extensions")
+                    .join("ext-sales")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(after(&calls[2], "-Extension"), Some(extension.as_str()));
+        assert!(after(&calls[3], "/DumpCfg").is_some(), "{calls:?}");
+        assert_eq!(after(&calls[3], "-Extension"), Some(extension.as_str()));
+    }
+
+    /// Основная конфигурация попадает в базу прогона один раз: следующее расширение
+    /// загружается поверх неё без повторной загрузки. При пробеле в workPath
+    /// каждый запуск Конфигуратора после создания базы получает путь через `/F`.
+    #[test]
+    fn one_spaced_build_infobase_serves_cf_and_cfe() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(&dir.path().join("spaced project"));
+        let runner = Recorder::new();
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let mut base = BuildSession::default();
+        let cf = resolve_target(
+            &config,
+            &cf_request(&dir.path().join("dist/main.cf").display().to_string()),
+        )
+        .expect("cf");
+        build_package_in(&context, &config, &cf, fake_designer(), &mut base, &runner)
+            .expect("cf built");
+        let mut request = cf_request(&dir.path().join("dist/sales.cfe").display().to_string());
+        request.mode = ArtifactsModeRequest::ExtensionCfe;
+        request.execution = ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe);
+        request.source_set = Some("ext-sales".to_owned());
+        let cfe = resolve_target(&config, &request).expect("cfe");
+        build_package_in(&context, &config, &cfe, fake_designer(), &mut base, &runner)
+            .expect("cfe built");
+
+        let calls = runner.calls();
+        let created = calls
+            .iter()
+            .filter(|call| call.iter().any(|arg| arg == "CREATEINFOBASE"))
+            .count();
+        let configuration_loads = calls
+            .iter()
+            .filter(|call| {
+                call.iter().any(|arg| arg == "/LoadConfigFromFiles")
+                    && !call.iter().any(|arg| arg == "-Extension")
+            })
+            .count();
+        assert_eq!(created, 1, "{calls:?}");
+        assert_eq!(configuration_loads, 1, "{calls:?}");
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        let database = build_root(&work).join("ib");
+        let database = database.to_str().expect("UTF-8 test path");
+        // Creation uses a connection string. Opening the base uses a path argument.
+        let create_address = format!("File='{}'", database.replace('\'', "''"));
+        assert_eq!(
+            after(&calls[0], "CREATEINFOBASE"),
+            Some(create_address.as_str())
+        );
+        for call in &calls[1..] {
+            assert_eq!(after(call, "/F"), Some(database), "{call:?}");
+            assert!(
+                !call.iter().any(|arg| arg == "/IBConnectionString"),
+                "{call:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ibcmd_build_expands_objects_with_the_build_scan_scope() {
+        let dir = tempdir().expect("tempdir");
+        let (mut config, _) = project(dir.path());
+        let xml = config.base_path.join("configuration");
+        config.work_path = xml.join("Catalogs/Items/Ext/service-area");
+        fs::create_dir_all(&config.work_path).expect("nested workPath");
+        let service_file = config.work_path.join("service.xml");
+        fs::write(&service_file, "<service/>").expect("service file");
+        let payload = "Catalogs/Items/Ext/build/payload.xml";
+        let path = xml.join(payload);
+        fs::create_dir_all(path.parent().expect("payload parent")).expect("payload directory");
+        fs::write(path, "<payload/>").expect("payload");
+        fs::write(xml.join("Catalogs/Items/Ext/old.cf"), "old package").expect("artifact");
+        fs::write(xml.join("Configuration.xml"), "<Configuration/>").expect("configuration");
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let build = |runner: &Recorder| {
+            build_package_in(
+                &ExecutionContext::cli(CommandName::Artifacts),
+                &config,
+                &resolved,
+                Builder {
+                    provider: Provider::Ibcmd,
+                    binary: PathBuf::from("/tmp/8.3.27.2074/bin/ibcmd"),
+                },
+                &mut BuildSession::default(),
+                runner,
+            )
+            .expect("built");
+        };
+        let initial = Recorder::new();
+        build(&initial);
+        assert_eq!(initial.calls().len(), 3);
+
+        fs::write(&service_file, "<changed/>").expect("change service file");
+        let unchanged = Recorder::new();
+        build(&unchanged);
+        assert_eq!(position(&unchanged.calls(), "save"), [0]);
+        assert_eq!(unchanged.calls().len(), 1);
+
+        fs::write(xml.join("Catalogs/Items.xml"), "<Catalog/>").expect("descriptor");
+        let partial = Recorder::new();
+        build(&partial);
+        let calls = partial.calls();
+        let args = &calls[0];
+        assert!(args.iter().any(|arg| arg == "--partial"), "{calls:?}");
+        assert!(
+            args.iter().any(|arg| arg.replace('\\', "/") == payload),
+            "{args:?}"
+        );
+        assert!(!args.iter().any(|arg| arg.ends_with("old.cf")), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.ends_with("service.xml")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn ibcmd_build_reports_oversized_argv_and_rebuilds_on_the_next_run() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let xml = config.base_path.join("configuration");
+        let descriptor = xml.join("Configuration.xml");
+        fs::write(&descriptor, "<Configuration/>").expect("configuration");
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let build = |runner: &Recorder| {
+            build_package_in(
+                &ExecutionContext::cli(CommandName::Artifacts),
+                &config,
+                &resolved,
+                Builder {
+                    provider: Provider::Ibcmd,
+                    binary: PathBuf::from("/tmp/8.3.27.2074/bin/ibcmd"),
+                },
+                &mut BuildSession::default(),
+                runner,
+            )
+        };
+        build(&Recorder::new()).expect("first build");
+        fs::write(descriptor, "<Configuration><!-- change --></Configuration>")
+            .expect("change configuration");
+        let rejected = Recorder {
+            reject_partial_argv: true,
+            ..Recorder::new()
+        };
+        let (error, _, _) = build(&rejected).expect_err("oversized invocation");
+        let message = error.to_string();
+        assert!(message.contains("Rerun the command"), "{message}");
+        assert!(!message.contains("push"), "{message}");
+        assert_eq!(rejected.calls().len(), 1);
+        assert!(!build_root(&work).join("ready.json").exists());
+        let (_, _, _, report, _) = build(&Recorder::new()).expect("rebuild");
+        assert_eq!(report.mode, crate::domain::artifacts::BuildMode::Full);
+    }
+
+    #[test]
+    fn ibcmd_imports_and_saves_the_working_configuration_with_its_own_data_directory() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let mut request = cf_request(&dir.path().join("dist/sales.cfe").display().to_string());
+        request.mode = ArtifactsModeRequest::ExtensionCfe;
+        request.execution = ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe);
+        request.source_set = Some("ext-sales".to_owned());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let runner = Recorder::new();
+        let ibcmd = crate::use_cases::throwaway_infobase::Builder {
+            provider: crate::domain::capability::Provider::Ibcmd,
+            binary: PathBuf::from("/tmp/8.3.27.2074/bin/ibcmd"),
+        };
+
+        build_package_in(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &resolved,
+            ibcmd,
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .expect("built");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        let root = build_root(&work);
+        for call in &calls {
+            let data = after(call, "--data").expect("own data directory");
+            assert!(data.starts_with(&root.display().to_string()), "{data}");
+            assert_ne!(Path::new(data), work.join("ibcmd-data"));
+            let db = after(call, "--db-path").expect("database path");
+            assert!(db.starts_with(&root.display().to_string()), "{db}");
+        }
+        assert!(calls[0].iter().any(|arg| arg == "create"), "{calls:?}");
+        let import = &calls[2];
+        assert!(
+            import
+                .windows(2)
+                .any(|pair| pair[0] == "config" && pair[1] == "import"),
+            "{import:?}"
+        );
+        assert!(
+            !import.iter().any(|arg| arg.starts_with("--out=")),
+            "import must load into the build infobase: {import:?}"
+        );
+        assert_eq!(
+            import.last().map(String::as_str),
+            Some(
+                config
+                    .base_path
+                    .join("extensions")
+                    .join("ext-sales")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        let save = &calls[3];
+        assert!(save.iter().any(|arg| arg == "save"), "{save:?}");
+        assert!(!save.iter().any(|arg| arg == "--db"), "{save:?}");
+        assert!(resolved.output_path.is_file());
+    }
+
+    /// Отмена, пришедшая во время создания базы, останавливает сборку на следующей
+    /// безопасной точке — перед загрузкой; готовая память сборки не публикуется.
+    #[test]
+    fn a_cancellation_during_creation_stops_before_load_and_leaves_no_ready_memory() {
+        let dir = tempdir().expect("tempdir");
+        let (config, work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let runner = Recorder::cancelling_on("CREATEINFOBASE");
+        let mut base = BuildSession::default();
+
+        let (error, _, _) = build_package_in(
+            &ExecutionContext::cli(CommandName::Artifacts)
+                .with_cancellation(CancellationToken::new()),
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut base,
+            &runner,
+        )
+        .expect_err("cancelled");
+
+        assert!(error.to_string().contains("sources load"), "{error}");
+        assert!(error.cancellation().is_some(), "{error}");
+        assert_eq!(runner.calls().len(), 1, "{:?}", runner.calls());
+        assert!(!resolved.output_path.exists());
+        assert!(!build_root(&work).join("ready.json").exists());
+    }
+
+    /// Отмена во время загрузки останавливает сборку перед выгрузкой.
+    #[test]
+    fn a_cancellation_during_the_load_stops_before_the_dump() {
+        let dir = tempdir().expect("tempdir");
+        let (config, _work) = project(dir.path());
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let runner = Recorder::cancelling_on("/LoadConfigFromFiles");
+
+        let (error, _, _) = build_package_in(
+            &ExecutionContext::cli(CommandName::Artifacts)
+                .with_cancellation(CancellationToken::new()),
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .expect_err("cancelled");
+
+        assert!(error.to_string().contains("package dump"), "{error}");
+        assert_eq!(runner.calls().len(), 2, "{:?}", runner.calls());
+    }
+
+    /// Конфигуратор загружает XML, который 1cedtcli сохранил в каталоге базы сборки.
+    #[cfg(unix)]
+    #[test]
+    fn edt_sources_are_converted_to_xml_inside_the_build_infobase_first() {
+        let dir = tempdir().expect("tempdir");
+        let (mut config, work) = project(dir.path());
+        config.format = SourceFormat::Edt;
+        fs::write(
+            config.base_path.join("configuration/.project"),
+            "<projectDescription><name>main-project</name></projectDescription>",
+        )
+        .expect("project");
+        let edt = dir.path().join("1cedtcli");
+        let edt_calls = dir.path().join("edt-calls");
+        write_script(
+            &edt,
+            &format!(
+                "target=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--configuration-files' ]; then target=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nmkdir -p \"$target\"\nprintf '<Configuration />' > \"$target/Configuration.xml\"\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0",
+                edt_calls.display()
+            ),
+        );
+        config.tools.edt_cli = crate::config::model::EdtCliConfig {
+            path: Some(edt.clone()),
+            auto_start: false,
+            ..Default::default()
+        };
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let runner = Recorder::new();
+        {
+            let mut base = BuildSession::default();
+            build_package_in(
+                &ExecutionContext::cli(CommandName::Artifacts),
+                &config,
+                &resolved,
+                fake_designer(),
+                &mut base,
+                &runner,
+            )
+            .expect("built");
+        }
+
+        let edt_calls = fs::read_to_string(&edt_calls).expect("edt calls");
+        assert!(
+            edt_calls.contains(&format!(
+                "--project {}",
+                config.base_path.join("configuration").display()
+            )),
+            "{edt_calls}"
+        );
+        let calls = runner.calls();
+        let loaded = after(&calls[1], "/LoadConfigFromFiles").expect("load");
+        assert!(
+            loaded.starts_with(&build_root(&work).display().to_string()),
+            "{loaded}"
+        );
+        assert!(Path::new(loaded).join("Configuration.xml").is_file());
+        assert!(build_root(&work).join("ib/1Cv8.1CD").is_file());
+    }
+
+    fn external_project(dir: &Path) -> (AppConfig, PathBuf, ResolvedArtifactsTarget) {
+        let (mut config, work) = project(dir);
+        fs::create_dir_all(config.base_path.join("tools")).expect("tools");
+        fs::write(
+            config.base_path.join("tools/Tool.xml"),
+            "<ExternalDataProcessor><Properties><Name>Tool</Name></Properties></ExternalDataProcessor>",
+        )
+        .expect("descriptor");
+        add_external_source_set(
+            &mut config,
+            "tools",
+            SourceSetPurpose::ExternalDataProcessors,
+        );
+        let request = external_request(
+            ArtifactsModeRequest::ExternalDataProcessorEpf,
+            &dir.join("dist/tools").display().to_string(),
+            "tools",
+        );
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        (config, work, resolved)
+    }
+
+    fn position(calls: &[Vec<String>], step: &str) -> Vec<usize> {
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.iter().any(|arg| arg == step))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// `make <EPF_SET>` собирает обработку в базе Конфигуратора, куда сперва загружена
+    /// основная конфигурация проекта — без файла версий и без `/UpdateDBCfg`.
+    #[test]
+    fn an_external_set_is_built_on_top_of_the_configuration() {
+        let dir = tempdir().expect("tempdir");
+        let (config, _work, resolved) = external_project(dir.path());
+        let runner = Recorder::new();
+
+        build_external_in(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut BuildSession::default(),
+            &runner,
+        )
+        .expect("built");
+
+        let calls = runner.calls();
+        assert_eq!(position(&calls, "CREATEINFOBASE"), [0], "{calls:?}");
+        assert_eq!(position(&calls, "/LoadConfigFromFiles"), [1], "{calls:?}");
+        assert_eq!(
+            after(&calls[1], "/LoadConfigFromFiles"),
+            Some(
+                config
+                    .base_path
+                    .join("configuration")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        for flag in ["-updateConfigDumpInfo", "/UpdateDBCfg", "-Extension"] {
+            assert!(!calls[1].iter().any(|arg| arg == flag), "{calls:?}");
+        }
+        // Загрузка основной конфигурации пишет свой журнал: журнал набора его не затирает.
+        let configuration_log = after(&calls[1], "/Out").expect("configuration log");
+        assert!(
+            configuration_log.ends_with("-configuration.log"),
+            "{configuration_log}"
+        );
+        let external_log = after(&calls[2], "/Out").expect("external log");
+        assert_ne!(configuration_log, external_log);
+        assert_eq!(
+            position(&calls, "/LoadExternalDataProcessorOrReportFromFiles"),
+            [2],
+            "{calls:?}"
+        );
+        assert!(resolved.output_path.join("Tool.epf").is_file());
+    }
+
+    /// Обход Конфигуратором собирает внешние обработки в той же базе: основная конфигурация в
+    /// ней уже есть, и второй раз она не загружается.
+    #[test]
+    fn a_designer_walk_builds_externals_in_its_own_base() {
+        let dir = tempdir().expect("tempdir");
+        let (config, _work, external) = external_project(dir.path());
+        let runner = Recorder::new();
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let mut bases = BuildSession::default();
+        let cf = resolve_target(
+            &config,
+            &cf_request(&dir.path().join("dist/main.cf").display().to_string()),
+        )
+        .expect("cf");
+        build_package_in(&context, &config, &cf, fake_designer(), &mut bases, &runner)
+            .expect("cf built");
+        build_external_in(
+            &context,
+            &config,
+            &external,
+            fake_designer(),
+            &mut bases,
+            &runner,
+        )
+        .expect("external built");
+
+        let calls = runner.calls();
+
+        assert_eq!(position(&calls, "CREATEINFOBASE").len(), 1, "{calls:?}");
+        assert_eq!(
+            position(&calls, "/LoadConfigFromFiles").len(),
+            1,
+            "{calls:?}"
+        );
+    }
+
+    /// Второй набор конфигурации, собранный в общей базе Конфигуратора, запоминается под своим
+    /// именем: расширение после него загружает основную конфигурацию заново, а не собирается
+    /// поверх чужой.
+    #[test]
+    fn an_extension_after_another_configuration_set_reloads_the_main_one() {
+        let dir = tempdir().expect("tempdir");
+        let (mut config, _work) = project(dir.path());
+        fs::create_dir_all(config.base_path.join("second")).expect("second");
+        config.source_sets.push(SourceSetConfig {
+            depends_on: Vec::new(),
+            name: "second".to_owned(),
+            purpose: SourceSetPurpose::Configuration,
+            path: PathBuf::from("second"),
+        });
+        let runner = Recorder::new();
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let mut bases = BuildSession::default();
+        let mut second = cf_request(&dir.path().join("dist/second.cf").display().to_string());
+        second.source_set = Some("second".to_owned());
+        let second = resolve_target(&config, &second).expect("second");
+        let extension = ArtifactsRequest {
+            full: false,
+            dry_run: false,
+            output_is_directory: false,
+            execution: ArtifactsRequest::default_execution(ArtifactsModeRequest::ExtensionCfe),
+            mode: ArtifactsModeRequest::ExtensionCfe,
+            output_path: dir.path().join("dist/sales.cfe").display().to_string(),
+            source_set: Some("ext-sales".to_owned()),
+            extension: None,
+        };
+        let extension = resolve_target(&config, &extension).expect("extension");
+
+        build_package_in(
+            &context,
+            &config,
+            &second,
+            fake_designer(),
+            &mut bases,
+            &runner,
+        )
+        .expect("second built");
+        build_package_in(
+            &context,
+            &config,
+            &extension,
+            fake_designer(),
+            &mut bases,
+            &runner,
+        )
+        .expect("extension built");
+
+        let calls = runner.calls();
+        let loads = position(&calls, "/LoadConfigFromFiles");
+        assert_eq!(loads.len(), 3, "{calls:?}");
+        let main_root = config.base_path.join("configuration").display().to_string();
+        assert!(
+            calls[loads[1]].iter().any(|arg| arg == &main_root),
+            "the main configuration is loaded again before the extension: {calls:?}"
+        );
+    }
+
+    /// Конфигуратор собирает внешние обработки в базе той же версии, созданной ibcmd.
+    #[test]
+    fn an_ibcmd_walk_and_designer_share_the_build_infobase() {
+        let dir = tempdir().expect("tempdir");
+        let (config, _work, external) = external_project(dir.path());
+        let runner = Recorder::new();
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let mut bases = BuildSession::default();
+        let cf = resolve_target(
+            &config,
+            &cf_request(&dir.path().join("dist/main.cf").display().to_string()),
+        )
+        .expect("cf");
+        let ibcmd = crate::use_cases::throwaway_infobase::Builder {
+            provider: crate::domain::capability::Provider::Ibcmd,
+            binary: PathBuf::from("/tmp/8.3.27.2074/bin/ibcmd"),
+        };
+        build_package_in(&context, &config, &cf, ibcmd, &mut bases, &runner).expect("cf built");
+        build_external_in(
+            &context,
+            &config,
+            &external,
+            fake_designer(),
+            &mut bases,
+            &runner,
+        )
+        .expect("external built");
+
+        let calls = runner.calls();
+
+        let ibcmd_base = after(&calls[0], "--db-path")
+            .expect("ibcmd base")
+            .to_owned();
+        let external_call = position(&calls, "/LoadExternalDataProcessorOrReportFromFiles");
+        assert_eq!(external_call.len(), 1, "{calls:?}");
+        let designer_base =
+            designer_database_path(&calls[external_call[0]]).expect("Designer database path");
+        assert_eq!(designer_base, ibcmd_base);
+        assert!(position(&calls, "CREATEINFOBASE").is_empty(), "{calls:?}");
+        assert!(
+            position(&calls, "/LoadConfigFromFiles").is_empty(),
+            "{calls:?}"
+        );
+    }
+
+    /// Отказ выгрузки сохраняет прежний результат публикации.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dump_does_not_publish_a_package() {
+        let dir = tempdir().expect("tempdir");
+        let script = dir.path().join("1cv8");
+        write_script(
+            &script,
+            "case \" $* \" in *' /DumpCfg '*) exit 12 ;; esac\nexit 0",
+        );
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        fs::create_dir_all(base.join("configuration")).expect("base config");
+        fs::create_dir_all(&work).expect("work");
+        let config = sample_config(&base, &work, &script, SourceFormat::Designer);
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+
+        super::execute(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &request,
+        )
+        .expect_err("the dump failed");
+
+        assert!(!dir.path().join("dist/release.cf").exists());
+    }
+
+    /// Превью проекта EDT ищет `1cedtcli`: без него превью отказывает, как отказал бы прогон.
+    #[cfg(unix)]
+    #[test]
+    fn an_edt_preview_without_the_edt_cli_is_refused() {
+        let dir = tempdir().expect("tempdir");
+        let script = dir.path().join("1cv8");
+        write_script(&script, "exit 0");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        fs::create_dir_all(base.join("configuration")).expect("base config");
+        fs::create_dir_all(&work).expect("work");
+        let mut config = sample_config(&base, &work, &script, SourceFormat::Edt);
+        config.tools.edt_cli = crate::config::model::EdtCliConfig {
+            path: Some(dir.path().join("missing-1cedtcli")),
+            auto_start: false,
+            ..Default::default()
+        };
+        let mut request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+        request.dry_run = true;
+
+        let failure = run_artifacts(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &request,
+            &mut MakeSession::new(&config),
+        )
+        .expect_err("no EDT CLI");
+
+        let payload = failure.payload.expect("payload");
+        assert!(!payload.execution.is_ok());
+        assert!(!dir.path().join("dist").exists());
+    }
+
+    /// Ключ `providers.make` внешних наборов не касается: их собирает Конфигуратор, и
+    /// квитанция называет его умолчанием и при назначенном `ibcmd`.
+    #[cfg(unix)]
+    #[test]
+    fn the_make_key_does_not_apply_to_an_external_set() {
+        let dir = tempdir().expect("tempdir");
+        let script = dir.path().join("1cv8");
+        write_script(&script, "exit 0");
+        let (mut config, _work, _) = external_project(dir.path());
+        config.tools.platform.path = Some(script);
+        config.providers = [(
+            crate::domain::capability::Operation::Make,
+            crate::domain::capability::Provider::Ibcmd,
+        )]
+        .into();
+        let mut request = external_request(
+            ArtifactsModeRequest::ExternalDataProcessorEpf,
+            &dir.path().join("dist/tools").display().to_string(),
+            "tools",
+        );
+        request.dry_run = true;
+
+        let result = run_artifacts(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &request,
+            &mut MakeSession::new(&config),
+        )
+        .expect("preview");
+
+        let receipt = result.provider.expect("receipt");
+        assert_eq!(
+            receipt.selected,
+            Some(crate::domain::capability::Provider::Designer)
+        );
+        assert_eq!(
+            receipt.origin,
+            crate::domain::capability::ProviderOrigin::Default
+        );
+    }
+
+    /// Смена исполнителя той же версии использует прежний перевод EDT.
+    #[cfg(unix)]
+    #[test]
+    fn an_edt_set_is_converted_once_per_run() {
+        let dir = tempdir().expect("tempdir");
+        let (mut config, _work) = project(dir.path());
+        config.format = SourceFormat::Edt;
+        fs::write(
+            config.base_path.join("configuration/.project"),
+            "<projectDescription><name>main-project</name></projectDescription>",
+        )
+        .expect("project");
+        let edt = dir.path().join("1cedtcli");
+        let edt_calls = dir.path().join("edt-calls");
+        write_script(
+            &edt,
+            &format!(
+                "target=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--configuration-files' ]; then target=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nmkdir -p \"$target\"\nprintf '<Configuration />' > \"$target/Configuration.xml\"\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0",
+                edt_calls.display()
+            ),
+        );
+        config.tools.edt_cli = crate::config::model::EdtCliConfig {
+            path: Some(edt),
+            auto_start: false,
+            ..Default::default()
+        };
+        let context = ExecutionContext::cli(CommandName::Artifacts);
+        let runner = Recorder::new();
+        let mut bases = BuildSession::default();
+        let request = cf_request(&dir.path().join("dist/main.cf").display().to_string());
+        let resolved = resolve_target(&config, &request).expect("resolved");
+        let ibcmd = crate::use_cases::throwaway_infobase::Builder {
+            provider: crate::domain::capability::Provider::Ibcmd,
+            binary: PathBuf::from("/tmp/8.3.27.2074/bin/ibcmd"),
+        };
+        build_package_in(&context, &config, &resolved, ibcmd, &mut bases, &runner)
+            .expect("ibcmd package");
+        build_package_in(
+            &context,
+            &config,
+            &resolved,
+            fake_designer(),
+            &mut bases,
+            &runner,
+        )
+        .expect("Designer package");
+        let edt_calls = fs::read_to_string(&edt_calls).expect("edt calls");
+        assert_eq!(edt_calls.lines().count(), 1, "{edt_calls}");
+    }
+
+    /// Успешный make оставляет базу для следующей сборки.
+    #[cfg(unix)]
+    #[test]
+    fn execute_keeps_the_build_infobase() {
+        let dir = tempdir().expect("tempdir");
+        let script = dir.path().join("1cv8");
+        write_script(
+            &script,
+            "prev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '/DumpCfg' ]; then printf 'cf' > \"$arg\"; fi\n  prev=\"$arg\"\ndone\nexit 0",
+        );
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        fs::create_dir_all(base.join("configuration")).expect("base config");
+        fs::create_dir_all(&work).expect("work");
+        let config = sample_config(&base, &work, &script, SourceFormat::Designer);
+        let request = cf_request(&dir.path().join("dist/release.cf").display().to_string());
+
+        let result = super::execute(
+            &ExecutionContext::cli(CommandName::Artifacts),
+            &config,
+            &request,
+        )
+        .expect("built");
+
+        assert!(artifacts_payload(&result).output_path.is_file());
+        assert!(build_root(&work).join("ib/1Cv8.1CD").is_file());
     }
 
     #[test]
@@ -1885,6 +3409,7 @@ mod tests {
             &context,
             StagedPublicationOutcome {
                 cleanup_warning: Some("cleanup warning".to_owned()),
+                discarded: Default::default(),
                 deferred_interruption: Some(
                     crate::use_cases::context::ExecutionInterruption::Cancelled,
                 ),
@@ -1896,6 +3421,7 @@ mod tests {
             output_path: PathBuf::from("dist/main.cf"),
             file_names: vec!["main.cf".to_owned()],
             published: true,
+            build: None,
         };
 
         let execution =
@@ -1941,7 +3467,9 @@ mod tests {
         );
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        fs::create_dir_all(&base).expect("base dir");
+        let configuration = base.join("configuration");
+        fs::create_dir_all(&configuration).expect("configuration dir");
+        fs::write(configuration.join("Configuration.xml"), "<Configuration/>").expect("descriptor");
         fs::create_dir_all(&work).expect("work");
         let mut config = sample_config(&base, &work, &script, SourceFormat::Designer);
         add_external_source_set(
@@ -1959,6 +3487,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Artifacts),
             &config,
             &request,
+            &mut MakeSession::new(&config),
         )
         .expect("result");
         let mut file_names = result
@@ -2006,7 +3535,9 @@ mod tests {
         );
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        fs::create_dir_all(&base).expect("base dir");
+        let configuration = base.join("configuration");
+        fs::create_dir_all(&configuration).expect("configuration dir");
+        fs::write(configuration.join("Configuration.xml"), "<Configuration/>").expect("descriptor");
         fs::create_dir_all(&work).expect("work");
         let output = dir.path().join("dist/external");
         fs::create_dir_all(&output).expect("output");
@@ -2027,6 +3558,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Artifacts),
             &config,
             &request,
+            &mut MakeSession::new(&config),
         )
         .expect("result");
         let mut file_names = result
@@ -2087,6 +3619,7 @@ mod tests {
             &ExecutionContext::cli(CommandName::Artifacts),
             &config,
             &request,
+            &mut MakeSession::new(&config),
         )
         .expect_err("failure");
         let payload = failure.payload.expect("payload");

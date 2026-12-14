@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::domain::launch::LaunchVia;
 use crate::domain::runner::LaunchClientModeRequest;
 use crate::domain::runner::{launch_key_alias_matches, LaunchOptions};
-use crate::platform::connection::V8Connection;
+use crate::platform::connection::{quote_1c_argument, V8Connection};
 use crate::platform::process::{
     ProcessError, ProcessExecutionPolicy, ProcessRequest, ProcessRunner,
 };
@@ -14,6 +15,18 @@ use crate::platform::result::PlatformCommandResult;
 pub enum EnterpriseError {
     #[error("failed to execute enterprise process: {0}")]
     Spawn(ProcessError),
+}
+
+/// Может ли клиент показывать окна при старте. Пакетный запуск их запрещает
+/// (`/DisableStartupDialogs`): ждать ответа человека некому. Интерактивный клиент показывает их,
+/// иначе тонкий клиент на комьюнити-лицензии выходит с кодом 1 сразу после входа — ему нужно
+/// окно лицензии (#784).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupDialogs {
+    /// `/DisableStartupDialogs`: окно при старте — отказ клиента.
+    Suppressed,
+    /// Окна при старте разрешены: лицензия, окно входа при неверном пароле.
+    Shown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +40,8 @@ pub enum LaunchClientMode {
 pub struct EnterpriseDsl<'a> {
     binary: PathBuf,
     connection: V8Connection,
+    /// Каким адресом клиент открывает базу.
+    address: ClientAddress,
     additional_launch_keys: Vec<String>,
     client_mode: LaunchClientMode,
     runner: &'a dyn ProcessRunner,
@@ -38,6 +53,7 @@ impl<'a> EnterpriseDsl<'a> {
     pub fn new(
         binary: PathBuf,
         connection: V8Connection,
+        address: ClientAddress,
         additional_launch_keys: Vec<String>,
         client_mode: LaunchClientMode,
         runner: &'a dyn ProcessRunner,
@@ -47,6 +63,7 @@ impl<'a> EnterpriseDsl<'a> {
         Self {
             binary,
             connection,
+            address,
             additional_launch_keys,
             client_mode,
             runner,
@@ -59,18 +76,10 @@ impl<'a> EnterpriseDsl<'a> {
         &self,
         launch: &LaunchOptions,
     ) -> Result<PlatformCommandResult, EnterpriseError> {
-        let args = self.build_args(launch);
         let process = self
             .runner
             .run_with_policy(
-                &ProcessRequest {
-                    program: self.binary.clone(),
-                    args,
-                    workdir: None,
-                    stdout_log_path: None,
-                    stderr_log_path: None,
-                    startup_probe: None,
-                },
+                &self.build_command(launch).into_request(self.binary.clone()),
                 &self.execution_policy,
             )
             .map_err(EnterpriseError::Spawn)?;
@@ -96,14 +105,16 @@ impl<'a> EnterpriseDsl<'a> {
         })
     }
 
-    fn build_args(&self, launch: &LaunchOptions) -> Vec<String> {
+    fn build_command(&self, launch: &LaunchOptions) -> LaunchCommand {
         let mut launch = launch.clone();
         launch.internal_out = Some(self.log_file.display().to_string());
-        build_launch_args(
+        build_launch_command(
             self.client_mode,
-            LaunchAddress::Connection(&self.connection),
+            &self.address,
+            &self.connection,
             &self.additional_launch_keys,
             &launch,
+            StartupDialogs::Suppressed,
         )
     }
 }
@@ -119,44 +130,95 @@ impl From<LaunchClientModeRequest> for LaunchClientMode {
     }
 }
 
-/// Чем клиент открывает базу в командной строке.
-///
-/// Административный адрес несёт реквизиты базы рядом с собой; клиентский — не всегда:
-/// у автономной цели `infobase.user`/`password` принадлежат SSH-шлюзу, и клиенту их
-/// отдавать нельзя. Поэтому реквизиты у веб-адреса — отдельное, необязательное поле.
-#[derive(Debug, Clone, Copy)]
-pub enum LaunchAddress<'a> {
+/// Адрес, по которому клиент открывает базу с её реквизитами.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientAddress {
     /// `infobase.connection` вместе с `/N` и `/P`.
-    Connection(&'a V8Connection),
-    /// `infobase.web.url` как ws-соединение; реквизиты прилагаются, только если они
-    /// действительно реквизиты базы.
-    Web {
-        url: &'a str,
-        credentials: Option<&'a V8Connection>,
-    },
+    Connection,
+    /// `infobase.web.url` как ws-соединение с `/N` и `/P`.
+    Web(String),
 }
 
-impl LaunchAddress<'_> {
-    fn args(&self) -> Vec<String> {
-        match *self {
-            Self::Connection(connection) => connection.args(),
-            Self::Web { url, credentials } => {
-                let mut args = vec!["/WS".to_owned(), url.to_string()];
-                if let Some(connection) = credentials {
-                    args.extend(connection.credential_args());
-                }
+impl ClientAddress {
+    /// Каким адресом открыта база — так его называет ответ.
+    pub const fn via(&self) -> LaunchVia {
+        match self {
+            Self::Connection => LaunchVia::Connection,
+            Self::Web(_) => LaunchVia::Web,
+        }
+    }
+
+    /// Клиентский адрес, если выбран он.
+    pub fn web_url(&self) -> Option<&str> {
+        match self {
+            Self::Connection => None,
+            Self::Web(url) => Some(url),
+        }
+    }
+
+    /// Адрес в командной строке клиента; реквизиты — из `connection`.
+    fn args(&self, connection: &V8Connection) -> Vec<String> {
+        match self {
+            Self::Connection => connection.args(),
+            Self::Web(url) => {
+                let mut args = vec!["/WS".to_owned(), url.clone()];
+                args.extend(connection.credential_args());
                 args
             }
         }
     }
 }
 
+/// Client arguments together with the indexes of those already encoded for the
+/// 1C parser, which must reach the client verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommand {
+    pub args: Vec<String>,
+    pub verbatim_args: Vec<usize>,
+}
+
+impl LaunchCommand {
+    /// A request that carries the verbatim indexes along with the arguments.
+    pub fn into_request(self, program: PathBuf) -> ProcessRequest {
+        ProcessRequest {
+            program,
+            args: self.args,
+            workdir: None,
+            stdout_log_path: None,
+            stderr_log_path: None,
+            startup_probe: None,
+            windows_verbatim_args: self.verbatim_args,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn build_launch_args(
     mode: LaunchClientMode,
-    address: LaunchAddress<'_>,
+    address: &ClientAddress,
+    connection: &V8Connection,
     additional_launch_keys: &[String],
     launch: &LaunchOptions,
 ) -> Vec<String> {
+    build_launch_command(
+        mode,
+        address,
+        connection,
+        additional_launch_keys,
+        launch,
+        StartupDialogs::Suppressed,
+    )
+    .args
+}
+
+pub fn build_launch_command(
+    mode: LaunchClientMode,
+    address: &ClientAddress,
+    connection: &V8Connection,
+    additional_launch_keys: &[String],
+    launch: &LaunchOptions,
+    dialogs: StartupDialogs,
+) -> LaunchCommand {
     let mut args = vec![match mode {
         LaunchClientMode::Designer => "DESIGNER",
         LaunchClientMode::Thin | LaunchClientMode::Thick | LaunchClientMode::Ordinary => {
@@ -164,8 +226,10 @@ pub fn build_launch_args(
         }
     }
     .to_owned()];
-    args.push("/DisableStartupDialogs".to_owned());
-    args.extend(address.args());
+    if dialogs == StartupDialogs::Suppressed {
+        args.push("/DisableStartupDialogs".to_owned());
+    }
+    args.extend(address.args(connection));
     if matches!(mode, LaunchClientMode::Ordinary) {
         args.push("/RunModeOrdinaryApplication".to_owned());
     }
@@ -176,9 +240,27 @@ pub fn build_launch_args(
         args.push("/Execute".to_owned());
         args.push(execute.clone());
     }
+    let mut verbatim_args = Vec::new();
     if let Some(c) = &launch.c {
         args.push("/C".to_owned());
-        args.push(c.clone());
+        verbatim_args.push(args.len());
+        args.push(encode_launch_parameter(c));
+    }
+
+    // Сервер отладки: клиент подключается к нему сразу после запуска, и `-attach` подключает
+    // его предметы отладки без ручного выбора в отладчике. Конфигуратору адрес не доходит:
+    // `launch designer --debug` отвергает разбор ключей (у него свой отладчик).
+    debug_assert!(
+        !(matches!(mode, LaunchClientMode::Designer) && launch.debugger_url.is_some()),
+        "Designer is launched without a debugger url"
+    );
+    if let Some(url) = launch
+        .debugger_url
+        .as_ref()
+        .filter(|_| !matches!(mode, LaunchClientMode::Designer))
+    {
+        args.extend(["/DEBUG", "-http", "-attach", "/DEBUGGERURL"].map(str::to_owned));
+        args.push(url.to_string());
     }
 
     let mut extra_args = Vec::new();
@@ -192,7 +274,28 @@ pub fn build_launch_args(
         args.push("/Out".to_owned());
         args.push(out.to_owned());
     }
-    args
+    LaunchCommand {
+        args,
+        verbatim_args,
+    }
+}
+
+/// Encodes a `/C` value for the 1C command-line parser, so that the client
+/// receives it as exactly one launch parameter and no part of it can become
+/// another launch key. 1C reads `""` inside a quoted value as one quote.
+///
+/// Windows: the client parses its raw command line, so the value is always
+/// framed and must reach it verbatim (see [`LaunchCommand::verbatim_args`]).
+/// macOS and Linux: the platform rebuilds a command line from argv and frames
+/// only an argument that contains an ASCII space itself; any other value —
+/// empty, with a tab or a line break — is framed here (measured on macOS
+/// 8.3.27, `references/1c/confirmed-runtime-measurements.md`).
+pub fn encode_launch_parameter(value: &str) -> String {
+    if cfg!(windows) || !value.contains(' ') {
+        quote_1c_argument(value)
+    } else {
+        value.replace('"', "\"\"")
+    }
 }
 
 pub fn normalize_launch_payload_path(path: &Path) -> String {
@@ -249,12 +352,16 @@ fn reserved_launch_key(arg: &str) -> Option<(bool, bool)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_launch_args, normalize_launch_payload_path, EnterpriseDsl, LaunchAddress,
-        LaunchClientMode,
+        build_launch_args, build_launch_command, encode_launch_parameter,
+        normalize_launch_payload_path, ClientAddress, EnterpriseDsl, LaunchClientMode,
+        StartupDialogs,
     };
     use crate::domain::runner::LaunchOptions;
     use crate::platform::connection::V8Connection;
-    use crate::platform::process::{ProcessExecutor, ProcessRunner};
+    use crate::platform::process::{
+        ProcessError, ProcessExecutionPolicy, ProcessExecutor, ProcessRequest, ProcessResult,
+        ProcessRunner, SpawnResult, WorkGiven,
+    };
     use std::path::Path;
     use tempfile::tempdir;
 
@@ -265,6 +372,57 @@ mod tests {
         assert_eq!(normalized, "C:/tmp/path with space/cfg.json");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_thin_client_receives_the_spaced_file_address_from_yaml() {
+        use crate::config::{loader::load_config, model::InfobaseSelector};
+
+        let root = tempdir().expect("tempdir");
+        let root_path = root.path().canonicalize().expect("canonical tempdir");
+        let project = crate::support::path::normalize_windows_verbatim_path(&root_path)
+            .join("project with space");
+        std::fs::create_dir_all(project.join("src")).expect("sources");
+        let config_path = project.join("v8project.yaml");
+        let path = project.join("ib");
+        let path = path.display();
+        for address in [
+            format!("File={path};Locale=ru_RU;"),
+            format!(r#"File="{path}";Locale=ru_RU;"#),
+            "File=ib;Locale=ru_RU;".to_owned(),
+        ] {
+            let yaml_address = address.replace('\'', "''");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "workPath: work\nformat: DESIGNER\ninfobase:\n  connection: '{yaml_address}'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n"
+                ),
+            )
+            .expect("config");
+            let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .expect("load config")
+                .config;
+
+            let args = build_launch_args(
+                LaunchClientMode::Thin,
+                &ClientAddress::Connection,
+                &config.v8_connection(),
+                &[],
+                &LaunchOptions::default(),
+            );
+
+            assert_eq!(
+                args,
+                [
+                    "ENTERPRISE",
+                    "/DisableStartupDialogs",
+                    "/IBConnectionString",
+                    &format!(r#"File="{path}";Locale=ru_RU;"#),
+                ],
+                "{address}"
+            );
+        }
+    }
+
     /// Форма argv веб-пути: `/WS` с голым адресом вместо строки подключения. Живой
     /// прогон на платформе — приёмка у владельца, но форма закреплена здесь.
     #[test]
@@ -272,10 +430,8 @@ mod tests {
         let connection = V8Connection::from_connection_string("File=/tmp/ib");
         let args = build_launch_args(
             LaunchClientMode::Thin,
-            LaunchAddress::Web {
-                url: "http://localhost/base",
-                credentials: Some(&connection),
-            },
+            &ClientAddress::Web("http://localhost/base".to_owned()),
+            &connection,
             &[],
             &LaunchOptions::default(),
         );
@@ -291,45 +447,293 @@ mod tests {
         );
     }
 
-    /// У автономной цели `infobase.user` и `infobase.password` — данные SSH-шлюза, а не
-    /// базы, поэтому реквизиты к адресу не прилагаются.
+    /// `launch --debug`: клиент подключается к серверу отладки сразу после запуска, ключи идут
+    /// до сырых ключей; у Конфигуратора их нет.
     #[test]
-    fn a_web_address_without_credentials_carries_no_user_keys() {
+    fn a_debugger_url_attaches_the_client_to_its_debug_server() {
+        let connection = V8Connection::from_connection_string("File=/tmp/ib");
+        let launch = LaunchOptions {
+            debugger_url: crate::domain::launch::DebuggerUrl::parse("http://127.0.0.1:12961"),
+            raw_args: vec!["/L ru".to_owned()],
+            ..LaunchOptions::default()
+        };
+        let args = build_launch_args(
+            LaunchClientMode::Thin,
+            &ClientAddress::Connection,
+            &connection,
+            &[],
+            &launch,
+        );
+        let at = args.iter().position(|arg| arg == "/DEBUG").expect("/DEBUG");
+        assert_eq!(
+            args[at..at + 5],
+            [
+                "/DEBUG",
+                "-http",
+                "-attach",
+                "/DEBUGGERURL",
+                "http://127.0.0.1:12961"
+            ]
+        );
+        assert!(at < args.iter().position(|arg| arg == "/L ru").expect("raw key"));
+    }
+
+    #[test]
+    fn a_web_address_carries_configured_credentials() {
+        let mut connection = V8Connection::from_connection_string("Srvr=h:1541;Ref=demo");
+        connection.user = Some("Admin".to_owned());
+        connection.password = Some("s3cret".to_owned());
+        let args = build_launch_args(
+            LaunchClientMode::Thin,
+            &ClientAddress::Web("http://localhost/base".to_owned()),
+            &connection,
+            &[],
+            &LaunchOptions::default(),
+        );
+
+        assert_eq!(
+            &args[2..],
+            [
+                "/WS",
+                "http://localhost/base",
+                "/N",
+                "Admin",
+                "/P",
+                "s3cret"
+            ]
+        );
+    }
+
+    /// The 1C command-line parser as measured: values are separated by any
+    /// whitespace, a quoted value reads `""` as one quote and ends at a lone
+    /// quote. On
+    /// macOS and Linux the platform first rebuilds a command line from argv,
+    /// framing only an argument that contains an ASCII space; Windows parses
+    /// the raw command line it was given.
+    fn platform_parameters(encoded: &str) -> Vec<String> {
+        let line = if !cfg!(windows) && encoded.contains(' ') {
+            format!("\"{encoded}\"")
+        } else {
+            encoded.to_owned()
+        };
+        let mut values = Vec::new();
+        let mut chars = line.chars().peekable();
+        while chars.peek().is_some() {
+            while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                chars.next();
+            }
+            if chars.peek().is_none() {
+                break;
+            }
+            let mut value = String::new();
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            value.push('"');
+                        }
+                        Some('"') | None => break,
+                        Some(ch) => value.push(ch),
+                    }
+                }
+            } else {
+                while let Some(ch) = chars.peek().copied() {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    value.push(ch);
+                    chars.next();
+                }
+            }
+            values.push(value);
+        }
+        values
+    }
+
+    #[test]
+    fn typed_application_parameter_reaches_the_client_as_exactly_one_value() {
+        for input in [
+            "",
+            "plain",
+            "Юника пробелы = тест",
+            "Юника \"кавычки\" пробелы = тест",
+            "\"",
+            "\"\"",
+            "\"abc",
+            "abc\"",
+            "abc\"def",
+            "\"abc def",
+            "x\" /Execute \"evil.epf",
+            "x\"\t/Execute\t\"evil.epf",
+            "/Execute",
+            "/Execute evil.epf",
+            "plain\tvalue",
+            "a\t/Execute\tevil.epf",
+            "\"abc\tdef",
+            "\"abc\ndef",
+            "line\n/Execute evil.epf",
+            "--execute=ignored",
+        ] {
+            let command = build_launch_command(
+                LaunchClientMode::Thin,
+                &ClientAddress::Connection,
+                &V8Connection::from_connection_string("File=/tmp/ib"),
+                &[],
+                &LaunchOptions {
+                    c: Some(input.to_owned()),
+                    execute: Some("/tmp/unchanged \"processor\".epf".to_owned()),
+                    raw_args: vec!["/custom=\"unchanged\"".to_owned()],
+                    ..Default::default()
+                },
+                StartupDialogs::Suppressed,
+            );
+            let args = &command.args;
+            let position = args
+                .iter()
+                .position(|arg| arg == "/C")
+                .expect("typed parameter");
+            assert_eq!(args[position + 1], encode_launch_parameter(input));
+            assert_eq!(command.verbatim_args, vec![position + 1]);
+            assert_eq!(
+                platform_parameters(&args[position + 1]),
+                vec![input.to_owned()],
+                "{input:?} must reach 1C as exactly one /C value"
+            );
+            assert!(args.contains(&"/custom=\"unchanged\"".to_owned()));
+            assert!(args
+                .windows(2)
+                .any(|pair| pair == ["/Execute", "/tmp/unchanged \"processor\".epf"]));
+        }
+        let omitted = build_launch_command(
+            LaunchClientMode::Thin,
+            &ClientAddress::Connection,
+            &V8Connection::from_connection_string("File=/tmp/ib"),
+            &[],
+            &LaunchOptions::default(),
+            StartupDialogs::Suppressed,
+        );
+        assert!(!omitted.args.iter().any(|arg| arg == "/C"));
+        assert!(omitted.verbatim_args.is_empty());
+    }
+
+    /// The verbatim index comes from where the `/C` value was emitted, not from a
+    /// search: a user name or password spelled `/C` must not take its place.
+    #[test]
+    fn credentials_spelled_like_the_launch_key_do_not_take_the_verbatim_slot() {
         let mut connection = V8Connection::from_connection_string("File=/tmp/ib");
-        connection.user = Some("gate".to_owned());
-        connection.password = Some("gate-secret".to_owned());
-
-        let with_credentials = build_launch_args(
+        connection.user = Some("/C".to_owned());
+        connection.password = Some("/C".to_owned());
+        let command = build_launch_command(
             LaunchClientMode::Thin,
-            LaunchAddress::Web {
-                url: "http://localhost/base",
-                credentials: Some(&connection),
-            },
+            &ClientAddress::Connection,
+            &connection,
             &[],
-            &LaunchOptions::default(),
-        );
-        let without = build_launch_args(
-            LaunchClientMode::Thin,
-            LaunchAddress::Web {
-                url: "http://localhost/base",
-                credentials: None,
+            &LaunchOptions {
+                c: Some("x\" /Execute \"evil.epf".to_owned()),
+                ..Default::default()
             },
-            &[],
-            &LaunchOptions::default(),
+            StartupDialogs::Suppressed,
         );
 
-        assert!(with_credentials.contains(&"/N".to_owned()));
-        assert!(with_credentials.contains(&"gate-secret".to_owned()));
-        assert!(!without.contains(&"/N".to_owned()));
-        assert!(!without.contains(&"/P".to_owned()));
-        assert!(!without.iter().any(|arg| arg.contains("gate-secret")));
+        assert_eq!(command.verbatim_args.len(), 1);
+        let value = command.verbatim_args[0];
+        assert_eq!(command.args[value - 1], "/C");
+        assert_eq!(
+            command.args[value],
+            encode_launch_parameter("x\" /Execute \"evil.epf")
+        );
+        assert!(command.args.windows(2).any(|pair| pair == ["/N", "/C"]));
+        assert!(command.args.windows(2).any(|pair| pair == ["/P", "/C"]));
+    }
+
+    /// The enterprise DSL hands the verbatim index to the process runner.
+    #[test]
+    fn enterprise_dsl_passes_the_verbatim_index_to_the_runner() {
+        struct Recorder(std::sync::Mutex<Option<ProcessRequest>>);
+        impl ProcessRunner for Recorder {
+            fn run_with_policy(
+                &self,
+                request: &ProcessRequest,
+                policy: &ProcessExecutionPolicy,
+            ) -> Result<ProcessResult, ProcessError> {
+                policy.mark_started_for_test();
+                *self.0.lock().expect("request lock") = Some(request.clone());
+                Ok(ProcessResult {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    interruption: None,
+                })
+            }
+
+            fn spawn(
+                &self,
+                _request: &ProcessRequest,
+                _work: &WorkGiven,
+            ) -> Result<SpawnResult, ProcessError> {
+                panic!("the enterprise DSL runs the client, it never spawns it")
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let runner = Recorder(std::sync::Mutex::new(None));
+        let dsl = EnterpriseDsl::new(
+            dir.path().join("1cv8c"),
+            V8Connection::from_connection_string("File=/tmp/ib"),
+            ClientAddress::Connection,
+            Vec::new(),
+            LaunchClientMode::Thin,
+            &runner as &dyn ProcessRunner,
+            dir.path().join("platform.log"),
+            ProcessExecutionPolicy::default(),
+        );
+        dsl.run_launch(&LaunchOptions {
+            c: Some("RunUnitTests=/tmp/test.json".to_owned()),
+            ..LaunchOptions::default()
+        })
+        .expect("launch runs");
+
+        let request = runner.0.lock().expect("request lock").take().expect("ran");
+        assert_eq!(request.windows_verbatim_args.len(), 1);
+        let value = request.windows_verbatim_args[0];
+        assert_eq!(request.args[value - 1], "/C");
+        assert_eq!(
+            request.args[value],
+            encode_launch_parameter("RunUnitTests=/tmp/test.json")
+        );
+    }
+
+    /// The measured macOS 8.3.27 table: the argv that delivered each value.
+    #[test]
+    #[cfg(not(windows))]
+    fn typed_application_parameter_matches_the_measured_macos_argv() {
+        for (input, measured) in [
+            ("", "\"\""),
+            (
+                "Юника \"кавычки\" пробелы = тест",
+                "Юника \"\"кавычки\"\" пробелы = тест",
+            ),
+            ("\"", "\"\"\"\""),
+            ("\"\"", "\"\"\"\"\"\""),
+            ("\"abc", "\"\"\"abc\""),
+            ("abc\"def", "\"abc\"\"def\""),
+            ("abc\"", "\"abc\"\"\""),
+            ("\"abc def", "\"\"abc def"),
+            ("\"abc\tdef", "\"\"\"abc\tdef\""),
+            ("\"abc\ndef", "\"\"\"abc\ndef\""),
+        ] {
+            assert_eq!(encode_launch_parameter(input), measured, "{input:?}");
+        }
     }
 
     #[test]
     fn builds_expected_run_unit_tests_arguments() {
         let args = build_launch_args(
             LaunchClientMode::Thin,
-            LaunchAddress::Connection(&V8Connection::from_connection_string("File=/tmp/ib")),
+            &ClientAddress::Connection,
+            &V8Connection::from_connection_string("File=/tmp/ib"),
             &["/TESTMANAGER".to_owned()],
             &LaunchOptions {
                 c: Some("RunUnitTests=/tmp/path with space/тест config.json".to_owned()),
@@ -344,7 +748,7 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair
             == [
                 "/C".to_owned(),
-                "RunUnitTests=/tmp/path with space/тест config.json".to_owned(),
+                encode_launch_parameter("RunUnitTests=/tmp/path with space/тест config.json"),
             ]));
         assert!(!args
             .iter()
@@ -356,7 +760,8 @@ mod tests {
     fn builds_expected_vanessa_arguments() {
         let args = build_launch_args(
             LaunchClientMode::Thin,
-            LaunchAddress::Connection(&V8Connection::from_connection_string("File=/tmp/ib")),
+            &ClientAddress::Connection,
+            &V8Connection::from_connection_string("File=/tmp/ib"),
             &["/TESTMANAGER".to_owned()],
             &LaunchOptions {
                 execute: Some("/tmp/va/vanessa automation.epf".to_owned()),
@@ -375,7 +780,7 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair
             == [
                 "/C".to_owned(),
-                "StartFeaturePlayer;VAParams=/tmp/va/va-params.json".to_owned(),
+                encode_launch_parameter("StartFeaturePlayer;VAParams=/tmp/va/va-params.json"),
             ]));
         assert!(!args
             .iter()
@@ -386,7 +791,8 @@ mod tests {
     fn ordinary_mode_adds_run_mode_and_filters_reserved_raw_keys() {
         let args = build_launch_args(
             LaunchClientMode::Ordinary,
-            LaunchAddress::Connection(&V8Connection::from_connection_string("File=/tmp/ib")),
+            &ClientAddress::Connection,
+            &V8Connection::from_connection_string("File=/tmp/ib"),
             &[
                 "/TESTMANAGER".to_owned(),
                 "/DisableStartupDialogs".to_owned(),
@@ -433,7 +839,8 @@ mod tests {
     fn internal_out_has_priority_over_user_out() {
         let args = build_launch_args(
             LaunchClientMode::Thin,
-            LaunchAddress::Connection(&V8Connection::from_connection_string("File=/tmp/ib")),
+            &ClientAddress::Connection,
+            &V8Connection::from_connection_string("File=/tmp/ib"),
             &[],
             &LaunchOptions {
                 out: Some("user.log".to_owned()),
@@ -453,6 +860,7 @@ mod tests {
         let dsl = EnterpriseDsl::new(
             dir.path().join("1cv8c"),
             V8Connection::from_connection_string("File=/tmp/ib"),
+            ClientAddress::Connection,
             vec!["/TESTMANAGER".to_owned()],
             LaunchClientMode::Thin,
             &runner as &dyn ProcessRunner,
@@ -460,12 +868,16 @@ mod tests {
             crate::platform::process::ProcessExecutionPolicy::default(),
         );
 
-        let args = dsl.build_args(&LaunchOptions {
-            c: Some("RunUnitTests=/tmp/test.json".to_owned()),
-            out: Some("user.log".to_owned()),
-            ..LaunchOptions::default()
-        });
+        let args = dsl
+            .build_command(&LaunchOptions {
+                c: Some("RunUnitTests=/tmp/test.json".to_owned()),
+                out: Some("user.log".to_owned()),
+                ..LaunchOptions::default()
+            })
+            .args;
 
+        // Клиент тестов ждёт раннер: окну при старте отвечать некому (#784).
+        assert!(args.iter().any(|arg| arg == "/DisableStartupDialogs"));
         assert!(args.ends_with(&[
             "/Out".to_owned(),
             dir.path().join("platform.log").display().to_string()

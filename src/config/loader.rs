@@ -2,17 +2,18 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::config::model::{
-    is_infobase_name, AppConfig, InfobaseConfig, InfobaseSelector, DEFAULT_INFOBASE_NAME,
-    INFOBASE_NAME_PATTERN,
+    is_infobase_name, AppConfig, EdtCliConfig, InfobaseConfig, InfobaseSelector,
+    DEFAULT_INFOBASE_NAME, INFOBASE_NAME_PATTERN,
 };
 use crate::config::schema::{
     validate_local_overlay_schema_boundary, validate_main_config_schema_boundary,
 };
 use crate::config::validate::{
-    validate, validate_infobase_export, validate_planned, validate_prepared_test,
-    validate_read_only, validate_tools_download_bootstrap, ConfigValidationError,
+    validate, validate_infobase_export, validate_launch, validate_planned, validate_prepared_test,
+    validate_read_only, validate_tools_download_bootstrap, validate_vanessa_download,
+    validate_without_infobase, ConfigValidationError,
 };
-use crate::support::path::normalize_windows_verbatim_path;
+use crate::support::path::{normalize_windows_verbatim_path, resolve_from};
 
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "v8project.yaml";
 pub const LOCAL_CONFIG_FILE_NAME: &str = "v8project.local.yaml";
@@ -45,6 +46,21 @@ pub enum ConfigLoadError {
 
     #[error("config contains unsupported key or value: {0}")]
     UnsupportedShape(String),
+
+    /// Стенд выбранной базы в общем `localPath` принадлежит другому проекту: рабочая команда
+    /// его не берёт и отказывает `workspace_busy`, а не советует поднять стенд.
+    #[error("{0}")]
+    StandOfAnotherProject(crate::platform::service_record::StandOfAnotherProject),
+}
+
+impl ConfigLoadError {
+    /// Шаг, которым вызывающий выходит из отказа, когда он есть.
+    pub fn next(&self) -> Option<crate::domain::next_step::NextStep> {
+        match self {
+            Self::ValidationError(error) => error.next(),
+            _ => None,
+        }
+    }
 }
 
 /// A loaded configuration and what the loader wants the user to hear about it.
@@ -84,6 +100,24 @@ pub fn load_config_for_preview(
     )
 }
 
+pub(crate) fn load_config_for_snapshot_pull(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+    platform_from_sources: bool,
+    merge_baseline: bool,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::SnapshotPull {
+            platform_from_sources,
+            merge_baseline,
+        },
+    )
+}
+
 pub fn load_config_for_tools_download(
     config_path: Option<&str>,
     workdir_override: Option<&str>,
@@ -97,26 +131,16 @@ pub fn load_config_for_tools_download(
     )
 }
 
-/// Check a proposed local overlay with the same merge and admission rules as `tools download`.
-pub(crate) fn load_tools_download_text(
-    config_path: &Path,
-    project: &str,
-    local_overlay: &str,
+pub fn load_config_for_vanessa_download(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
     selector: &InfobaseSelector,
 ) -> Result<LoadedConfig, ConfigLoadError> {
-    build_config(
+    load_config_with_mode(
         config_path,
-        serde_yaml::from_str(project)?,
-        || {
-            Ok(Some(if local_overlay.trim().is_empty() {
-                serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
-            } else {
-                serde_yaml::from_str(local_overlay)?
-            }))
-        },
-        None,
+        workdir_override,
         selector,
-        ConfigValidationMode::ToolsDownload,
+        ConfigValidationMode::VanessaDownload,
     )
 }
 
@@ -137,12 +161,169 @@ pub fn load_config_for_infobase_export(
     config_path: Option<&str>,
     workdir_override: Option<&str>,
     selector: &InfobaseSelector,
+    operation: crate::domain::capability::Operation,
 ) -> Result<LoadedConfig, ConfigLoadError> {
     load_config_with_mode(
         config_path,
         workdir_override,
         selector,
-        ConfigValidationMode::InfobaseExport,
+        ConfigValidationMode::InfobaseExport(operation),
+    )
+}
+
+/// Команда над исходниками, которой база проекта не нужна (`make`, `convert`): база не
+/// выбирается и не проверяется — пакет собирается и разбирается во временной базе раннера.
+/// Из `providers.*` читается только ключ `operation`. Превью рабочего каталога не создаёт.
+pub fn load_config_without_infobase(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    operation: crate::domain::capability::Operation,
+    preview: bool,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        &InfobaseSelector::Default,
+        ConfigValidationMode::WithoutInfobase { operation, preview },
+    )
+}
+
+/// Загрузка для команд `dbms`: нужна только объявленная база.
+pub fn load_config_for_managed_dbms(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::ManagedDbms,
+    )
+}
+
+/// Загрузка для команд `cluster`: нужна только объявленная база.
+pub fn load_config_for_managed_cluster(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::ManagedCluster,
+    )
+}
+
+/// Загрузка для команд `web` без проверки наборов исходников.
+pub fn load_config_for_managed_web(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::ManagedWeb,
+    )
+}
+
+/// Публикация проверяет базу и настройки веб-сервера без проверки исходников.
+pub fn load_config_for_publish(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::Publish,
+    )
+}
+
+/// Загрузка для команд `standalone`: нужна только объявленная база.
+pub fn load_config_for_managed_standalone(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::ManagedStandalone,
+    )
+}
+
+/// Загрузка для `infobase create`: база сервера, которого поднимает раннер, создаётся как файловая.
+pub fn load_config_for_infobase_create(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+    preview: bool,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::InfobaseCreate { preview },
+    )
+}
+
+/// Загрузка для `status` и `platforms`: работают и без поднятого сервера.
+pub fn load_config_for_inspection(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+    preview: bool,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::Inspecting { preview },
+    )
+}
+
+pub fn load_config_for_launch(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::Launch,
+    )
+}
+
+pub fn load_config_for_infobase_runtime(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        selector,
+        ConfigValidationMode::InfobaseRuntime,
+    )
+}
+
+/// Ending a prepared lease needs workspace paths, even when the infobase was removed.
+pub fn load_config_for_debug_lease_stop(
+    config_path: Option<&str>,
+    workdir_override: Option<&str>,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    load_config_with_mode(
+        config_path,
+        workdir_override,
+        &InfobaseSelector::Default,
+        ConfigValidationMode::DebugLeaseStop,
     )
 }
 
@@ -177,12 +358,36 @@ pub fn load_planned_config(
 }
 
 enum ConfigValidationMode {
+    ManagedDbms,
+    ManagedStandalone,
+    ManagedCluster,
+    ManagedWeb,
+    Publish,
+    InfobaseCreate {
+        preview: bool,
+    },
+    Inspecting {
+        preview: bool,
+    },
     Full,
     Preview,
+    SnapshotPull {
+        platform_from_sources: bool,
+        merge_baseline: bool,
+    },
     Planned,
-    InfobaseExport,
+    InfobaseExport(crate::domain::capability::Operation),
     PreparedTest,
     ToolsDownload,
+    VanessaDownload,
+    Launch,
+    InfobaseRuntime,
+    DebugLeaseStop,
+    /// `make` и `convert`: базу проекта не выбирают (`select_no_infobase`).
+    WithoutInfobase {
+        operation: crate::domain::capability::Operation,
+        preview: bool,
+    },
 }
 
 fn load_config_with_mode(
@@ -232,11 +437,18 @@ fn build_config(
 ) -> Result<LoadedConfig, ConfigLoadError> {
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
     reject_legacy_config_keys(&root)?;
-    reject_infobases_in_project_file(&root)?;
+    reject_local_keys_in_project_file(&root)?;
     let mut warnings = Vec::new();
     reject_mixed_provider_keys(&root, ConfigFile::Project(path))?;
+    // `make` и `convert` базу проекта не выбирают: о синониме её секции им говорить нечего.
+    let reads_the_base = !matches!(
+        validation_mode,
+        ConfigValidationMode::WithoutInfobase { .. } | ConfigValidationMode::DebugLeaseStop
+    );
     warnings.extend(fold_push_synonym(&mut root, ConfigFile::Project(path))?);
-    warnings.extend(fold_infobase_synonym(&mut root, ConfigFile::Project(path))?);
+    warnings.extend(
+        fold_infobase_synonym(&mut root, ConfigFile::Project(path))?.filter(|_| reads_the_base),
+    );
 
     // Переопределение провайдера попадает в квитанцию вместе с именем файла, который
     // его поставил: отличать проектный выбор от машинно-локального эксперимента нужно
@@ -250,7 +462,9 @@ fn build_config(
             .map_err(|error| ConfigLoadError::LocalOverlayUnsupportedShape(error.to_string()))?;
         reject_mixed_provider_keys(&overlay, ConfigFile::Local)?;
         warnings.extend(fold_push_synonym(&mut overlay, ConfigFile::Local)?);
-        warnings.extend(fold_infobase_synonym(&mut overlay, ConfigFile::Local)?);
+        warnings.extend(
+            fold_infobase_synonym(&mut overlay, ConfigFile::Local)?.filter(|_| reads_the_base),
+        );
         provider_origins.extend(provider_override_keys(&overlay, LOCAL_CONFIG_FILE_NAME));
         merge_yaml_values(&mut root, overlay);
     }
@@ -261,53 +475,117 @@ fn build_config(
     // отвергли выше, до границы.
     validate_main_config_schema_boundary(root.clone())
         .map_err(|error| ConfigLoadError::UnsupportedShape(error.to_string()))?;
-    select_infobase(&mut root, selector)?;
+    let has_selected_infobase = if matches!(
+        validation_mode,
+        ConfigValidationMode::WithoutInfobase { .. } | ConfigValidationMode::DebugLeaseStop
+    ) {
+        select_no_infobase(&mut root)?;
+        false
+    } else {
+        match select_infobase(&mut root, selector) {
+            Ok(()) => true,
+            Err(ConfigValidationError::OriginNotDeclared { .. })
+                if matches!(validation_mode, ConfigValidationMode::VanessaDownload) =>
+            {
+                select_no_infobase(&mut root)?;
+                false
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     default_base_path_to_config_dir(&mut root, config_dir)?;
 
     let mut config: AppConfig = serde_yaml::from_value(root)?;
+    if let ConfigValidationMode::SnapshotPull {
+        platform_from_sources,
+        merge_baseline,
+    } = validation_mode
+    {
+        crate::config::validate::admit_snapshot_pull(&config, merge_baseline)?;
+        if platform_from_sources {
+            config
+                .tools
+                .platform
+                .version
+                .get_or_insert(crate::platform::locator::PlatformVersionSetting::Sources);
+        }
+    }
     config.provider_origins = provider_origins
         .into_iter()
         .filter_map(|(key, file)| {
             crate::domain::capability::Operation::parse(&key).map(|operation| (operation, file))
         })
         .collect();
+    if let Some(name) = path.file_name() {
+        config.project_file = name.to_owned();
+    }
     normalize_config_paths(&mut config, config_dir);
 
     if let Some(wd) = workdir_override {
-        config.work_path = normalize_optional_path(Path::new(wd), config_dir);
+        config.work_path = resolve_from(config_dir, Path::new(wd));
+    }
+    // Check traversals before any writer can pass the path to Win32, which
+    // folds `..`. Keep the configured spelling for target-side overlap checks.
+    #[cfg(windows)]
+    if config
+        .work_path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        crate::support::path::nearest_existing_canonical_path(&config.work_path).map_err(
+            |error| {
+                ConfigValidationError::WorkPathInvalid(format!(
+                    "cannot resolve '{}': {error}",
+                    config.work_path.display()
+                ))
+            },
+        )?;
+    }
+    crate::config::validate::validate_local_path(&config, config_dir)?;
+    if !matches!(validation_mode, ConfigValidationMode::VanessaDownload) {
+        project_managed_standalone(&mut config, &validation_mode)?;
+        project_managed_cluster(&mut config, &validation_mode)?;
     }
 
     match validation_mode {
         ConfigValidationMode::Full => validate(&config)?,
-        ConfigValidationMode::Preview => validate_read_only(&config)?,
+        ConfigValidationMode::Preview | ConfigValidationMode::SnapshotPull { .. } => {
+            validate_read_only(&config)?
+        }
         ConfigValidationMode::Planned => validate_planned(&config)?,
-        ConfigValidationMode::InfobaseExport => validate_infobase_export(&config)?,
+        ConfigValidationMode::InfobaseExport(operation) => {
+            validate_infobase_export(&config, operation)?
+        }
         ConfigValidationMode::PreparedTest => validate_prepared_test(&config)?,
         ConfigValidationMode::ToolsDownload => validate_tools_download_bootstrap(&config)?,
+        ConfigValidationMode::VanessaDownload => {
+            validate_vanessa_download(&config, has_selected_infobase.then_some(&config.infobase))?
+        }
+        ConfigValidationMode::Launch => validate_launch(&config)?,
+        ConfigValidationMode::DebugLeaseStop => {}
+        ConfigValidationMode::InfobaseRuntime => {
+            crate::config::validate::validate_infobase_runtime(&config)?
+        }
+        ConfigValidationMode::ManagedDbms => {
+            crate::config::validate::validate_managed_dbms(&config)?
+        }
+        ConfigValidationMode::ManagedStandalone => {
+            crate::config::validate::validate_managed_standalone(&config)?
+        }
+        ConfigValidationMode::ManagedCluster => {
+            crate::config::validate::validate_managed_cluster(&config)?
+        }
+        ConfigValidationMode::ManagedWeb => crate::config::validate::validate_managed_web(&config)?,
+        ConfigValidationMode::Publish => crate::config::validate::validate_publish(&config)?,
+        ConfigValidationMode::InfobaseCreate { preview: false }
+        | ConfigValidationMode::Inspecting { preview: false } => validate(&config)?,
+        ConfigValidationMode::InfobaseCreate { preview: true }
+        | ConfigValidationMode::Inspecting { preview: true } => validate_read_only(&config)?,
+        ConfigValidationMode::WithoutInfobase { operation, preview } => {
+            validate_without_infobase(&config, operation, preview)?
+        }
     }
-    warnings.extend(direct_gate_declared_but_not_used_yet(&config));
     Ok(LoadedConfig { config, warnings })
-}
-
-/// Строка прямого шлюза рядом с секцией `standalone` принимается, но до появления
-/// исполнителя по прямому шлюзу (#205) её никто не читает: команды идут через
-/// `standalone.gate`. Молчать об этом нельзя — сайт обещает Конфигуратор по этой строке.
-///
-/// Секция `cluster` такого предупреждения не получает намеренно: её читатели —
-/// `sessions` (#212), `ras` раннера (#213) и `infobase create` в кластере (#204) — команды,
-/// которых ещё нет, и ни одна существующая команда с ней не ведёт себя иначе, чем без неё.
-/// Предупреждать на каждой команде было бы шумом о том, что и так не обещано.
-fn direct_gate_declared_but_not_used_yet(config: &AppConfig) -> Option<String> {
-    if config.infobase.standalone.is_none() || config.infobase.connection.trim().is_empty() {
-        return None;
-    }
-    let name = config
-        .infobase_name
-        .as_deref()
-        .unwrap_or(DEFAULT_INFOBASE_NAME);
-    Some(format!(
-        "infobases.{name}: the direct gate address in `connection` is declared but not used yet — commands go through standalone.gate until the Designer path arrives (#205)"
-    ))
 }
 
 fn yaml_key(key: &str) -> serde_yaml::Value {
@@ -324,10 +602,12 @@ fn root_mapping_mut(
     })
 }
 
-/// Карта баз живёт только в местном слое: к какой базе подключён каталог, знает эта
-/// машина, а не проект. Отказ называет слой до границы схемы, где ключ был бы просто
-/// неизвестным.
-fn reject_infobases_in_project_file(root: &serde_yaml::Value) -> Result<(), ConfigValidationError> {
+/// Ключи местного слоя в проектном файле. Карта баз живёт только в местном слое: к какой
+/// базе подключён каталог, знает эта машина, а не проект. Отказ называет слой до границы
+/// схемы, где ключ был бы просто неизвестным.
+fn reject_local_keys_in_project_file(
+    root: &serde_yaml::Value,
+) -> Result<(), ConfigValidationError> {
     let Some(mapping) = root.as_mapping() else {
         return Err(ConfigValidationError::InvalidYamlRoot(
             "expected a YAML mapping at the document root".to_owned(),
@@ -335,6 +615,16 @@ fn reject_infobases_in_project_file(root: &serde_yaml::Value) -> Result<(), Conf
     };
     if mapping_contains_key(mapping, "infobases") {
         return Err(ConfigValidationError::InfobasesBelongToTheLocalLayer);
+    }
+    if mapping_contains_key(mapping, "working-copy") {
+        return Err(ConfigValidationError::WorkingCopyBelongsToTheLocalLayer);
+    }
+    if mapping
+        .get(yaml_key("infobase"))
+        .and_then(serde_yaml::Value::as_mapping)
+        .is_some_and(|infobase| mapping_contains_key(infobase, "debug"))
+    {
+        return Err(ConfigValidationError::InfobaseDebugBelongsToTheLocalLayer);
     }
     Ok(())
 }
@@ -359,6 +649,69 @@ impl ConfigFile<'_> {
     }
 }
 
+/// Прежнее имя секции `push:`, которое загрузчик сворачивает: `(прежнее, нынешнее)`.
+const PUSH_SECTION_SYNONYM: (&str, &str) = ("build", "push");
+/// Прежнее имя карты баз, которое загрузчик сворачивает: `(прежнее, нынешнее)`.
+pub(crate) const INFOBASE_SECTION_SYNONYM: (&str, &str) = ("infobase", "infobases");
+/// Корневые синонимы, которые сворачивает загрузчик, а не `serde`: модель их не видит,
+/// поэтому схема сверяется с этим списком
+/// (`INV.CONFIG.A-KEY-SYNONYM-IS-MARKED-DEPRECATED-IN-THE-SCHEMA`).
+#[cfg(test)]
+pub(crate) const ROOT_SECTION_SYNONYMS: [(&str, &str); 2] =
+    [PUSH_SECTION_SYNONYM, INFOBASE_SECTION_SYNONYM];
+
+/// Секция `infobases.origin`, какой её соберёт загрузчик из двух слоёв, и предупреждение о
+/// синониме `infobase:` проектного файла.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LayeredOrigin {
+    /// Слитая секция; `None`, если `origin` не объявлен ни в одном слое.
+    pub section: Option<serde_yaml::Mapping>,
+    pub project_synonym_warning: Option<String>,
+    /// Имена полей, кроме адреса, которые задаёт секция `infobase:` проектного файла:
+    /// загрузчик подмешивает их в `origin`, какой бы адрес ни объявил местный слой.
+    pub project_fields_besides_address: Vec<String>,
+}
+
+/// `origin` двух слоёв тем же путём, что в [`build_config`]: карта `infobases` в проектном
+/// файле — отказ, прежний ключ `infobase:` свёрнут в каждом файле отдельно, местный слой
+/// наложен на проектный по полям. Схема и пути не проверяются: читателю — `init` — нужна
+/// только секция, а проектный файл он не трогает.
+pub(crate) fn layered_origin(
+    project_path: &Path,
+    project: &serde_yaml::Value,
+    local: &serde_yaml::Value,
+) -> Result<LayeredOrigin, ConfigValidationError> {
+    reject_local_keys_in_project_file(project)?;
+    let mut merged = project.clone();
+    let project_synonym_warning =
+        fold_infobase_synonym(&mut merged, ConfigFile::Project(project_path))?;
+    let project_fields_besides_address = origin_section(&merged)
+        .map(|section| {
+            section
+                .keys()
+                .filter_map(serde_yaml::Value::as_str)
+                .filter(|field| *field != "connection")
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut local = local.clone();
+    fold_infobase_synonym(&mut local, ConfigFile::Local)?;
+    merge_yaml_values(&mut merged, local);
+    Ok(LayeredOrigin {
+        section: origin_section(&merged).cloned(),
+        project_synonym_warning,
+        project_fields_besides_address,
+    })
+}
+
+fn origin_section(document: &serde_yaml::Value) -> Option<&serde_yaml::Mapping> {
+    document
+        .get("infobases")
+        .and_then(|infobases| infobases.get(DEFAULT_INFOBASE_NAME))
+        .and_then(serde_yaml::Value::as_mapping)
+}
+
 /// Прежний ключ `infobase:` один цикл выпуска читается как `infobases.origin` — в
 /// каждом файле отдельно, чтобы проектный файл с прежним ключом и местный слой с
 /// новым сливались по полям, как сливались до переименования. Оба ключа в одном
@@ -369,18 +722,19 @@ fn fold_infobase_synonym(
     root: &mut serde_yaml::Value,
     file: ConfigFile<'_>,
 ) -> Result<Option<String>, ConfigValidationError> {
+    let (old, new) = INFOBASE_SECTION_SYNONYM;
     let mapping = root_mapping_mut(root)?;
-    let has_old = mapping.contains_key(yaml_key("infobase"));
-    let has_new = mapping.contains_key(yaml_key("infobases"));
+    let has_old = mapping.contains_key(yaml_key(old));
+    let has_new = mapping.contains_key(yaml_key(new));
     if has_old && has_new {
         return Err(ConfigValidationError::InfobaseKeysMixed { file: file.name() });
     }
-    let Some(section) = mapping.remove(yaml_key("infobase")) else {
+    let Some(section) = mapping.remove(yaml_key(old)) else {
         return Ok(None);
     };
     let mut origin = serde_yaml::Mapping::new();
     origin.insert(yaml_key(DEFAULT_INFOBASE_NAME), section);
-    mapping.insert(yaml_key("infobases"), serde_yaml::Value::Mapping(origin));
+    mapping.insert(yaml_key(new), serde_yaml::Value::Mapping(origin));
     let name = file.name();
     let warning = match file {
         ConfigFile::Local => format!(
@@ -432,24 +786,24 @@ fn fold_push_synonym(
     root: &mut serde_yaml::Value,
     file: ConfigFile<'_>,
 ) -> Result<Option<String>, ConfigValidationError> {
+    let (old, new) = PUSH_SECTION_SYNONYM;
     let mapping = root_mapping_mut(root)?;
-    let has_old = mapping.contains_key(yaml_key("build"));
-    let has_new = mapping.contains_key(yaml_key("push"));
+    let has_old = mapping.contains_key(yaml_key(old));
+    let has_new = mapping.contains_key(yaml_key(new));
     if has_old && has_new {
         return Err(ConfigValidationError::PushSectionKeysMixed { file: file.name() });
     }
-    let Some(section) = mapping.remove(yaml_key("build")) else {
+    let Some(section) = mapping.remove(yaml_key(old)) else {
         return Ok(None);
     };
-    mapping.insert(yaml_key("push"), section);
+    mapping.insert(yaml_key(new), section);
     let name = file.name();
     Ok(Some(format!(
         "`build:` in {name} is a one-cycle synonym for `push:`; rename the key"
     )))
 }
 
-/// Выбирает базу запуска и кладёт её в документ как `infobase` и `infobaseName`, чтобы
-/// `AppConfig` собрался без сентинела: конфига без выбранной базы не бывает.
+/// Выбирает базу запуска и кладёт её в документ как `infobase` и `infobaseName`.
 fn select_infobase(
     root: &mut serde_yaml::Value,
     selector: &InfobaseSelector,
@@ -501,8 +855,13 @@ fn select_infobase(
                 }
             },
             InfobaseSelector::Connection(connection) => {
-                if connection_string_carries_credentials(connection) {
-                    return Err(ConfigValidationError::AdHocConnectionCarriesCredentials);
+                // Что строка не несёт, решает `secrets.rs` — тот же перечень, по которому
+                // вывод маскирует: второй список здесь разошёлся бы с маскированием, и
+                // строка с ключом, которого он не знает, прошла бы в базу (#380).
+                if let Some(found) = crate::platform::secrets::connection_masked_key(connection) {
+                    return Err(ConfigValidationError::AdHocConnectionCarriesCredentials {
+                        found: found.to_string(),
+                    });
                 }
                 let mut section = serde_yaml::Mapping::new();
                 section.insert(
@@ -521,23 +880,675 @@ fn select_infobase(
     Ok(())
 }
 
-/// Реквизиты в строке соединения: `Usr=`/`Pwd=` в объявленной форме, `/N`/`/P` в сырой —
-/// и слитно с значением (`/NAdmin /Psecret`), как платформа их принимает. База, названная
-/// строкой, учётных данных не несёт — они принадлежат объявленной секции.
-fn connection_string_carries_credentials(connection: &str) -> bool {
-    let trimmed = connection.trim();
-    if trimmed.starts_with('/') || trimmed.starts_with('-') {
-        return trimmed.split_whitespace().any(|token| {
-            token
-                .get(..2)
-                .is_some_and(|key| key.eq_ignore_ascii_case("/n") || key.eq_ignore_ascii_case("/p"))
-        });
+/// Оставляет в `AppConfig` пустую секцию без адреса и имени для сценариев, которые
+/// обходятся без выбранной базы проекта, например `make` или загрузки Vanessa без `origin`.
+fn select_no_infobase(root: &mut serde_yaml::Value) -> Result<(), ConfigValidationError> {
+    let mapping = root_mapping_mut(root)?;
+    mapping.insert(
+        yaml_key("infobase"),
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+    );
+    mapping.insert(yaml_key("infobaseName"), serde_yaml::Value::Null);
+    Ok(())
+}
+
+/// Базы, которые объявляет проект в каталоге `project_dir`: карта `infobases` его местного
+/// слоя и прежний ключ `infobase:` в обоих файлах, с путями от этого каталога. Проектный
+/// файл называет `project_file` — имя файла, которым загружен конфиг команды (`--config` /
+/// `V8TR_CONFIG`, по умолчанию `v8project.yaml`); имя с каталогом — ошибка.
+///
+/// Так владельца базы спрашивают, держит ли он её ещё. Местный слой проходит ту же границу,
+/// что у загрузки проекта, а от проектного файла берётся только прежний ключ: остальное
+/// проекта к объявлению баз не относится. Нет ни одного из файлов — пустая карта; файл,
+/// который не прочитать или не разобрать, — ошибка. Подтвердить отсутствие объявления
+/// можно только у неизменившейся пары файлов с прямым маршрутом к каталогу проекта.
+pub fn load_declared_infobases(
+    project_dir: &Path,
+    project_file: &std::ffi::OsStr,
+) -> Result<std::collections::BTreeMap<String, InfobaseConfig>, ConfigLoadError> {
+    // Местный слой читается отдельно: проектным файлом он не бывает.
+    if project_file == std::ffi::OsStr::new(LOCAL_CONFIG_FILE_NAME) {
+        return Err(ConfigLoadError::ReadError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the project file of the ownership check names the local layer",
+        )));
     }
-    crate::platform::connection::declared_parameters(trimmed).is_some_and(|parameters| {
-        parameters
+    let project_dir = std::path::absolute(project_dir)?;
+    let route = CapturedConfigRoute::capture(&project_dir)?;
+    let mut declared = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    let project_path = project_dir.join(project_file);
+    let mut project_file = CapturedYamlFile::capture(&route, project_file)?;
+    #[cfg(test)]
+    run_declared_read_hook(DeclaredReadPoint::ProjectCaptured);
+    let mut local_file = CapturedYamlFile::capture(&route, LOCAL_CONFIG_FILE_NAME.as_ref())?;
+    #[cfg(test)]
+    run_declared_read_hook(DeclaredReadPoint::LocalCaptured);
+    if let Some(mut project) = project_file.parse()? {
+        // Карта `infobases:` в проектном файле владельца даёт ошибку: такой проект не
+        // загрузился бы и сам, и проверка владельца считает его живым.
+        reject_local_keys_in_project_file(&project)?;
+        fold_infobase_synonym(&mut project, ConfigFile::Project(&project_path))?;
+        if let Some(infobases) = root_mapping_mut(&mut project)?.remove(yaml_key("infobases")) {
+            root_mapping_mut(&mut declared)?.insert(yaml_key("infobases"), infobases);
+        }
+    }
+    if let Some(mut overlay) = local_file.parse()? {
+        reject_local_overlay_keys(&overlay)?;
+        validate_local_overlay_schema_boundary(overlay.clone())
+            .map_err(|error| ConfigLoadError::LocalOverlayUnsupportedShape(error.to_string()))?;
+        fold_infobase_synonym(&mut overlay, ConfigFile::Local)?;
+        if let Some(infobases) = root_mapping_mut(&mut overlay)?.remove(yaml_key("infobases")) {
+            let mut layer = serde_yaml::Mapping::new();
+            layer.insert(yaml_key("infobases"), infobases);
+            merge_yaml_values(&mut declared, serde_yaml::Value::Mapping(layer));
+        }
+    }
+    let mut infobases: std::collections::BTreeMap<String, InfobaseConfig> =
+        match root_mapping_mut(&mut declared)?.remove(yaml_key("infobases")) {
+            Some(value) if !value.is_null() => serde_yaml::from_value(value)?,
+            _ => std::collections::BTreeMap::new(),
+        };
+    for infobase in infobases.values_mut() {
+        normalize_infobase_paths(infobase, &project_dir);
+    }
+    #[cfg(test)]
+    run_declared_read_hook(DeclaredReadPoint::BeforeRecheck);
+    project_file.recheck()?;
+    #[cfg(test)]
+    run_declared_read_hook(DeclaredReadPoint::AfterProjectRecheck);
+    local_file.recheck()?;
+    // Keep the shared notification check last, including for writes to the
+    // project file after its individual recheck.
+    route.recheck()?;
+    Ok(infobases)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum DeclaredReadPoint {
+    ProjectCaptured,
+    LocalCaptured,
+    BeforeRecheck,
+    AfterProjectRecheck,
+}
+
+#[cfg(test)]
+type DeclaredReadHook = Box<dyn FnMut(DeclaredReadPoint)>;
+
+#[cfg(test)]
+thread_local! {
+    static DECLARED_READ_HOOK: std::cell::RefCell<Option<DeclaredReadHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn with_declared_read_hook<R>(
+    hook: impl FnMut(DeclaredReadPoint) + 'static,
+    read: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<DeclaredReadHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECLARED_READ_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(DECLARED_READ_HOOK.with(|slot| slot.replace(Some(Box::new(hook)))));
+    read()
+}
+
+#[cfg(test)]
+fn run_declared_read_hook(point: DeclaredReadPoint) {
+    DECLARED_READ_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(point);
+        }
+    });
+}
+
+struct CapturedYamlFile<'a> {
+    route: &'a CapturedConfigRoute,
+    name: &'a std::ffi::OsStr,
+    content: Option<CapturedYamlContent>,
+}
+
+struct CapturedYamlContent {
+    file: std::fs::File,
+    text: String,
+    stamp: ConfigObjectStamp,
+}
+
+#[derive(PartialEq, Eq)]
+struct ConfigObjectStamp {
+    identity: crate::support::path::FilesystemObjectIdentity,
+    changed: crate::support::path::FileChangeTime,
+}
+
+impl ConfigObjectStamp {
+    fn read(file: &std::fs::File) -> std::io::Result<Self> {
+        Ok(Self {
+            identity: crate::support::path::open_file_identity(file)?,
+            changed: crate::support::path::open_file_change_time(file)?,
+        })
+    }
+}
+
+struct CapturedConfigDirectory {
+    path: PathBuf,
+    file: std::fs::File,
+    stamp: ConfigObjectStamp,
+}
+
+/// Ownership reads one pair through its held project directory. Route identity
+/// and self-move witnesses reject an ancestor replaced and restored during the
+/// read; its namespace witness also protects captured missing files. On Linux
+/// the same queue records modifications to the held YAML inodes.
+struct CapturedConfigRoute {
+    // Field order keeps the route bound until its notification handle is closed.
+    #[cfg(windows)]
+    changes: ConfigDirectoryChanges,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    route_changes: ConfigRouteChanges,
+    directories: Vec<CapturedConfigDirectory>,
+}
+
+impl CapturedConfigRoute {
+    fn capture(project: &Path) -> Result<Self, ConfigLoadError> {
+        if project
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(changed_declared_config());
+        }
+        let mut route = Vec::new();
+        for path in project.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let file = open_config_entry(path, true)?;
+            let stamp = ConfigObjectStamp::read(&file)?;
+            route.push(CapturedConfigDirectory {
+                path: path.to_path_buf(),
+                file,
+                stamp,
+            });
+        }
+        Ok(Self {
+            #[cfg(windows)]
+            changes: ConfigDirectoryChanges::capture(project)?,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            route_changes: ConfigRouteChanges::capture(&route)?,
+            directories: route,
+        })
+    }
+
+    fn recheck(&self) -> Result<(), ConfigLoadError> {
+        for directory in &self.directories {
+            let named = open_config_entry(&directory.path, true)?;
+            if crate::support::path::open_file_identity(&directory.file)?
+                != directory.stamp.identity
+                || crate::support::path::open_file_identity(&named)? != directory.stamp.identity
+            {
+                return Err(changed_declared_config());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let project = self.project();
+            if ConfigObjectStamp::read(&project.file)? != project.stamp {
+                return Err(changed_declared_config());
+            }
+        }
+        #[cfg(windows)]
+        self.changes.recheck()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.route_changes.recheck()?;
+        Ok(())
+    }
+
+    fn project(&self) -> &CapturedConfigDirectory {
+        self.directories
+            .last()
+            .expect("an absolute project path has a root")
+    }
+
+    fn open_yaml(&self, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
+        // The file is opened inside the held project directory: a name with any other
+        // component (`..`, a separator) would leave the captured route, and
+        // `O_NOFOLLOW` guards only the last component.
+        if Path::new(name).file_name() != Some(name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the project file of the ownership check is not a plain file name",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            // SAFETY: the project keeps its directory fd alive for the call, and the
+            // name is a NUL-terminated C string that `openat` only reads.
+            let fd = unsafe {
+                libc::openat(
+                    self.project().file.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                )
+            };
+            if fd == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: openat just returned this owned fd; this is its only owner.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "project ownership configuration is not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            open_config_entry(&self.project().path.join(name), false)
+        }
+    }
+}
+
+/// One synchronous native queue records changes to the objects held for this read.
+/// The route drops it before closing the directory descriptors it watches.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ConfigRouteChanges {
+    queue: std::fs::File,
+    #[cfg(target_os = "macos")]
+    changed: std::cell::Cell<bool>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ConfigRouteChanges {
+    fn capture(directories: &[CapturedConfigDirectory]) -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // The absolute namespace root cannot move. Its identity and a root
+        // project's namespace stamp remain checked by CapturedConfigRoute.
+        let movable_directories = directories
             .iter()
-            .any(|(key, _)| key == "usr" || key == "pwd")
-    })
+            .filter(|entry| entry.path.parent().is_some());
+        for directory in movable_directories.clone() {
+            let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+            // SAFETY: the route retains this live directory fd; fstatfs writes
+            // only into the correctly sized, aligned statfs buffer.
+            if unsafe { libc::fstatfs(directory.file.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fstatfs succeeded and the remaining buffer was zeroed.
+            if !Self::filesystem_supported(unsafe { &filesystem.assume_init() }) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "project ownership cannot confirm route changes on this volume",
+                ));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        // SAFETY: inotify_init1 takes flags and returns a new owned descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        #[cfg(target_os = "macos")]
+        // SAFETY: kqueue has no arguments and returns a new owned descriptor.
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: this is the only owner of the new valid descriptor. File
+        // closes the queue on every registration failure and on normal drop.
+        let queue = unsafe { std::fs::File::from_raw_fd(fd) };
+        #[cfg(target_os = "macos")]
+        // SAFETY: fd is owned by queue and FD_CLOEXEC is a valid F_SETFD value.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let changes = Self {
+            queue,
+            #[cfg(target_os = "macos")]
+            changed: std::cell::Cell::new(false),
+        };
+        for directory in movable_directories {
+            #[cfg(target_os = "linux")]
+            changes.watch_inode(
+                &directory.file,
+                libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_ONLYDIR,
+            )?;
+            #[cfg(target_os = "macos")]
+            {
+                let change = libc::kevent {
+                    ident: directory.file.as_raw_fd() as libc::uintptr_t,
+                    filter: libc::EVFILT_VNODE,
+                    flags: libc::EV_ADD | libc::EV_ENABLE,
+                    fflags: libc::NOTE_RENAME | libc::NOTE_DELETE | libc::NOTE_REVOKE,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                let immediate = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: one initialized change names a retained live fd. With
+                // no event output this registers without consuming route events;
+                // registration failures are returned as -1, not hidden EV_ERRORs.
+                if unsafe { libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, &immediate) } < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watch_inode(&self, file: &std::fs::File, mask: u32) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        // The kernel fd link binds the watch to the object already opened,
+        // including modifications through other hardlinks or existing fds.
+        let path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        // SAFETY: both descriptors and the NUL-terminated fd link stay live
+        // throughout the call.
+        let watch = unsafe { libc::inotify_add_watch(self.queue.as_raw_fd(), path.as_ptr(), mask) };
+        if watch < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn filesystem_supported(filesystem: &libc::statfs) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // Linux UAPI include/uapi/linux/magic.h: native local filesystems
+            // with inode self-move events. Unknown and remote types stay unreadable.
+            matches!(
+                filesystem.f_type as u64,
+                0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x8584_58f6
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let name = filesystem.f_fstypename.map(|byte| byte as u8);
+            filesystem.f_flags & libc::MNT_LOCAL as u32 != 0
+                && std::ffi::CStr::from_bytes_until_nul(&name)
+                    .is_ok_and(|name| name.to_bytes() == b"apfs" || name.to_bytes() == b"hfs")
+        }
+    }
+
+    fn recheck(&self) -> Result<(), ConfigLoadError> {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = libc::pollfd {
+                fd: self.queue.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: state is one live pollfd and a zero timeout never blocks.
+            // Poll does not drain the queue: any queued notification (including
+            // modification, overflow or a lost watch) permanently invalidates this read.
+            match unsafe { libc::poll(&mut state, 1, 0) } {
+                0 => Ok(()),
+                -1 => Err(std::io::Error::last_os_error().into()),
+                _ => Err(changed_declared_config()),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.changed.get() {
+                return Err(changed_declared_config());
+            }
+            let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+            let immediate = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: event is one correctly aligned writable kevent slot; the
+            // queue is owned here and the zero timeout makes this a bounded poll.
+            let count = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    &immediate,
+                )
+            };
+            if count == 0 {
+                Ok(())
+            } else {
+                // kevent may consume a notification. Once observed, this read
+                // must stay invalid on every later check of the same route.
+                self.changed.set(true);
+                if count < 0 {
+                    Err(std::io::Error::last_os_error().into())
+                } else {
+                    Err(changed_declared_config())
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ConfigDirectoryChanges(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ConfigDirectoryChanges {
+    fn capture(project: &Path) -> std::io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FindFirstChangeNotificationW, GetDriveTypeW, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME,
+        };
+        use windows_sys::Win32::System::WindowsProgramming::{
+            DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+        };
+        let path = std::fs::canonicalize(project)?;
+        let ordinary = normalize_windows_verbatim_path(&path);
+        let unc = matches!(ordinary.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..))
+        );
+        let root = ordinary.ancestors().last().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "project route has no root",
+            )
+        })?;
+        let root: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: root is an absolute directory root, terminated by a live NUL.
+        let drive = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if unc
+            || !matches!(
+                drive,
+                DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+            )
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "project ownership cannot confirm configuration changes on this volume",
+            ));
+        }
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: the NUL-terminated absolute path stays live for this call. All
+        // route handles already deny deletion, binding this watch to the held
+        // project directory. The guard owns the returned notification handle.
+        let handle = unsafe {
+            FindFirstChangeNotificationW(
+                path.as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn recheck(&self) -> Result<(), ConfigLoadError> {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: this guard retains its notification handle. A zero timeout
+        // checks the original watch; it is never reset between the two captures.
+        if unsafe { WaitForSingleObject(self.0, 0) } == WAIT_TIMEOUT {
+            Ok(())
+        } else {
+            Err(changed_declared_config())
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConfigDirectoryChanges {
+    fn drop(&mut self) {
+        // SAFETY: this guard is the only owner of a FindFirstChangeNotification
+        // handle. This API stops monitoring and releases the native resource.
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+fn config_entry_is_alias(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn open_config_entry(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
+    let reject_alias = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project ownership configuration uses an indirect filesystem route",
+        )
+    };
+    if config_entry_is_alias(&std::fs::symlink_metadata(path)?) {
+        return Err(reject_alias());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            libc::O_NONBLOCK | libc::O_NOFOLLOW | if directory { libc::O_DIRECTORY } else { 0 },
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        if directory {
+            options.access_mode(FILE_READ_ATTRIBUTES);
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        } else {
+            options.share_mode(FILE_SHARE_READ);
+        }
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if config_entry_is_alias(&metadata) {
+        return Err(reject_alias());
+    }
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project ownership configuration has an unexpected filesystem object",
+        ));
+    }
+    Ok(file)
+}
+
+impl<'a> CapturedYamlFile<'a> {
+    fn capture(
+        route: &'a CapturedConfigRoute,
+        name: &'a std::ffi::OsStr,
+    ) -> Result<Self, ConfigLoadError> {
+        use std::io::Read;
+        let mut file = match route.open_yaml(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    route,
+                    name,
+                    content: None,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // Register before sampling the file. An ordinary write can restore
+        // its bytes and mtime within the same ctime tick.
+        #[cfg(target_os = "linux")]
+        route.route_changes.watch_inode(&file, libc::IN_MODIFY)?;
+        let stamp = ConfigObjectStamp::read(&file)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        if ConfigObjectStamp::read(&file)? != stamp {
+            return Err(changed_declared_config());
+        }
+        Ok(Self {
+            route,
+            name,
+            content: Some(CapturedYamlContent { file, text, stamp }),
+        })
+    }
+
+    fn parse(&self) -> Result<Option<serde_yaml::Value>, ConfigLoadError> {
+        self.content
+            .as_ref()
+            .map(|content| parse_yaml_text(&content.text))
+            .transpose()
+    }
+
+    fn recheck(&mut self) -> Result<(), ConfigLoadError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(content) = &mut self.content else {
+            return match self.route.open_yaml(self.name) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(changed_declared_config()),
+            };
+        };
+        let named = self.route.open_yaml(self.name)?;
+        if ConfigObjectStamp::read(&named)? != content.stamp
+            || ConfigObjectStamp::read(&content.file)? != content.stamp
+        {
+            return Err(changed_declared_config());
+        }
+        content.file.seek(SeekFrom::Start(0))?;
+        let mut current = Vec::new();
+        content.file.read_to_end(&mut current)?;
+        if current != content.text.as_bytes()
+            || ConfigObjectStamp::read(&content.file)? != content.stamp
+            || ConfigObjectStamp::read(&self.route.open_yaml(self.name)?)? != content.stamp
+        {
+            return Err(changed_declared_config());
+        }
+        Ok(())
+    }
+}
+
+fn changed_declared_config() -> ConfigLoadError {
+    ConfigLoadError::ReadError(std::io::Error::other(
+        "project configuration changed while its declared infobases were read",
+    ))
 }
 
 pub fn resolve_primary_config_path(config_path: Option<&str>) -> Result<PathBuf, ConfigLoadError> {
@@ -550,7 +1561,11 @@ pub fn resolve_primary_config_path(config_path: Option<&str>) -> Result<PathBuf,
 
 fn read_yaml_file(path: &Path) -> Result<serde_yaml::Value, ConfigLoadError> {
     let content = std::fs::read_to_string(path)?;
-    Ok(serde_yaml::from_str(&content)?)
+    parse_yaml_text(&content)
+}
+
+fn parse_yaml_text(content: &str) -> Result<serde_yaml::Value, ConfigLoadError> {
+    Ok(serde_yaml::from_str(content)?)
 }
 
 /// Ключи `providers.*` документа и имя файла, из которого они пришли.
@@ -600,7 +1615,8 @@ fn reject_local_overlay_keys(root: &serde_yaml::Value) -> Result<(), ConfigLoadE
         match key {
             "source-set" => return Err(ConfigLoadError::LocalOverlayForbiddenKey("source-set")),
             "format" => return Err(ConfigLoadError::LocalOverlayForbiddenKey("format")),
-            "workPath" | "infobases" | "infobase" | "tools" | "tests" | "mcp" | "providers" => {}
+            "workPath" | "localPath" | "infobases" | "infobase" | "working-copy" | "tools"
+            | "tests" | "mcp" | "providers" => {}
             unsupported => {
                 return Err(ConfigLoadError::LocalOverlayUnsupportedKey(
                     unsupported.to_owned(),
@@ -654,53 +1670,272 @@ fn merge_yaml_values(base: &mut serde_yaml::Value, overlay: serde_yaml::Value) {
 /// Пути секции базы разрешаются относительно каталога проектного конфига — у каждой
 /// объявленной секции, не только у выбранной: местный слой пишут для этой машины.
 fn normalize_infobase_paths(infobase: &mut InfobaseConfig, config_dir: &Path) {
+    if let Some(db_path) = infobase
+        .standalone
+        .as_mut()
+        .and_then(|standalone| standalone.managed.as_mut())
+        .and_then(|managed| managed.db_path.as_mut())
+    {
+        *db_path = resolve_from(config_dir, db_path);
+    }
     infobase.connection = normalize_connection_string(&infobase.connection, config_dir);
     if let Some(crate::config::model::StandaloneExchangeConfig::Dir { dir }) = infobase
         .standalone
         .as_mut()
         .and_then(|standalone| standalone.exchange.as_mut())
     {
-        *dir = normalize_optional_path(dir, config_dir);
+        *dir = resolve_from(config_dir, dir);
     }
     if let Some(web) = infobase.web.as_mut() {
         if let Some(path) = web.dir.as_mut() {
-            *path = normalize_optional_path(path, config_dir);
+            *path = resolve_from(config_dir, path);
         }
         if let Some(path) = web.conf.as_mut() {
-            *path = normalize_optional_path(path, config_dir);
+            *path = resolve_from(config_dir, path);
         }
     }
 }
 
+/// Цель `standalone.managed` адреса в настройках не несёт: у работающего сервера его знает запись, а
+/// `infobase create` работает с файловой базой до запуска сервера. После этого шага цель выглядит
+/// обычной: выбор исполнителя и матрица её не отличают.
+fn project_managed_standalone(
+    config: &mut AppConfig,
+    validation_mode: &ConfigValidationMode,
+) -> Result<(), ConfigLoadError> {
+    use crate::config::model::{StandaloneExchangeChannel, StandaloneExchangeConfig};
+    // Память всякой базы со службой раннера, и соседей тоже: `status --all` читает их все.
+    for (name, infobase) in &mut config.infobases {
+        if infobase.declares_a_managed_server() {
+            infobase.managed_memory = Some(format!("managed:{name}"));
+        }
+    }
+    if matches!(
+        validation_mode,
+        ConfigValidationMode::ManagedStandalone
+            | ConfigValidationMode::ManagedDbms
+            | ConfigValidationMode::ManagedCluster
+            | ConfigValidationMode::ManagedWeb
+    ) {
+        return Ok(());
+    }
+    let Some(infobase_name) = config.infobase_name.clone() else {
+        return Ok(());
+    };
+    let Some(managed) = config
+        .infobase
+        .standalone
+        .as_ref()
+        .and_then(|standalone| standalone.managed.clone())
+    else {
+        return Ok(());
+    };
+    refuse_a_stand_of_another_project(config, &infobase_name, validation_mode)?;
+    let running =
+        crate::platform::service_record::running_standalone(&config.local_dir(), &infobase_name);
+    config.infobase.managed_memory = Some(format!("managed:{infobase_name}"));
+    if let ConfigValidationMode::InfobaseCreate { .. } = validation_mode {
+        if running.is_some() {
+            return Err(ConfigValidationError::ManagedServerIsRunning.into());
+        }
+        match managed.db_path {
+            Some(db_path) => {
+                config.infobase.connection = format!("File={}", db_path.display());
+                config.infobase.standalone = None;
+            }
+            // База в СУБД: цель остаётся автономной, её создаёт сценарий стенда. Адрес — заглушка
+            // для проверок формы: сервера ещё нет.
+            None => {
+                let name = managed.reference(&infobase_name);
+                config.infobase.connection = format!("Srvr=127.0.0.1;Ref={name}");
+            }
+        }
+        return Ok(());
+    }
+    if let ConfigValidationMode::Inspecting { .. } = validation_mode {
+        // `status` и `platforms` сервера не требуют: показывают память и установки.
+        if running.is_none() {
+            let name = managed.reference(&infobase_name);
+            config.infobase.connection = format!("Srvr=127.0.0.1;Ref={name}");
+            return Ok(());
+        }
+    }
+    if let Some(running) = running {
+        config.infobase.connection = running.ports.connection(&managed.reference(&infobase_name));
+        if let Some(standalone) = config.infobase.standalone.as_mut() {
+            standalone.gate = Some(running.ports.gate());
+            standalone.host_fingerprint = running.host_fingerprint;
+            standalone.exchange = Some(StandaloneExchangeConfig::Named(
+                StandaloneExchangeChannel::Sftp,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Цель `cluster.managed` адреса в настройках не несёт: у работающего кластера его знают запись агента
+/// и закреплённые порты. Выведенная строка помечена: правило «у `cluster.managed` нет `connection`»
+/// касается только объявленной. Доступ к СУБД загрузчик не подставляет: он нужен одному
+/// `infobase create`, и тот берёт его сам.
+fn project_managed_cluster(
+    config: &mut AppConfig,
+    validation_mode: &ConfigValidationMode,
+) -> Result<(), ConfigLoadError> {
+    if matches!(
+        validation_mode,
+        ConfigValidationMode::ManagedStandalone
+            | ConfigValidationMode::ManagedDbms
+            | ConfigValidationMode::ManagedCluster
+            | ConfigValidationMode::ManagedWeb
+    ) {
+        return Ok(());
+    }
+    let Some(infobase_name) = config.infobase_name.clone() else {
+        return Ok(());
+    };
+    let Some(managed) = config
+        .infobase
+        .cluster
+        .as_ref()
+        .and_then(|cluster| cluster.managed.clone())
+    else {
+        return Ok(());
+    };
+    // Объявленная строка рядом с `cluster.managed` — ошибка, её назовёт проверка.
+    if !config.infobase.connection.trim().is_empty() {
+        return Ok(());
+    }
+    refuse_a_stand_of_another_project(config, &infobase_name, validation_mode)?;
+    // Память — по имени базы, а не по `Srvr=`: перенос на новый `regport` её не сбрасывает
+    // (`INV.USE-CASES.A-MANAGED-TARGET-MEMORY-FOLLOWS-ITS-NAME`).
+    config.infobase.managed_memory = Some(format!("managed:{infobase_name}"));
+    let name = managed.reference(&infobase_name);
+    let running =
+        crate::platform::service_record::running_cluster(&config.local_dir(), &infobase_name);
+    let project = |config: &mut AppConfig, connection: String| {
+        config.infobase.connection = connection;
+        config.infobase.connection_projected = true;
+    };
+    match (validation_mode, running) {
+        // `status` и `platforms` кластера не требуют: показывают память и установки.
+        (ConfigValidationMode::Inspecting { .. }, None) => {
+            project(config, format!("Srvr=127.0.0.1;Ref={name}"));
+        }
+        (ConfigValidationMode::InfobaseCreate { .. }, None) => {
+            return Err(crate::config::validate::ManagedServer::Cluster
+                .not_running()
+                .into());
+        }
+        (
+            ConfigValidationMode::InfobaseCreate { .. } | ConfigValidationMode::Inspecting { .. },
+            Some(pins),
+        ) => {
+            project(config, pins.ports.connection(&name));
+        }
+        // Рабочая команда: без кластера строки нет, и отказ называет `cluster start`.
+        (_, None) => {}
+        (_, Some(pins)) => {
+            let dbms_managed = config
+                .infobase
+                .dbms
+                .as_ref()
+                .is_some_and(|dbms| dbms.managed.is_some());
+            if dbms_managed
+                && !crate::platform::service_record::running_postgres(
+                    &config.local_dir(),
+                    &infobase_name,
+                )
+            {
+                return Err(ConfigValidationError::ManagedDbmsNotRunning.into());
+            }
+            if !pins.registered {
+                return Err(ConfigValidationError::ManagedBaseNotCreated.into());
+            }
+            project(config, pins.ports.connection(&name));
+        }
+    }
+    Ok(())
+}
+
+/// Стенд базы в общем `localPath` принадлежит другому проекту: рабочая команда и `infobase create`
+/// называют тот проект, а не считают стенд незапущенным
+/// (`INV.PLATFORM.A-SERVICE-IS-TOLD-APART-BY-ITS-IDENTITY`). `status` и `platforms` показывают
+/// память и установки и стенда не трогают.
+fn refuse_a_stand_of_another_project(
+    config: &AppConfig,
+    infobase_name: &str,
+    validation_mode: &ConfigValidationMode,
+) -> Result<(), ConfigLoadError> {
+    if matches!(validation_mode, ConfigValidationMode::Inspecting { .. }) {
+        return Ok(());
+    }
+    match crate::platform::service_record::stand_of_another_project(
+        &config.local_dir(),
+        infobase_name,
+    ) {
+        Some(refusal) => Err(ConfigLoadError::StandOfAnotherProject(refusal)),
+        None => Ok(()),
+    }
+}
+
 fn normalize_config_paths(config: &mut AppConfig, config_dir: &Path) {
-    config.base_path = normalize_optional_path(&config.base_path, config_dir);
-    config.work_path = normalize_optional_path(&config.work_path, config_dir);
+    config.base_path = resolve_from(config_dir, &config.base_path);
+    config.work_path = resolve_from(config_dir, &config.work_path);
+    config.local_path = resolve_from(config_dir, &config.local_path);
+    // Местный слой лежит рядом с проектным файлом: путь копии — от того же каталога.
+    if let Some(working_copy) = config.working_copy.as_mut() {
+        *working_copy = resolve_from(config_dir, working_copy);
+    }
     normalize_infobase_paths(&mut config.infobase, config_dir);
     for infobase in config.infobases.values_mut() {
         normalize_infobase_paths(infobase, config_dir);
     }
 
+    if let Some(path) = config.tools.apache.path.as_mut() {
+        *path = resolve_from(config_dir, path);
+    }
+    if let Some(path) = config.tools.postgres.path.as_mut() {
+        *path = resolve_from(config_dir, path);
+    }
     if let Some(path) = config.tools.va.epf_path.as_mut() {
-        *path = normalize_optional_path(path, config_dir);
+        *path = resolve_from(config_dir, path);
     }
     if let Some(path) = config.tools.platform.path.as_mut() {
-        *path = normalize_optional_path(path, config_dir);
+        *path = resolve_from(config_dir, path);
+    }
+    // Голое имя без каталога — подсказка автопоиска EDT, а не путь.
+    if let Some(path) = config
+        .tools
+        .edt_cli
+        .path
+        .as_mut()
+        .filter(|path| EdtCliConfig::names_location(path))
+    {
+        *path = resolve_from(config_dir, path);
+    }
+    // Ключ хоста и `AgentBaseDir` раннер открывает со своей стороны.
+    let agent = &mut config.tools.designer_agent;
+    for path in [agent.host_key.as_mut(), agent.base_dir.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        *path = resolve_from(config_dir, path);
     }
     if let Some(extension) = config.tools.client_mcp.extension.as_mut() {
         if let Some(source) = extension.source_mut() {
-            source.path = normalize_optional_path(&source.path, config_dir);
+            source.path = resolve_from(config_dir, &source.path);
         }
         if let Some(artifact) = extension.artifact_mut() {
-            artifact.path = normalize_optional_path(&artifact.path, config_dir);
+            artifact.path = resolve_from(config_dir, &artifact.path);
         }
     }
     let va = &mut config.tests.va;
     if let Some(path) = va.params_path.as_mut() {
-        *path = normalize_optional_path(path, config_dir);
+        *path = resolve_from(config_dir, path);
     }
     for profile in va.profiles.values_mut() {
         if let Some(path) = profile.feature_path.as_mut() {
-            *path = normalize_optional_path(path, config_dir);
+            *path = resolve_from(config_dir, path);
         }
     }
 }
@@ -732,6 +1967,19 @@ fn reject_legacy_config_keys(root: &serde_yaml::Value) -> Result<(), ConfigValid
         return Err(ConfigValidationError::ExecutionTimeoutKeyRemoved);
     }
 
+    // Порога больше нет, и синонимом `build:` ключ не проходит: отказ идёт раньше
+    // свёртки синонима, иначе автор получил бы совет переименовать секцию, в которой
+    // строку надо удалить (`INV.CONFIG.PARTIAL-LOAD-THRESHOLD-KEY-IS-REJECTED`).
+    for section in ["push", "build"] {
+        if mapping
+            .get(yaml_key(section))
+            .and_then(serde_yaml::Value::as_mapping)
+            .is_some_and(|body| mapping_contains_key(body, "partialLoadThreshold"))
+        {
+            return Err(ConfigValidationError::PartialLoadThresholdKeyRemoved { section });
+        }
+    }
+
     if let Some(mcp) = mapping
         .get(serde_yaml::Value::String("mcp".to_owned()))
         .and_then(serde_yaml::Value::as_mapping)
@@ -759,34 +2007,46 @@ fn mapping_contains_key(mapping: &serde_yaml::Mapping, key: &str) -> bool {
     mapping.contains_key(serde_yaml::Value::String(key.to_owned()))
 }
 
-fn normalize_optional_path(path: &Path, config_dir: &Path) -> PathBuf {
-    let normalized = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        config_dir.join(path)
-    };
-    normalize_windows_verbatim_path(&normalized)
-}
-
 fn normalize_connection_string(connection: &str, config_dir: &Path) -> String {
+    use crate::platform::connection::{
+        connection_segment, control_character, declared_file_value, declared_parameter,
+        declared_parts,
+    };
+
+    // Строку с управляющим символом разбор не трогает: обрезка частей убрала бы его с края
+    // строки, а отказ ему даёт проверка формы (#638).
+    if control_character(connection).is_some() {
+        return connection.to_owned();
+    }
     let trimmed = connection.trim();
     if trimmed.starts_with('/') || trimmed.starts_with('-') {
         return normalize_raw_connection_args(trimmed, config_dir);
     }
 
+    let Some(parts) = declared_parts(connection) else {
+        return connection.to_owned();
+    };
     let mut changed = false;
-    let parts: Vec<_> = connection
-        .split(';')
+    let parts: Vec<_> = parts
+        .into_iter()
         .map(|part| {
-            let part = part.trim();
-            let lower = part.to_ascii_lowercase();
-            if lower.starts_with("file=") {
-                let normalized = normalize_connection_file_path(&part[5..], config_dir);
-                changed |= normalized != part[5..];
-                format!("{}{}", &part[..5], normalized)
-            } else {
-                part.to_owned()
+            let Some((key, value)) = declared_parameter(part) else {
+                return part.to_owned();
+            };
+            if key != "file" {
+                return part.to_owned();
             }
+            let path = declared_file_value(value);
+            if path.trim().is_empty() {
+                return part.to_owned();
+            }
+            let normalized = normalize_connection_file_path(&path, config_dir);
+            let file = connection_segment("File", &normalized);
+            if file.strip_prefix("File=") == Some(value) {
+                return part.to_owned();
+            }
+            changed = true;
+            file
         })
         .collect();
 
@@ -798,12 +2058,15 @@ fn normalize_connection_string(connection: &str, config_dir: &Path) -> String {
 }
 
 fn normalize_raw_connection_args(connection: &str, config_dir: &Path) -> String {
-    let mut args = split_arg_string(connection);
+    use crate::platform::connection::unquote_connection_value;
+
+    let mut args = crate::platform::connection::split_arg_string(connection);
     let mut changed = false;
     let mut index = 0;
     while index + 1 < args.len() {
         if args[index].eq_ignore_ascii_case("/f") || args[index].eq_ignore_ascii_case("-f") {
-            let normalized = normalize_connection_file_path(&args[index + 1], config_dir);
+            let path = unquote_connection_value(args[index + 1].trim());
+            let normalized = normalize_connection_file_path(path, config_dir);
             changed |= normalized != args[index + 1];
             args[index + 1] = normalized;
             index += 2;
@@ -820,55 +2083,9 @@ fn normalize_raw_connection_args(connection: &str, config_dir: &Path) -> String 
 }
 
 fn normalize_connection_file_path(path: &str, config_dir: &Path) -> String {
-    let path = path.trim();
-    let path = strip_matching_quotes(path).unwrap_or(path);
-    let path = Path::new(path);
-    let normalized = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        config_dir.join(path)
-    };
-    normalize_windows_verbatim_path(&normalized)
+    resolve_from(config_dir, Path::new(path))
         .display()
         .to_string()
-}
-
-fn strip_matching_quotes(value: &str) -> Option<&str> {
-    if value.len() < 2 {
-        return None;
-    }
-
-    let quote = value.as_bytes()[0];
-    let last = *value.as_bytes().last()?;
-    if (quote == b'\'' || quote == b'"') && quote == last {
-        Some(&value[1..value.len() - 1])
-    } else {
-        None
-    }
-}
-
-fn split_arg_string(raw: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in raw.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ch if ch.is_whitespace() && !in_quotes => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-
-    if !current.is_empty() {
-        args.push(current);
-    }
-
-    args
 }
 
 fn join_arg_string(args: &[String]) -> String {
@@ -894,19 +2111,21 @@ fn resolve_config_path(config_path: Option<&str>) -> Result<PathBuf, ConfigLoadE
     }
 
     let path = Path::new(DEFAULT_CONFIG_FILE_NAME);
-    if path.exists() {
-        return Ok(path.to_path_buf());
+    match path.symlink_metadata() {
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+            ConfigLoadError::NotFound(format!("{DEFAULT_CONFIG_FILE_NAME} (default config file)")),
+        ),
+        Err(error) => Err(error.into()),
     }
-
-    Err(ConfigLoadError::NotFound(format!(
-        "{DEFAULT_CONFIG_FILE_NAME} (default config file)"
-    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load_config, ConfigLoadError, InfobaseSelector, LOCAL_CONFIG_FILE_NAME};
-    use crate::change_detection::partial_load::DEFAULT_PARTIAL_LOAD_THRESHOLD;
+    use super::{
+        load_config, load_config_for_preview, ConfigLoadError, InfobaseSelector,
+        LOCAL_CONFIG_FILE_NAME,
+    };
     use crate::config::validate::ConfigValidationError;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
@@ -919,7 +2138,9 @@ mod tests {
     }
 
     fn canonical(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).expect("canonical test path")
+        crate::support::path::normalize_windows_verbatim_path(
+            &std::fs::canonicalize(path).expect("canonical test path"),
+        )
     }
 
     fn minimal_config_without_base_path(extra: &str) -> String {
@@ -943,8 +2164,47 @@ mod tests {
         assert_eq!(config.work_path, config.base_path.join("work"));
         assert_eq!(
             config.infobase.connection,
-            format!("File={}", config.base_path.join("build/ib").display())
+            format!(
+                "File={}",
+                config.base_path.join("build").join("ib").display()
+            )
         );
+    }
+
+    /// Управляющий символ строки соединения из местного слоя доходит до проверки формы и на
+    /// краю относительного пути, который нормализация путей обрезала бы: загрузка
+    /// отказывает, не называя значения (#638).
+    #[test]
+    fn load_config_refuses_a_connection_with_a_control_character() {
+        for escaped in ["\\n", "\\0", "\\r"] {
+            let dir = tempdir().expect("tempdir");
+            let config_dir = dir.path().join("project");
+            let config_path = write_minimal_project_config(
+                &config_dir,
+                "workPath: work\nformat: DESIGNER\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n",
+            );
+            std::fs::write(
+                config_dir.join(LOCAL_CONFIG_FILE_NAME),
+                format!(
+                    "infobases:\n  origin:\n    connection: \"File=build/secret-ib{escaped}\"\n"
+                ),
+            )
+            .expect("local layer");
+
+            let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .expect_err(escaped);
+
+            assert!(
+                matches!(
+                    error,
+                    ConfigLoadError::ValidationError(
+                        ConfigValidationError::ConnectionHasControlCharacter { .. }
+                    )
+                ),
+                "{escaped}: {error}"
+            );
+            assert!(!error.to_string().contains("secret-ib"), "{error}");
+        }
     }
 
     #[test]
@@ -1042,6 +2302,207 @@ mod tests {
         assert_eq!(config.work_path, canonical(&config_dir).join("cli-work"));
     }
 
+    /// `workPath` по умолчанию — `.build/v8-runner` от каталога проектного файла: ключ
+    /// необязателен. Явный ключ и `--workdir` его заменяют
+    /// (`INV.CONFIG.WORKPATH-DEFAULTS-TO-THE-BUILD-DIRECTORY`).
+    #[test]
+    fn work_path_defaults_to_the_build_directory_beside_the_project_file() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        let without_key = minimal_config_without_base_path("").replace(
+            "workPath: work
+",
+            "",
+        );
+        let config_path = write_minimal_project_config(&config_dir, &without_key);
+        let load_work = |workdir: Option<&str>| {
+            load_config(config_path.to_str(), workdir, &InfobaseSelector::Default)
+                .map(|loaded| loaded.config.work_path)
+                .expect("load config")
+        };
+        assert_eq!(
+            load_work(None),
+            canonical(&config_dir).join(".build").join("v8-runner")
+        );
+        assert_eq!(
+            load_work(Some("cli-work")),
+            canonical(&config_dir).join("cli-work")
+        );
+
+        write_minimal_project_config(&config_dir, &minimal_config_without_base_path(""));
+        assert_eq!(load_work(None), canonical(&config_dir).join("work"));
+    }
+
+    /// `localPath` по умолчанию — `.local` рядом с проектным файлом; ключ проектного файла
+    /// уступает местному слою, а `--workdir` его не трогает
+    /// (`INV.CONFIG.LOCAL-PATH-HOLDS-THE-PERSONAL-STATE`).
+    #[test]
+    fn local_path_defaults_beside_the_project_file_and_the_local_layer_wins() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        let config_path =
+            write_minimal_project_config(&config_dir, &minimal_config_without_base_path(""));
+        let load_local = |workdir: Option<&str>| {
+            load_config(config_path.to_str(), workdir, &InfobaseSelector::Default)
+                .map(|loaded| loaded.config.local_path)
+                .expect("load config")
+        };
+        assert_eq!(load_local(None), canonical(&config_dir).join(".local"));
+        assert_eq!(
+            load_local(Some("cli-work")),
+            canonical(&config_dir).join(".local")
+        );
+
+        write_minimal_project_config(
+            &config_dir,
+            &minimal_config_without_base_path(
+                "localPath: state
+",
+            ),
+        );
+        assert_eq!(load_local(None), canonical(&config_dir).join("state"));
+
+        std::fs::write(
+            config_dir.join(LOCAL_CONFIG_FILE_NAME),
+            "localPath: mine
+",
+        )
+        .expect("local overlay");
+        assert_eq!(load_local(None), canonical(&config_dir).join("mine"));
+    }
+
+    /// `localPath` не держит проекта и наборов и не пересекается с `workPath` и каталогом
+    /// обмена: отказ проверки, на диске — ничего, и в превью тоже.
+    #[test]
+    fn a_local_path_over_the_project_a_set_or_the_work_path_is_refused_and_creates_nothing() {
+        for (local_path, workdir, expected) in [
+            (".", None, "holds the project directory"),
+            ("..", None, "holds the project directory"),
+            ("src", None, "holds the root of source-set 'main'"),
+            ("work", None, "overlaps workPath"),
+            ("work/inner", None, "overlaps workPath"),
+            ("personal", Some("personal/work"), "overlaps workPath"),
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let config_dir = dir.path().join("project");
+            let config_path = write_minimal_project_config(
+                &config_dir,
+                &minimal_config_without_base_path(&format!(
+                    "localPath: '{local_path}'
+"
+                )),
+            );
+            let before = std::fs::read_dir(&config_dir).expect("dir").count();
+            for preview in [false, true] {
+                let loaded = if preview {
+                    super::load_config_for_preview(
+                        config_path.to_str(),
+                        workdir,
+                        &InfobaseSelector::Default,
+                    )
+                } else {
+                    load_config(config_path.to_str(), workdir, &InfobaseSelector::Default)
+                };
+                let error = loaded.expect_err("refused").to_string();
+                assert!(error.contains(expected), "{local_path}: {error}");
+                assert!(error.contains("localPath"), "{local_path}: {error}");
+            }
+            assert_eq!(
+                std::fs::read_dir(&config_dir).expect("dir").count(),
+                before,
+                "{local_path}: the check writes nothing"
+            );
+        }
+    }
+
+    /// На Windows регистр пути не различается: `SRC` — тот же каталог, что набор `src`, а `WORK` —
+    /// тот же, что `workPath: work`.
+    #[cfg(windows)]
+    #[test]
+    fn a_local_path_spelled_in_another_case_is_the_same_directory() {
+        for (local_path, expected) in [
+            ("SRC", "holds the root of source-set 'main'"),
+            ("WORK", "overlaps workPath"),
+            ("Work/Inner", "overlaps workPath"),
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let config_dir = dir.path().join("project");
+            let config_path = write_minimal_project_config(
+                &config_dir,
+                &minimal_config_without_base_path(&format!(
+                    "localPath: '{local_path}'
+"
+                )),
+            );
+            let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .expect_err("refused")
+                .to_string();
+            assert!(error.contains(expected), "{local_path}: {error}");
+        }
+    }
+
+    /// Ссылка на набор — тот же набор: проверка разрешает ссылки, ничего не создавая.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_path_through_a_link_to_a_set_is_refused() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        let config_path = write_minimal_project_config(
+            &config_dir,
+            &minimal_config_without_base_path(
+                "localPath: personal
+",
+            ),
+        );
+        std::os::unix::fs::symlink(config_dir.join("src"), config_dir.join("personal"))
+            .expect("link");
+        let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            error.contains("holds the root of source-set 'main'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_local_path_over_the_standalone_exchange_directory_is_refused() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        let config_path = write_minimal_project_config(
+            &config_dir,
+            "workPath: work
+localPath: shared/personal
+format: DESIGNER
+source-set:
+  - name: main
+    type: CONFIGURATION
+    path: src
+",
+        );
+        std::fs::write(
+            config_dir.join(LOCAL_CONFIG_FILE_NAME),
+            "infobases:
+  origin:
+    connection: 'Srvr=srv:1541;Ref=demo'
+    standalone:
+      gate: srv:1543
+      exchange:
+        dir: shared
+",
+        )
+        .expect("local overlay");
+
+        let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .expect_err("refused")
+            .to_string();
+
+        assert!(
+            error.contains("localPath stays on the runner's side"),
+            "{error}"
+        );
+    }
+
     fn load(
         config_path: &Path,
         selector: &InfobaseSelector,
@@ -1070,7 +2531,10 @@ mod tests {
         assert_eq!(config.infobase.user.as_deref(), Some("Admin"));
         assert_eq!(
             config.infobase.connection,
-            format!("File={}", config.base_path.join("build/ib").display())
+            format!(
+                "File={}",
+                config.base_path.join("build").join("ib").display()
+            )
         );
         assert_eq!(config.infobases.len(), 2, "{:?}", config.infobases.keys());
         assert_eq!(
@@ -1079,7 +2543,10 @@ mod tests {
         );
         assert_eq!(
             config.infobases["test"].connection,
-            format!("File={}", config.base_path.join("build/test-ib").display()),
+            format!(
+                "File={}",
+                config.base_path.join("build").join("test-ib").display()
+            ),
             "every declared section is normalized against the config dir"
         );
         assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
@@ -1421,6 +2888,45 @@ mod tests {
         );
     }
 
+    /// `live-max: 0` — не способ выключить живого агента: для этого `live: false`
+    /// (`INV.CONFIG.A-LIVE-AGENT-IS-ON-UNLESS-TURNED-OFF`).
+    #[test]
+    fn live_max_zero_is_refused_and_names_live_false() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        let config_path = write_minimal_project_config(
+            &config_dir,
+            "workPath: work\nformat: DESIGNER\ninfobase:\n  connection: \"File=build/ib\"\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\ntools:\n  designer_agent:\n    live-max: 0\n",
+        );
+        let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .map(|loaded| loaded.config)
+            .expect_err("live-max: 0 is refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("live-max must be at least 1") && text.contains("live: false"),
+            "{text}"
+        );
+    }
+
+    /// Живой агент — только у агента, которого поднимает раннер: рядом с `attach` ключи `live`
+    /// и `live-max` — отказ, а не молчаливое неприменение.
+    #[test]
+    fn live_keys_next_to_attach_are_refused() {
+        for key in ["live: false", "live-max: 3"] {
+            let dir = tempdir().expect("tempdir");
+            let config_dir = dir.path().join("project");
+            let config_path = write_minimal_project_config(
+                &config_dir,
+                &format!("workPath: work\nformat: DESIGNER\ninfobase:\n  connection: \"File=build/ib\"\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\ntools:\n  designer_agent:\n    attach: 127.0.0.1:1543\n    base-dir: /tmp/agent\n    {key}\n"),
+            );
+            let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .map(|loaded| loaded.config)
+                .expect_err("live keys next to attach are refused");
+            let name = key.split(':').next().unwrap();
+            assert!(error.to_string().contains(name), "{key}: {error}");
+        }
+    }
+
     #[test]
     fn load_config_rejects_local_null_for_required_fields() {
         let dir = tempdir().expect("tempdir");
@@ -1439,33 +2945,6 @@ mod tests {
                 .to_string()
                 .contains("local config overlay contains unsupported key or value"),
             "{error}"
-        );
-    }
-
-    #[test]
-    fn load_config_uses_default_build_settings_when_section_is_omitted() {
-        let dir = tempdir().expect("tempdir");
-        let base = dir.path().join("base");
-        let work = dir.path().join("work");
-        let src = base.join("src");
-        std::fs::create_dir_all(&src).expect("src dir");
-        let config_path = dir.path().join("v8project.yaml");
-        std::fs::write(
-            &config_path,
-            format!(
-                "workPath: {}\nformat: DESIGNER\ninfobase:\n  connection: \"File=/tmp/ib\"\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: base/src\n",
-                work.display()
-            ),
-        )
-        .expect("write config");
-
-        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
-            .map(|loaded| loaded.config)
-            .expect("load config");
-
-        assert_eq!(
-            config.build.partial_load_threshold,
-            DEFAULT_PARTIAL_LOAD_THRESHOLD
         );
     }
 
@@ -1498,28 +2977,97 @@ mod tests {
         );
     }
 
+    /// Ключ порога отклоняется по имени в проектном файле — в секции `push` и в прежней
+    /// `build` без цикла синонима — и в местном слое; отказ говорит, что строку удалить,
+    /// а полную загрузку даёт `push --full`.
     #[test]
-    fn load_config_reads_custom_partial_load_threshold() {
+    fn the_partial_load_threshold_key_is_refused_by_name() {
+        for (section, file, body) in [
+            ("push", "project", "push:\n  partialLoadThreshold: 20\n"),
+            ("build", "project", "build:\n  partialLoadThreshold: 7\n"),
+            ("push", "local", "push:\n  partialLoadThreshold: 20\n"),
+            ("build", "local", "build:\n  partialLoadThreshold: 20\n"),
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let config_dir = dir.path().join("project");
+            let project = if file == "project" { body } else { "" };
+            let config_path = write_minimal_project_config(
+                &config_dir,
+                &minimal_config_without_base_path(project),
+            );
+            if file == "local" {
+                std::fs::write(config_dir.join(LOCAL_CONFIG_FILE_NAME), body)
+                    .expect("local overlay");
+            }
+
+            let error = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .map(|loaded| loaded.config)
+                .expect_err("the threshold key must be refused");
+
+            assert!(
+                matches!(
+                    error,
+                    ConfigLoadError::ValidationError(
+                        ConfigValidationError::PartialLoadThresholdKeyRemoved { section: named }
+                    ) if named == section
+                ),
+                "{section} in the {file} file: {error}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{section}.partialLoadThreshold")),
+                "{message}"
+            );
+            assert!(message.contains("delete the line"), "{message}");
+            assert!(message.contains("--full"), "{message}");
+            assert!(!message.contains("synonym"), "{message}");
+        }
+    }
+
+    /// Секция `push` без ключа порога по-прежнему принимается — пустой.
+    #[test]
+    fn an_empty_push_section_is_accepted() {
         let dir = tempdir().expect("tempdir");
-        let base = dir.path().join("base");
-        let work = dir.path().join("work");
-        let src = base.join("src");
-        std::fs::create_dir_all(&src).expect("src dir");
-        let config_path = dir.path().join("v8project.yaml");
-        std::fs::write(
-            &config_path,
+        let config_dir = dir.path().join("project");
+        let config_path = write_minimal_project_config(
+            &config_dir,
+            &minimal_config_without_base_path("push: {}\n"),
+        );
+
+        load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .expect("an empty push section is accepted");
+    }
+
+    #[test]
+    fn source_set_dependency_names_are_read_from_the_project_and_validated() {
+        let dir = tempdir().expect("tempdir");
+        let config = |dependency: &str| {
             format!(
-                "workPath: {}\nformat: DESIGNER\ninfobase:\n  connection: \"File=/tmp/ib\"\nbuild:\n  partialLoadThreshold: 7\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: base/src\n",
-                work.display()
-            ),
-        )
-        .expect("write config");
+                "format: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - {{ name: tests, type: EXTENSION, path: src/tests, dependsOn: [yaxunit] }}\n  - {{ name: yaxunit, type: EXTENSION, path: src/yaxunit, dependsOn: [{dependency}] }}\n  - {{ name: main, type: CONFIGURATION, path: src/cf }}\n"
+            )
+        };
+        let config_path = write_minimal_project_config(dir.path(), &config("main"));
+        let loaded =
+            load_config_for_preview(config_path.to_str(), None, &InfobaseSelector::Default)
+                .expect("load dependencies");
+        assert_eq!(loaded.config.source_sets[0].depends_on, ["yaxunit"]);
+        assert_eq!(loaded.config.source_sets[1].depends_on, ["main"]);
+        assert!(loaded.config.source_sets[2].depends_on.is_empty());
 
-        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+        std::fs::write(&config_path, config("tests")).expect("write cyclic project");
+        let error = load_config_for_preview(config_path.to_str(), None, &InfobaseSelector::Default)
             .map(|loaded| loaded.config)
-            .expect("load config");
-
-        assert_eq!(config.build.partial_load_threshold, 7);
+            .expect_err("refuse a cyclic project");
+        assert!(
+            matches!(
+                error,
+                ConfigLoadError::ValidationError(
+                    ConfigValidationError::InvalidSourceSetDependencies(_)
+                )
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("tests -> yaxunit -> tests"));
     }
 
     #[test]
@@ -1712,8 +3260,109 @@ mod tests {
         assert_eq!(config.work_path, config.base_path.join("build"));
         assert_eq!(
             config.infobase.connection,
-            format!("File={}", config.base_path.join("build/ib").display())
+            format!(
+                "File={}",
+                config.base_path.join("build").join("ib").display()
+            )
         );
+    }
+
+    /// Путь к утилите и к ключу агента считается от каталога конфига, а не от рабочего
+    /// каталога процесса; голое имя EDT остаётся именем — его ищет локатор.
+    #[test]
+    fn tool_paths_resolve_from_the_config_directory() {
+        let dir = tempdir().expect("tempdir");
+        let config_dir = dir.path().join("project");
+        std::fs::create_dir_all(config_dir.join("sources")).expect("base dir");
+        let config_path = config_dir.join("v8project.yaml");
+        let project = "workPath: build\nformat: DESIGNER\ninfobase:\n  connection: \"File=build/ib\"\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: sources\n";
+
+        std::fs::write(
+            &config_path,
+            format!("{project}tools:\n  edt_cli:\n    path: ./tools/edt/1cedtcli\n  designer_agent:\n    host-key: keys/agent_host\n"),
+        )
+        .expect("write managed config");
+        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .map(|loaded| loaded.config)
+            .expect("load managed config");
+        let config_dir = canonical(&config_dir);
+        assert_eq!(
+            config.tools.edt_cli.path,
+            Some(config_dir.join("tools").join("edt").join("1cedtcli"))
+        );
+        assert_eq!(
+            config.tools.designer_agent.host_key,
+            Some(config_dir.join("keys").join("agent_host"))
+        );
+
+        std::fs::write(
+            &config_path,
+            format!("{project}tools:\n  edt_cli:\n    path: 1cedtcli\n  designer_agent:\n    attach: 127.0.0.1:1543\n    base-dir: agent\n"),
+        )
+        .expect("write attached config");
+        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .map(|loaded| loaded.config)
+            .expect("load attached config");
+        assert_eq!(
+            config.tools.edt_cli.path,
+            Some(std::path::PathBuf::from("1cedtcli"))
+        );
+        assert_eq!(
+            config.tools.designer_agent.base_dir,
+            Some(config_dir.join("agent"))
+        );
+    }
+
+    #[test]
+    fn spaced_file_parameters_use_the_project_directory_for_runtime_and_memory() {
+        use crate::platform::connection::V8Connection;
+        let dir = tempdir().expect("tempdir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("sources")).expect("source");
+        let config_path = project.join("v8project.yaml");
+        for connection in ["File=db", "File = db", "fIlE  =  'db'"] {
+            std::fs::write(&config_path, format!(
+                "workPath: work\nformat: DESIGNER\ninfobase:\n  connection: \"{connection}\"\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: sources\n"
+            )).expect("config");
+            let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+                .expect("load")
+                .config;
+            let runtime = config.v8_connection();
+            let expected = canonical(&project).join("db");
+            assert_eq!(runtime.file_path(), expected.to_str(), "{connection}");
+            let absolute =
+                V8Connection::from_connection_string(&format!("File={}", expected.display()));
+            assert_eq!(
+                runtime.snapshot_identity(&config.base_path),
+                absolute.snapshot_identity(&config.base_path)
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_path_keeps_its_semicolons_when_resolved_from_yaml() {
+        let root = tempdir().expect("tempdir");
+        let project = root.path().join("project;copy");
+        for (connection, name) in [
+            ("File=db;Locale=ru;", "db"),
+            (r#"File="db;copy";Locale=ru;"#, "db;copy"),
+            (r#"File='db";copy';Locale=ru;"#, r#"db";copy"#),
+        ] {
+            let expected = project.join(name);
+            let normalized = super::normalize_connection_string(connection, &project);
+            assert_eq!(
+                normalized,
+                format!(
+                    r#"File="{}";Locale=ru;"#,
+                    expected.to_string_lossy().replace('"', "\"\"")
+                )
+            );
+            assert_eq!(
+                crate::platform::connection::V8Connection::from_connection_string(&normalized)
+                    .file_path(),
+                expected.to_str()
+            );
+        }
     }
 
     #[test]
@@ -1725,7 +3374,7 @@ mod tests {
         let config_path = config_dir.join("v8project.yaml");
         std::fs::write(
             &config_path,
-            "workPath: build\nformat: DESIGNER\nproviders:\n  init: ibcmd\n  build: ibcmd\n  dump: ibcmd\n  infobase.configuration.export: ibcmd\ninfobase:\n  connection: \"Srvr=cluster:1541;Ref=demo\"\n  dbms:\n    kind: PostgreSQL\n    server: localhost\n    name: demo\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: sources\n",
+            "workPath: build\nformat: DESIGNER\ninfobase:\n  connection: \"Srvr=cluster:1541;Ref=demo\"\n  dbms:\n    kind: PostgreSQL\n    server: localhost\n    name: demo\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: sources\n",
         )
         .expect("write config");
 
@@ -1841,6 +3490,306 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_standalone_without_a_running_server_has_no_address_and_keeps_its_memory_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        super::project_managed_standalone(&mut config, &super::ConfigValidationMode::Full).unwrap();
+        assert!(config.infobase.connection.is_empty());
+        assert_eq!(
+            config.infobase.memory_address(dir.path()).as_deref(),
+            Some("managed:origin")
+        );
+    }
+
+    #[test]
+    fn a_managed_cluster_keeps_its_memory_by_name_whatever_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        config.infobase.standalone = None;
+        config.infobase.cluster = Some(crate::config::model::InfobaseClusterConfig {
+            managed: Some(crate::config::model::ManagedServerConfig {
+                name: Some("demo".to_owned()),
+                db_path: None,
+            }),
+            ..Default::default()
+        });
+        super::project_managed_cluster(
+            &mut config,
+            &super::ConfigValidationMode::Inspecting { preview: false },
+        )
+        .unwrap();
+        assert_eq!(config.infobase.connection, "Srvr=127.0.0.1;Ref=demo");
+        assert_eq!(
+            config.infobase.memory_address(dir.path()).as_deref(),
+            Some("managed:origin"),
+            "the memory is bound to the name, not to Srvr= and its regport"
+        );
+    }
+
+    #[test]
+    fn infobase_create_sees_the_managed_standalone_as_its_file_base_with_the_same_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        super::project_managed_standalone(
+            &mut config,
+            &super::ConfigValidationMode::InfobaseCreate { preview: false },
+        )
+        .unwrap();
+        assert!(config.infobase.standalone.is_none());
+        assert!(config.infobase.connection.starts_with("File="));
+        assert_eq!(
+            config.infobase.memory_address(dir.path()).as_deref(),
+            Some("managed:origin")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_cluster_without_its_base_or_postgres_names_the_next_command() {
+        use crate::platform::ragent::ClusterPorts;
+        use crate::platform::service_record::{
+            stand_machine_fingerprint, write_json, ClusterPins, RecordState, ServicePaths,
+            ServiceRecord,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        config.infobase.standalone = None;
+        config.infobase.cluster = Some(crate::config::model::InfobaseClusterConfig {
+            managed: Some(crate::config::model::ManagedServerConfig {
+                name: Some("demo".to_owned()),
+                db_path: None,
+            }),
+            ..Default::default()
+        });
+        config.infobase.dbms = Some(crate::config::model::InfobaseDbmsConfig {
+            managed: Some(crate::config::model::ManagedDbmsConfig::default()),
+            name: Some("demo_data".to_owned()),
+            ..Default::default()
+        });
+        let paths = ServicePaths::new(
+            &config.local_dir(),
+            "origin",
+            crate::platform::service_record::StandService::Cluster,
+        );
+        let pid = std::process::id();
+        let facts = crate::platform::service::process_facts(pid).unwrap();
+        let mut pins = ClusterPins {
+            ports: ClusterPorts::from_first(24000),
+            registry: "registry-24001".to_owned(),
+            registered: false,
+            previous: None,
+            debug: false,
+        };
+        write_json(&paths.pins(), &pins).unwrap();
+        write_json(
+            &paths.record(),
+            &ServiceRecord {
+                state: RecordState::Running,
+                pid: Some(pid),
+                started: Some(facts.started),
+                image: Some(facts.image),
+                machine: stand_machine_fingerprint(),
+                starter: None,
+                port: 24000,
+                explicit: true,
+                bin: std::path::PathBuf::from("ragent"),
+                version: None,
+                agent: None,
+                location: paths.location(),
+            },
+        )
+        .unwrap();
+        let project = |config: &mut crate::config::model::AppConfig| {
+            super::project_managed_cluster(config, &super::ConfigValidationMode::Full)
+        };
+        let refused = project(&mut config.clone()).unwrap_err();
+        assert!(refused.to_string().contains("dbms start"), "{refused}");
+        config.infobase.dbms.as_mut().unwrap().managed = None;
+        let refused = project(&mut config.clone()).unwrap_err();
+        assert!(refused.to_string().contains("infobase create"), "{refused}");
+        pins.registered = true;
+        write_json(&paths.pins(), &pins).unwrap();
+        project(&mut config).unwrap();
+        assert_eq!(config.infobase.connection, "Srvr=127.0.0.1:24001;Ref=demo");
+        assert!(config.infobase.connection_projected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_server_gives_the_target_its_addresses() {
+        use crate::platform::ibsrv::ServerPorts;
+        use crate::platform::service_record::{
+            stand_machine_fingerprint, write_json, RecordState, ServicePaths, ServiceRecord,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        let paths = ServicePaths::new(
+            &config.local_dir(),
+            "origin",
+            crate::platform::service_record::StandService::Standalone,
+        );
+        let pid = std::process::id();
+        let facts = crate::platform::service::process_facts(pid).unwrap();
+        write_json(&paths.pins(), &ServerPorts::from_first(24000)).unwrap();
+        write_json(
+            &paths.record(),
+            &ServiceRecord {
+                state: RecordState::Running,
+                pid: Some(pid),
+                started: Some(facts.started),
+                image: Some(facts.image),
+                machine: stand_machine_fingerprint(),
+                starter: None,
+                port: 24000,
+                explicit: true,
+                bin: std::path::PathBuf::from("ibsrv"),
+                version: None,
+                agent: None,
+                location: paths.location(),
+            },
+        )
+        .unwrap();
+        super::project_managed_standalone(&mut config, &super::ConfigValidationMode::Full).unwrap();
+        assert_eq!(config.infobase.connection, "Srvr=127.0.0.1:24000;Ref=demo");
+        let standalone = config.infobase.standalone.as_ref().unwrap();
+        assert_eq!(standalone.gate.as_deref(), Some("127.0.0.1:24001"));
+        assert!(standalone.exchange.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn infobase_create_is_refused_under_the_running_server() {
+        use crate::platform::ibsrv::ServerPorts;
+        use crate::platform::service_record::{
+            stand_machine_fingerprint, write_json, RecordState, ServicePaths, ServiceRecord,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        let paths = ServicePaths::new(
+            &config.local_dir(),
+            "origin",
+            crate::platform::service_record::StandService::Standalone,
+        );
+        let pid = std::process::id();
+        let facts = crate::platform::service::process_facts(pid).unwrap();
+        write_json(&paths.pins(), &ServerPorts::from_first(24000)).unwrap();
+        write_json(
+            &paths.record(),
+            &ServiceRecord {
+                state: RecordState::Running,
+                pid: Some(pid),
+                started: Some(facts.started),
+                image: Some(facts.image),
+                machine: stand_machine_fingerprint(),
+                starter: None,
+                port: 24000,
+                explicit: true,
+                bin: std::path::PathBuf::from("ibsrv"),
+                version: None,
+                agent: None,
+                location: paths.location(),
+            },
+        )
+        .unwrap();
+        let refused = super::project_managed_standalone(
+            &mut config,
+            &super::ConfigValidationMode::InfobaseCreate { preview: false },
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("standalone stop"), "{refused}");
+    }
+
+    /// Стенд базы в общем `localPath` принадлежит другому проекту — работает он или нет. Рабочая
+    /// команда над ним и `infobase create` файловой базы автономного сервера отказывают
+    /// `workspace_busy`, называя тот проект, а не советуют `cluster start` или
+    /// `standalone start`; `status` по-прежнему показывает память.
+    #[test]
+    fn a_working_command_names_the_project_owning_a_shared_stand() {
+        use crate::platform::service_record::{ServicePaths, StandService};
+        use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        let mut config = managed_standalone_config(dir.path());
+        let mut owner_local = config.clone();
+        owner_local.base_path = owner.clone();
+        ServicePaths::new(&owner_local.local_dir(), "origin", StandService::Standalone)
+            .prepare()
+            .unwrap();
+        let busy = |error: super::ConfigLoadError| {
+            assert!(
+                matches!(error, super::ConfigLoadError::StandOfAnotherProject(_)),
+                "{error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(&owner.display().to_string()), "{message}");
+            let error = UseCaseError::from(crate::support::error::AppError::from(error));
+            assert_eq!(error.kind(), UseCaseErrorKind::WorkspaceBusy);
+        };
+        for mode in [
+            super::ConfigValidationMode::Full,
+            super::ConfigValidationMode::InfobaseCreate { preview: false },
+        ] {
+            busy(super::project_managed_standalone(&mut config.clone(), &mode).unwrap_err());
+        }
+        super::project_managed_standalone(
+            &mut config.clone(),
+            &super::ConfigValidationMode::Inspecting { preview: false },
+        )
+        .unwrap();
+
+        config.infobase.standalone = None;
+        config.infobase.cluster = Some(crate::config::model::InfobaseClusterConfig {
+            managed: Some(crate::config::model::ManagedServerConfig {
+                name: Some("demo".to_owned()),
+                db_path: None,
+            }),
+            ..Default::default()
+        });
+        for mode in [
+            super::ConfigValidationMode::Full,
+            super::ConfigValidationMode::InfobaseCreate { preview: false },
+        ] {
+            busy(super::project_managed_cluster(&mut config.clone(), &mode).unwrap_err());
+        }
+    }
+
+    fn managed_standalone_config(dir: &Path) -> crate::config::model::AppConfig {
+        std::fs::write(
+            dir.join("v8project.yaml"),
+            "workPath: work\nformat: DESIGNER\nsource-set: []\n",
+        )
+        .unwrap();
+        let mut infobase = crate::config::model::InfobaseConfig::file(String::new());
+        infobase.standalone = Some(crate::config::model::StandaloneConfig {
+            managed: Some(crate::config::model::ManagedServerConfig {
+                name: Some("demo".to_owned()),
+                db_path: Some(dir.join("ib")),
+            }),
+            gate: None,
+            host_fingerprint: None,
+            exchange: None,
+        });
+        crate::config::model::AppConfig {
+            local_path: dir.join(".local"),
+            base_path: dir.to_path_buf(),
+            work_path: dir.join("work"),
+            format: crate::config::model::SourceFormat::Designer,
+            providers: Default::default(),
+            provider_origins: Default::default(),
+            infobase,
+            infobases: Default::default(),
+            infobase_name: Some("origin".to_owned()),
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
+            source_sets: Vec::new(),
+            tools: Default::default(),
+            mcp: Default::default(),
+            tests: Default::default(),
+        }
+    }
+
+    #[test]
     fn load_config_absolutizes_raw_file_connection_from_config_dir() {
         let dir = tempdir().expect("tempdir");
         let config_dir = dir.path().join("project");
@@ -1861,7 +3810,8 @@ mod tests {
             config.v8_connection().file_path(),
             Some(
                 canonical(&config_dir)
-                    .join("build/my ib")
+                    .join("build")
+                    .join("my ib")
                     .to_string_lossy()
                     .as_ref()
             )
@@ -2124,8 +4074,8 @@ mod tests {
             .expect("load config");
 
         assert_eq!(
-            config.tools.platform.version.as_deref(),
-            Some("8.3.27.1859")
+            config.tools.platform.version,
+            crate::platform::locator::PlatformVersionSetting::parse("8.3.27.1859")
         );
         assert_eq!(
             config.tools.edt_cli.path.as_deref(),
@@ -2135,6 +4085,84 @@ mod tests {
             config.tools.edt_cli.version.as_deref(),
             Some("1c-edt-2025.2.3")
         );
+    }
+
+    /// `tools.platform.version` разбирается при загрузке: `sources` становится типом, а
+    /// значение, которое не маска и не `sources`, — отказ загрузки.
+    #[test]
+    fn load_config_parses_the_platform_version_once() {
+        let dir = tempdir().expect("tempdir");
+        let src = dir.path().join("base").join("src");
+        std::fs::create_dir_all(&src).expect("src dir");
+        let config_path = dir.path().join("v8project.yaml");
+        let write = |version: &str| {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "workPath: {}\nformat: DESIGNER\ninfobase:\n  connection: \"File=/tmp/ib\"\ntools:\n  platform:\n    version: {version}\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: base/src\n",
+                    dir.path().join("work").display()
+                ),
+            )
+            .expect("write config");
+        };
+
+        write("sources");
+        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .map(|loaded| loaded.config)
+            .expect("load config");
+        assert_eq!(
+            config.tools.platform.version,
+            Some(crate::platform::locator::PlatformVersionSetting::Sources)
+        );
+
+        write("'8'");
+        let Err(error) = load_config(config_path.to_str(), None, &InfobaseSelector::Default) else {
+            panic!("an invalid version is refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("platform version must use format"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn snapshot_platform_from_sources_is_in_memory_and_preserves_an_explicit_version() {
+        use crate::platform::locator::PlatformVersionSetting;
+
+        let dir = tempdir().expect("tempdir");
+        let project = dir.path().join("project");
+        let local = "infobases:\n  origin:\n    connection: File=build/ib\n";
+        let primary = "workPath: work\nformat: DESIGNER\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n";
+        let config_path = write_minimal_project_config(&project, primary);
+        let local_path = project.join(LOCAL_CONFIG_FILE_NAME);
+        std::fs::write(&local_path, local).unwrap();
+        let load = |from_sources| {
+            super::load_config_for_snapshot_pull(
+                config_path.to_str(),
+                None,
+                &InfobaseSelector::Default,
+                from_sources,
+                false,
+            )
+            .expect("read-only snapshot configuration")
+            .config
+            .tools
+            .platform
+            .version
+        };
+
+        assert_eq!(load(false), None);
+        assert_eq!(load(true), Some(PlatformVersionSetting::Sources));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), primary);
+        assert_eq!(std::fs::read_to_string(&local_path).unwrap(), local);
+        assert!(!project.join("work").exists());
+
+        let pinned = format!("{primary}tools:\n  platform:\n    version: 8.3.27.1859\n");
+        std::fs::write(&config_path, &pinned).unwrap();
+        assert_eq!(load(true), PlatformVersionSetting::parse("8.3.27.1859"));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), pinned);
     }
 
     #[test]
@@ -2206,11 +4234,817 @@ mod tests {
         let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
             .map(|loaded| loaded.config)
             .expect("load config");
-        let config_dir = std::fs::canonicalize(dir.path()).expect("canonical config dir");
+        let config_dir = canonical(dir.path());
+        let expected = config_dir.join("platform").join("bin");
 
         assert_eq!(
-            config.tools.platform.path.as_deref(),
-            Some(config_dir.join("platform/bin").as_path())
+            config.tools.platform.path.as_deref().map(Path::as_os_str),
+            Some(expected.as_os_str())
         );
+    }
+
+    /// Объявленные базы владельца читаются из обоих его файлов: карта местного слоя и
+    /// прежний ключ проектного файла, пути — от его каталога; без файлов — ничего, а слой,
+    /// который не разобрать, — ошибка, а не «ничего не объявляет».
+    #[test]
+    fn declared_infobases_come_from_both_files_with_paths_from_the_project() {
+        let dir = tempdir().expect("tempdir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let project = canonical(&project);
+        assert!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .expect("no files")
+                .is_empty()
+        );
+
+        std::fs::write(
+            project.join("v8project.yaml"),
+            "workPath: build\ninfobase:\n  connection: 'File=build/ib'\n",
+        )
+        .expect("project file");
+        std::fs::write(
+            project.join(LOCAL_CONFIG_FILE_NAME),
+            "infobases:\n  test:\n    connection: 'File=other/ib'\n",
+        )
+        .expect("local layer");
+        let declared =
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .expect("declared");
+        assert_eq!(
+            declared.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["origin", "test"]
+        );
+        assert_eq!(
+            declared["origin"].connection,
+            format!("File={}", project.join("build").join("ib").display())
+        );
+
+        std::fs::write(project.join(LOCAL_CONFIG_FILE_NAME), "infobases: [\n").expect("broken");
+        assert!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .is_err()
+        );
+    }
+
+    /// Проектный файл объявлений — тот, которым загружен конфиг (`--config other.yaml`), а не
+    /// только `v8project.yaml`; имя, которое не один компонент пути, или имя местного слоя —
+    /// ошибка (#638).
+    #[test]
+    fn declared_infobases_read_the_project_file_named_by_the_config() {
+        let dir = tempdir().expect("tempdir");
+        let project = canonical(dir.path());
+        std::fs::write(
+            project.join("other.yaml"),
+            "workPath: build\ninfobase:\n  connection: 'File=build/ib'\n",
+        )
+        .expect("project file");
+
+        let declared =
+            super::load_declared_infobases(&project, "other.yaml".as_ref()).expect("declared");
+        assert_eq!(
+            declared["origin"].connection,
+            format!("File={}", project.join("build").join("ib").display())
+        );
+        assert!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .expect("no v8project.yaml")
+                .is_empty()
+        );
+        for name in ["nested/other.yaml", "..", LOCAL_CONFIG_FILE_NAME] {
+            assert!(
+                super::load_declared_infobases(&project, name.as_ref()).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Загрузчик запоминает имя проектного файла `--config`: под ним проверка владельца
+    /// читает объявления копий (#638).
+    #[test]
+    fn the_loaded_config_names_its_project_file() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = dir.path().join("other.yaml");
+        std::fs::write(&config_path, minimal_config_without_base_path("")).expect("config");
+        std::fs::create_dir_all(dir.path().join("src")).expect("sources");
+
+        let config = load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+            .expect("load config")
+            .config;
+
+        assert_eq!(config.project_file, "other.yaml");
+    }
+
+    #[test]
+    fn a_project_file_cannot_select_an_external_debugger() {
+        let project = serde_yaml::from_str(
+            "infobase: {connection: 'File=ib', debug: {url: 'http://127.0.0.1:15000'}}",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::reject_local_keys_in_project_file(&project),
+            Err(
+                crate::config::validate::ConfigValidationError::InfobaseDebugBelongsToTheLocalLayer
+            )
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_refuse_a_primary_aba_around_a_missing_local_layer() {
+        use super::DeclaredReadPoint;
+        use std::fs;
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        fs::write(&primary, "format: DESIGNER\n").unwrap();
+        fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let old_primary = fs::read(&primary).unwrap();
+        let captured_identity = crate::support::path::filesystem_object_identity(&primary).unwrap();
+        let during = project.clone();
+        let result = super::with_declared_read_hook(
+            move |point| match point {
+                DeclaredReadPoint::ProjectCaptured => {
+                    fs::rename(&primary, during.join("previous-primary")).unwrap();
+                    fs::write(&primary, "null\n").unwrap();
+                    fs::rename(&local, during.join("previous-local")).unwrap();
+                }
+                DeclaredReadPoint::LocalCaptured => {
+                    fs::remove_file(&primary).unwrap();
+                    fs::write(&primary, &old_primary).unwrap();
+                    fs::rename(during.join("previous-local"), &local).unwrap();
+                    assert_ne!(
+                        crate::support::path::filesystem_object_identity(&primary).unwrap(),
+                        captured_identity
+                    );
+                }
+                DeclaredReadPoint::BeforeRecheck | DeclaredReadPoint::AfterProjectRecheck => {}
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "a mixed snapshot must not report that the owner stopped declaring its base"
+        );
+    }
+
+    #[test]
+    fn declared_infobases_refuse_an_absence_that_was_restored_before_recheck() {
+        use super::DeclaredReadPoint;
+        use std::fs;
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        fs::write(&primary, "format: DESIGNER\n").unwrap();
+        fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let during = project.clone();
+        let result = super::with_declared_read_hook(
+            move |point| match point {
+                DeclaredReadPoint::ProjectCaptured => {
+                    fs::rename(&local, during.join("previous-local")).unwrap();
+                }
+                DeclaredReadPoint::LocalCaptured => {
+                    fs::rename(during.join("previous-local"), &local).unwrap();
+                }
+                DeclaredReadPoint::BeforeRecheck | DeclaredReadPoint::AfterProjectRecheck => {}
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "a transient local absence cannot retire an owner"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_refuse_a_rewrite_of_the_captured_local_file() {
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        std::fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::BeforeRecheck) {
+                    std::fs::write(&local, "infobases: {}\n").unwrap();
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(matches!(result, Err(ConfigLoadError::ReadError(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_refuse_replacing_a_primary_with_identical_bytes() {
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let bytes = b"format: DESIGNER\n";
+        std::fs::write(&primary, bytes).unwrap();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::BeforeRecheck) {
+                    std::fs::remove_file(&primary).unwrap();
+                    std::fs::write(&primary, bytes).unwrap();
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "equal bytes on a replacement inode are not the captured file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_refuse_a_rewrite_even_when_bytes_and_mtime_are_restored() {
+        use std::io::{Seek, SeekFrom, Write};
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let bytes = b"format: DESIGNER\n";
+        std::fs::write(&primary, bytes).unwrap();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::BeforeRecheck) {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&primary)
+                        .unwrap();
+                    let modified = file.metadata().unwrap().modified().unwrap();
+                    file.write_all(b"format: TEMPORAR\n").unwrap();
+                    file.seek(SeekFrom::Start(0)).unwrap();
+                    file.write_all(bytes).unwrap();
+                    file.set_modified(modified).unwrap();
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "restoring bytes and mtime must not hide a rewrite"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn declared_infobases_refuse_a_hardlink_rewrite_after_the_primary_recheck() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let bytes = b"format: DESIGNER\n";
+        std::fs::write(&primary, bytes).unwrap();
+        std::fs::write(
+            project.join(LOCAL_CONFIG_FILE_NAME),
+            "infobases:\n  origin:\n    connection: File=ib\n",
+        )
+        .unwrap();
+        let alias = root.join("writer.yaml");
+        std::fs::hard_link(&primary, &alias).unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&alias)
+            .unwrap();
+        let before = writer.metadata().unwrap();
+        let accessed = before.accessed().unwrap();
+        let modified = before.modified().unwrap();
+
+        let result = super::with_declared_read_hook(
+            move |point| {
+                // No primary stamp is read after this hook. The outcome must
+                // therefore be independent of whether the kernel changes ctime.
+                if matches!(point, super::DeclaredReadPoint::AfterProjectRecheck) {
+                    writer.write_all(b"format: TEMPORAR\n").unwrap();
+                    writer.seek(SeekFrom::Start(0)).unwrap();
+                    writer.write_all(bytes).unwrap();
+                    // Restore both times so the restoration generates IN_ATTRIB,
+                    // leaving the writes as the source of IN_MODIFY.
+                    writer
+                        .set_times(
+                            std::fs::FileTimes::new()
+                                .set_accessed(accessed)
+                                .set_modified(modified),
+                        )
+                        .unwrap();
+                    let after = writer.metadata().unwrap();
+                    assert_eq!(after.ino(), before.ino());
+                    assert_eq!(after.len(), before.len());
+                    assert_eq!(after.modified().unwrap(), modified);
+                    assert_eq!(std::fs::read(&primary).unwrap(), bytes);
+                    // The hook owns the writer until after the final queue check.
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(ref error))
+                if error.to_string() == "project configuration changed while its declared infobases were read"),
+            "a write after the primary recheck must invalidate the pair: {result:?}"
+        );
+    }
+
+    #[test]
+    fn declared_infobases_refuse_a_file_that_appeared_after_captured_absence() {
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::BeforeRecheck) {
+                    std::fs::write(&primary, "format: DESIGNER\n").unwrap();
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(matches!(result, Err(ConfigLoadError::ReadError(_))));
+    }
+
+    #[test]
+    fn declared_infobases_accept_a_completed_removal_of_the_base_declaration() {
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        std::fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        assert_eq!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_file(local).unwrap();
+        assert!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn declared_infobases_keep_a_stable_pair_with_both_declarations() {
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        std::fs::write(
+            project.join(super::DEFAULT_CONFIG_FILE_NAME),
+            "infobase:\n  connection: File=primary-ib\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(LOCAL_CONFIG_FILE_NAME),
+            "infobases:\n  second:\n    connection: File=local-ib\n",
+        )
+        .unwrap();
+        let declarations =
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref())
+                .unwrap();
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(
+            declarations["origin"].connection,
+            format!("File={}", project.join("primary-ib").display())
+        );
+        assert_eq!(
+            declarations["second"].connection,
+            format!("File={}", project.join("local-ib").display())
+        );
+    }
+
+    #[test]
+    fn declared_infobases_keep_a_stable_pair_during_unrelated_ancestor_child_churn() {
+        use super::DeclaredReadPoint;
+        use std::fs;
+
+        let directory = tempdir().unwrap();
+        let ancestor = canonical(directory.path());
+        let project = ancestor.join("project");
+        fs::create_dir(&project).unwrap();
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        fs::write(&primary, "infobase:\n  connection: File=primary-ib\n").unwrap();
+        fs::write(
+            &local,
+            "infobases:\n  second:\n    connection: File=local-ib\n",
+        )
+        .unwrap();
+        let primary_bytes = fs::read(&primary).unwrap();
+        let local_bytes = fs::read(&local).unwrap();
+        let project_directory = super::open_config_entry(&project, true).unwrap();
+        let project_stamp = super::ConfigObjectStamp::read(&project_directory).unwrap();
+        let sibling = ancestor.join("unrelated-sibling");
+        assert!(!sibling.exists());
+        let during = project.clone();
+        let declared = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, DeclaredReadPoint::BeforeRecheck) {
+                    // Work beside the project changes the ancestor's namespace,
+                    // while the named project route and both YAML files stay put.
+                    fs::create_dir(&sibling).unwrap();
+                    fs::remove_dir(&sibling).unwrap();
+                    assert!(!sibling.exists());
+                    assert_eq!(fs::read(&primary).unwrap(), primary_bytes);
+                    assert_eq!(fs::read(&local).unwrap(), local_bytes);
+                    let named_project = super::open_config_entry(&during, true).unwrap();
+                    assert!(
+                        super::ConfigObjectStamp::read(&named_project).unwrap() == project_stamp,
+                        "unrelated ancestor-child work does not change the named project"
+                    );
+                    assert!(
+                        super::ConfigObjectStamp::read(&project_directory).unwrap()
+                            == project_stamp,
+                        "the held project directory remains the same unchanged object"
+                    );
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        )
+        .expect("unrelated ancestor-child work must preserve a readable stable declaration pair");
+        assert_eq!(declared.len(), 2);
+        assert_eq!(
+            declared["origin"].connection,
+            format!("File={}", project.join("primary-ib").display())
+        );
+        assert_eq!(
+            declared["second"].connection,
+            format!("File={}", project.join("local-ib").display())
+        );
+    }
+
+    #[test]
+    fn declared_infobases_refuse_two_absences_that_never_existed_together() {
+        use super::DeclaredReadPoint;
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        std::fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let result = super::with_declared_read_hook(
+            move |point| match point {
+                DeclaredReadPoint::ProjectCaptured | DeclaredReadPoint::AfterProjectRecheck => {
+                    std::fs::write(&primary, "infobase:\n  connection: File=ib\n").unwrap();
+                    std::fs::remove_file(&local).unwrap();
+                }
+                DeclaredReadPoint::LocalCaptured => {
+                    std::fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n")
+                        .unwrap();
+                    std::fs::remove_file(&primary).unwrap();
+                }
+                DeclaredReadPoint::BeforeRecheck => {}
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "two transient absences cannot retire a continuously declaring owner"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_do_not_retire_an_owner_through_two_immutable_symlink_targets() {
+        use super::DeclaredReadPoint;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let directory = tempdir().unwrap();
+        let project = canonical(directory.path());
+        let a = project.join("primary-empty");
+        let b = project.join("primary-declares");
+        let c = project.join("local-empty");
+        let d = project.join("local-declares");
+        fs::write(&a, "format: DESIGNER\n").unwrap();
+        fs::write(&b, "infobase:\n  connection: File=ib\n").unwrap();
+        fs::write(&c, "infobases: {}\n").unwrap();
+        fs::write(&d, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        symlink(&a, &primary).unwrap();
+        symlink(&d, &local).unwrap();
+        let replace = |target: &Path, path: &Path| {
+            let next = path.with_extension("next");
+            symlink(target, &next).unwrap();
+            fs::rename(next, path).unwrap();
+        };
+        let result = super::with_declared_read_hook(
+            move |point| match point {
+                DeclaredReadPoint::ProjectCaptured | DeclaredReadPoint::AfterProjectRecheck => {
+                    replace(&b, &primary);
+                    replace(&c, &local);
+                }
+                DeclaredReadPoint::LocalCaptured => {
+                    replace(&d, &local);
+                    replace(&a, &primary);
+                }
+                DeclaredReadPoint::BeforeRecheck => {}
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(
+            matches!(result, Err(ConfigLoadError::ReadError(_))),
+            "an always-declared base cannot become a coherent empty pair by alias ABA"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_keep_alias_routes_unreadable_even_when_currently_empty() {
+        use std::os::unix::fs::symlink;
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let empty = root.join("empty.yaml");
+        std::fs::write(&empty, "format: DESIGNER\n").unwrap();
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        symlink(&empty, &primary).unwrap();
+        assert!(matches!(
+            super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+            Err(ConfigLoadError::ReadError(_))
+        ));
+        std::fs::remove_file(primary).unwrap();
+        let alias = root.join("project-alias");
+        symlink(&project, &alias).unwrap();
+        write_minimal_project_config(&project, &minimal_config_without_base_path(""));
+        assert_eq!(
+            load_config(
+                alias.join(super::DEFAULT_CONFIG_FILE_NAME).to_str(),
+                None,
+                &InfobaseSelector::Default,
+            )
+            .expect("ordinary config loading still follows aliases")
+            .config
+            .base_path,
+            project
+        );
+        assert!(matches!(
+            super::load_declared_infobases(&alias, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+            Err(ConfigLoadError::ReadError(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_infobases_refuse_a_directory_aba_after_the_primary_recheck() {
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join(super::DEFAULT_CONFIG_FILE_NAME),
+            "format: DESIGNER\n",
+        )
+        .unwrap();
+        let held = root.join("held-project");
+        let during = project.clone();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::AfterProjectRecheck) {
+                    std::fs::rename(&during, &held).unwrap();
+                    std::fs::rename(&held, &during).unwrap();
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert!(matches!(result, Err(ConfigLoadError::ReadError(_))));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn config_route_notifications_require_a_confirmed_native_filesystem() {
+        // SAFETY: statfs contains only integer fields and fixed integer arrays;
+        // a zeroed value is valid input to the pure filesystem classifier.
+        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "linux")]
+        {
+            for kind in [
+                0xef53_u64,
+                0x5846_5342,
+                0x9123_683e,
+                0x0102_1994,
+                0x8584_58f6,
+            ] {
+                filesystem.f_type = kind as _;
+                assert!(super::ConfigRouteChanges::filesystem_supported(&filesystem));
+            }
+            for kind in [
+                0x6969_u64,
+                0xff53_4d42,
+                0xfe53_4d42,
+                0x6573_5546,
+                0x794c_7630,
+                0,
+            ] {
+                filesystem.f_type = kind as _;
+                assert!(!super::ConfigRouteChanges::filesystem_supported(&filesystem),
+                    "remote, userspace, overlay and unknown filesystems do not prove native route notifications");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for name in [b"apfs".as_slice(), b"hfs".as_slice()] {
+                filesystem.f_fstypename.fill(0);
+                for (slot, byte) in filesystem.f_fstypename.iter_mut().zip(name) {
+                    *slot = *byte as libc::c_char;
+                }
+                filesystem.f_flags = libc::MNT_LOCAL as u32;
+                assert!(super::ConfigRouteChanges::filesystem_supported(&filesystem));
+                filesystem.f_flags = 0;
+                assert!(!super::ConfigRouteChanges::filesystem_supported(
+                    &filesystem
+                ));
+            }
+            for name in [b"nfs".as_slice(), b"smbfs", b"osxfuse", b"unknown", b""] {
+                filesystem.f_fstypename.fill(0);
+                for (slot, byte) in filesystem.f_fstypename.iter_mut().zip(name) {
+                    *slot = *byte as libc::c_char;
+                }
+                filesystem.f_flags = libc::MNT_LOCAL as u32;
+                assert!(!super::ConfigRouteChanges::filesystem_supported(
+                    &filesystem
+                ));
+            }
+            filesystem.f_fstypename.fill(b'a' as libc::c_char);
+            assert!(
+                !super::ConfigRouteChanges::filesystem_supported(&filesystem),
+                "an unterminated native name is not an admitted filesystem"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn config_route_move_witness_stays_invalid_after_rechecking() {
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let ancestor = root.join("ancestor");
+        let project = ancestor.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let route = super::CapturedConfigRoute::capture(&project).unwrap();
+        let held = root.join("held-ancestor");
+        std::fs::rename(&ancestor, &held).unwrap();
+        std::fs::rename(&held, &ancestor).unwrap();
+        assert!(
+            super::ConfigObjectStamp::read(&route.project().file).unwrap() == route.project().stamp,
+            "only an ancestor was moved"
+        );
+        for _ in 0..2 {
+            assert!(
+                matches!(route.recheck(), Err(ConfigLoadError::ReadError(_))),
+                "an observed ancestor move stays invalid even if a native event was retrieved"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn declared_infobases_refuse_an_ancestor_exchange_without_a_named_declaration_gap() {
+        use super::DeclaredReadPoint;
+        use std::ffi::CString;
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+
+        fn exchange_directories(left: &Path, right: &Path) {
+            let left = CString::new(left.as_os_str().as_bytes()).unwrap();
+            let right = CString::new(right.as_os_str().as_bytes()).unwrap();
+            // SAFETY: both absolute names are live NUL-terminated strings. The
+            // same-volume exchange is atomic; no missing-owner interval is used.
+            #[cfg(target_os = "macos")]
+            let status =
+                unsafe { libc::renamex_np(left.as_ptr(), right.as_ptr(), libc::RENAME_SWAP) };
+            // SAFETY: renameat2 receives live absolute names and valid AT_FDCWD
+            // sentinels. The syscall avoids a libc-symbol-version dependency.
+            #[cfg(target_os = "linux")]
+            let status = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    left.as_ptr(),
+                    libc::AT_FDCWD,
+                    right.as_ptr(),
+                    libc::RENAME_EXCHANGE,
+                )
+            };
+            assert_eq!(
+                status,
+                0,
+                "the causal test requires real atomic directory exchange: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        fn assert_named_owner_declares(project: &Path, primary: &[u8], local: &[u8]) {
+            let actual_primary = fs::read(project.join(super::DEFAULT_CONFIG_FILE_NAME)).unwrap();
+            let actual_local = fs::read(project.join(LOCAL_CONFIG_FILE_NAME)).unwrap();
+            assert!(
+                actual_primary == primary || actual_local == local,
+                "the named owner must declare the same base at every controlled step"
+            );
+        }
+
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let original_ancestor = root.join("original-ancestor");
+        let decoy_ancestor = root.join("decoy-ancestor");
+        let project = original_ancestor.join("project");
+        let held_project = decoy_ancestor.join("project");
+        let base = root.join("base");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&held_project).unwrap();
+        let connection = format!("File={}", base.display()).replace('\'', "''");
+        let declaring_primary = format!("infobase:\n  connection: '{connection}'\n").into_bytes();
+        let declaring_local =
+            format!("infobases:\n  origin:\n    connection: '{connection}'\n").into_bytes();
+        for path in [&project, &held_project] {
+            fs::write(
+                path.join(super::DEFAULT_CONFIG_FILE_NAME),
+                "format: DESIGNER\n",
+            )
+            .unwrap();
+            fs::write(path.join(LOCAL_CONFIG_FILE_NAME), &declaring_local).unwrap();
+        }
+        let held_directory = super::open_config_entry(&project, true).unwrap();
+        let project_stamp = super::ConfigObjectStamp::read(&held_directory).unwrap();
+        assert_named_owner_declares(&project, &declaring_primary, &declaring_local);
+        let during = project.clone();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                assert_named_owner_declares(&during, &declaring_primary, &declaring_local);
+                match point {
+                    DeclaredReadPoint::ProjectCaptured => {
+                        exchange_directories(&original_ancestor, &decoy_ancestor);
+                        assert_named_owner_declares(&during, &declaring_primary, &declaring_local);
+                        // B becomes empty before its capture through the held P fd.
+                        // Its existing inode and the P directory entries stay put.
+                        fs::write(held_project.join(LOCAL_CONFIG_FILE_NAME), "infobases: {}\n")
+                            .unwrap();
+                    }
+                    DeclaredReadPoint::AfterProjectRecheck => {
+                        // Restore a declaration in the held original P before it
+                        // returns to the named route, without changing P's entries.
+                        fs::write(
+                            held_project.join(super::DEFAULT_CONFIG_FILE_NAME),
+                            &declaring_primary,
+                        )
+                        .unwrap();
+                        assert_named_owner_declares(&during, &declaring_primary, &declaring_local);
+                        exchange_directories(&original_ancestor, &decoy_ancestor);
+                    }
+                    DeclaredReadPoint::LocalCaptured | DeclaredReadPoint::BeforeRecheck => {}
+                }
+                assert_named_owner_declares(&during, &declaring_primary, &declaring_local);
+                assert!(
+                    super::ConfigObjectStamp::read(&held_directory).unwrap() == project_stamp,
+                    "only an ancestor is exchanged; the held project directory stamp is unchanged"
+                );
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        match result {
+            Err(ConfigLoadError::ReadError(_)) => {}
+            Ok(declared) => panic!(
+                "a continuously declaring named owner was accepted as {} declarations through ancestor ABA",
+                declared.len()
+            ),
+            Err(error) => panic!("the causal fixture produced an unrelated error: {error}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn declared_infobases_hold_the_windows_route_and_captured_files_against_mutation() {
+        let directory = tempdir().unwrap();
+        let root = canonical(directory.path());
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let primary = project.join(super::DEFAULT_CONFIG_FILE_NAME);
+        let local = project.join(LOCAL_CONFIG_FILE_NAME);
+        std::fs::write(&primary, "format: DESIGNER\n").unwrap();
+        std::fs::write(&local, "infobases:\n  origin:\n    connection: File=ib\n").unwrap();
+        let during = project.clone();
+        let held = root.join("held-project");
+        let local_after_read = local.clone();
+        let held_after_read = held.clone();
+        let result = super::with_declared_read_hook(
+            move |point| {
+                if matches!(point, super::DeclaredReadPoint::BeforeRecheck) {
+                    assert!(std::fs::write(&primary, "null\n").is_err());
+                    assert!(std::fs::remove_file(&primary).is_err());
+                    assert!(std::fs::write(&local, "infobases: {}\n").is_err());
+                    assert!(std::fs::remove_file(&local).is_err());
+                    assert!(std::fs::rename(&during, &held).is_err());
+                }
+            },
+            || super::load_declared_infobases(&project, super::DEFAULT_CONFIG_FILE_NAME.as_ref()),
+        );
+        assert_eq!(result.unwrap().len(), 1);
+        std::fs::remove_file(local_after_read).expect("the read releases its sharing restriction");
+        std::fs::rename(&project, held_after_read)
+            .expect("the read releases its directory binding");
     }
 }

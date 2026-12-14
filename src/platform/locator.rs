@@ -19,6 +19,12 @@ pub enum UtilityType {
     EdtCli,
     /// `webinst`
     Webinst,
+    /// `ibsrv`
+    Ibsrv,
+    /// `ragent`: агент кластера, который поднимает раннер. `ras` и `rac` лежат рядом с ним.
+    Ragent,
+    /// `rac`: client of the cluster administration server.
+    Rac,
 }
 
 impl UtilityType {
@@ -30,6 +36,9 @@ impl UtilityType {
             Self::Ibcmd => executable_name_for("ibcmd"),
             Self::EdtCli => executable_name_for("1cedtcli"),
             Self::Webinst => executable_name_for("webinst"),
+            Self::Ibsrv => executable_name_for("ibsrv"),
+            Self::Ragent => executable_name_for("ragent"),
+            Self::Rac => executable_name_for("rac"),
         }
     }
 
@@ -47,6 +56,8 @@ impl UtilityType {
             Self::V8 => "full client",
             Self::V8C => "thin client",
             Self::Ibcmd => "server tools",
+            Self::Ibsrv => "server tools",
+            Self::Ragent | Self::Rac => "1C:Enterprise server",
             Self::Webinst => "web server extensions",
             Self::EdtCli => "EDT CLI",
         }
@@ -71,6 +82,17 @@ pub struct PlatformVersion {
     /// Build version component.
     pub build: u32,
 }
+
+/// Первая поддерживаемая платформа (`INV.PLATFORM.A-PLATFORM-BELOW-THE-MINIMUM-IS-REFUSED`):
+/// решение владельца, граница проверена запуском всех исполнителей (замер «Раннер на
+/// 8.3.24–8.3.26»). Ниже неё у `push` нет частичной загрузки, а незнакомая команда может
+/// не отказать, а зависнуть.
+pub const MINIMUM_PLATFORM: PlatformVersion = PlatformVersion {
+    major: 8,
+    minor: 3,
+    patch: 24,
+    build: 0,
+};
 
 impl PlatformVersion {
     /// Parse a strict `major.minor.patch.build` string.
@@ -211,6 +233,63 @@ pub enum PlatformResolutionPolicy {
     Strict,
 }
 
+/// Значение `tools.platform.version`: маска версии или `sources` — выпуск по формату
+/// исходников без отката на новейшую (`INV.PLATFORM.A-MISSING-RELEASE-OF-THE-SOURCES-FORMAT-IS-REFUSED`).
+/// Разбирается только здесь: строку `sources` больше никто не сравнивает.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformVersionSetting {
+    /// Маска версии.
+    Mask(PlatformVersionRequirement),
+    /// Выпуск, который пишет формат исходников основного набора; нет его — отказ.
+    Sources,
+}
+
+impl PlatformVersionSetting {
+    /// Значение ключа, которое включает выбор выпуска по формату исходников.
+    pub const SOURCES: &'static str = "sources";
+
+    /// Маска или `sources`; `None` — значение не годится ни для того, ни для другого.
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.trim() == Self::SOURCES {
+            return Some(Self::Sources);
+        }
+        PlatformVersionRequirement::parse(value).map(Self::Mask)
+    }
+}
+
+impl fmt::Display for PlatformVersionSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mask(mask) => mask.fmt(f),
+            Self::Sources => f.write_str(Self::SOURCES),
+        }
+    }
+}
+
+/// Как формат исходников проекта выбирает выпуск платформы.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SourceFormatRelease {
+    /// Не выбирает: версию задали маской или путём, или формата нет.
+    #[default]
+    Unused,
+    /// Версию ничто не задало: выпуски формата, новейшие первыми; ни одного нет среди
+    /// установок — берётся новейшая.
+    Preferred(Vec<PlatformVersionRequirement>),
+    /// `tools.platform.version: sources`: выпуск формата обязателен, без него — отказ.
+    Required(RequiredRelease),
+}
+
+/// Обязательный выпуск формата исходников и то, что о формате известно для отказа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredRelease {
+    /// Выпуски, которые пишут формат, новейшие первыми; пусто — раннер такого не знает.
+    pub releases: Vec<PlatformVersionRequirement>,
+    /// Формат, файл и выпуск — в форме ответа.
+    pub source_format: SourceFormatInfo,
+    /// Почему файл формата не прочитан, если не прочитан.
+    pub unreadable: Option<String>,
+}
+
 /// Inputs used to construct a locator with OS-default discovery roots.
 #[derive(Debug, Clone, Default)]
 pub struct LocatorOptions {
@@ -224,7 +303,14 @@ pub struct LocatorOptions {
     pub edt_hint: Option<PathBuf>,
     /// Optional EDT discovery version.
     pub edt_version: Option<EdtVersion>,
+    /// Выбор выпуска по формату исходников проекта.
+    pub source_format: SourceFormatRelease,
 }
+
+use crate::domain::platforms::{
+    InstalledComponents, PlatformChoice, PlatformInstallation, PlatformReleaseRefusal,
+    SourceFormatInfo,
+};
 
 /// Typed origin of a resolved executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,6 +336,23 @@ pub struct UtilityLocation {
     pub source: ResolutionSource,
     /// Canonical root shared by sibling executables from this installation.
     pub installation_root: PathBuf,
+    /// Почему выбрана эта версия.
+    pub chosen_by: PlatformChoice,
+}
+
+impl UtilityLocation {
+    fn chosen(self, chosen_by: PlatformChoice) -> Self {
+        Self { chosen_by, ..self }
+    }
+}
+
+/// Причина выбора по найденному требованию: маска задала версию, иначе взята новейшая.
+fn chosen_by_requirement(required: Option<&PlatformVersionRequirement>) -> PlatformChoice {
+    if required.is_some() {
+        PlatformChoice::Version
+    } else {
+        PlatformChoice::Newest
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -296,6 +399,118 @@ pub enum LocatorError {
         utility: UtilityType,
         installation_root: PathBuf,
     },
+    #[error(
+        "utility '{utility}' at '{}' has platform version {found}; the runner supports platform {}.{}.{} and newer: install a newer platform or point tools.platform to it",
+        path.display(),
+        MINIMUM_PLATFORM.major,
+        MINIMUM_PLATFORM.minor,
+        MINIMUM_PLATFORM.patch
+    )]
+    BelowMinimumPlatform {
+        utility: UtilityType,
+        path: PathBuf,
+        found: PlatformVersion,
+    },
+    /// `tools.platform.version: sources`, а выпуска формата исходников среди установок нет.
+    #[error("{0}")]
+    PlatformReleaseMissing(Box<PlatformReleaseMissing>),
+}
+
+impl LocatorError {
+    /// Отказ выпуска формата исходников: он один на все утилиты платформы, и вызывающий
+    /// обязан донести его до ответа как есть, а не пересказом.
+    pub const fn platform_release(&self) -> Option<&PlatformReleaseMissing> {
+        match self {
+            Self::PlatformReleaseMissing(missing) => Some(missing),
+            Self::NotFound { .. }
+            | Self::StrictBoundaryNotFound { .. }
+            | Self::UnknownVersion { .. }
+            | Self::VersionMismatch { .. }
+            | Self::MissingSibling { .. }
+            | Self::BelowMinimumPlatform { .. } => None,
+        }
+    }
+}
+
+/// Выпуска формата исходников нет среди установок, по которым его искали.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformReleaseMissing {
+    pub required: RequiredRelease,
+    /// Установки, среди которых искали, новейшие первыми: по ним решён отказ.
+    pub installations: Vec<InstalledPlatform>,
+}
+
+impl PlatformReleaseMissing {
+    /// Отказ в форме ответа: формат исходников и опись установок.
+    pub fn refusal(&self) -> PlatformReleaseRefusal {
+        PlatformReleaseRefusal {
+            source_format: self.required.source_format.clone(),
+            installations: self
+                .installations
+                .iter()
+                .map(PlatformInstallation::from)
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Display for PlatformReleaseMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let format = &self.required.source_format;
+        let file = format.file.display();
+        let installed = if self.installations.is_empty() {
+            "no 1C platform installation was found".to_owned()
+        } else {
+            format!(
+                "installed {}",
+                name_versions(
+                    &self
+                        .installations
+                        .iter()
+                        .map(|installation| &installation.version)
+                        .collect::<Vec<_>>()
+                )
+            )
+        };
+        const MASK: &str = "set tools.platform.version to a mask";
+        match (
+            self.required.unreadable.as_deref(),
+            format.version.as_deref(),
+            self.required.releases.first(),
+        ) {
+            (Some(error), _, _) => write!(
+                f,
+                "the sources format in '{file}' could not be read: {error}; the platform release is not chosen; {installed}; {MASK}"
+            ),
+            (None, None, _) => write!(
+                f,
+                "the sources format in '{file}' is not recognized: its root names no format version; the platform release is not chosen; {installed}; {MASK}"
+            ),
+            (None, Some(version), None) => write!(
+                f,
+                "the sources format {version} in '{file}' is not known to the runner: no measured platform release writes it; {installed}; {MASK}"
+            ),
+            (None, Some(version), Some(release)) => write!(
+                f,
+                "the sources format {version} in '{file}' is written by platform {release}, which is not installed: {installed}; another release does not count, even one writing the same format; install {release} or {MASK}"
+            ),
+        }
+    }
+}
+
+impl From<&InstalledPlatform> for PlatformInstallation {
+    fn from(installed: &InstalledPlatform) -> Self {
+        Self {
+            version: installed.version.to_string(),
+            root: installed.root.clone(),
+            components: InstalledComponents {
+                designer: installed.has(UtilityType::V8),
+                thin_client: installed.has(UtilityType::V8C),
+                ibcmd: installed.has(UtilityType::Ibcmd),
+                web_extension: installed.has(UtilityType::Webinst),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +547,10 @@ pub struct Locator {
     platform_policy: PlatformResolutionPolicy,
     edt_hint: Option<PathBuf>,
     edt_version: Option<EdtVersion>,
+    source_format: SourceFormatRelease,
+    /// Выпуск формата, найденный среди установок; считается один раз: выпуск закреплён за
+    /// всеми утилитами, а установки за время команды не меняются.
+    format_release: Option<Option<PlatformVersionRequirement>>,
     cache: HashMap<(UtilityType, Option<String>), UtilityLocation>,
     platform_roots: Vec<PathBuf>,
     edt_roots: Vec<PathBuf>,
@@ -348,12 +567,104 @@ impl Locator {
             platform_policy: options.platform_policy,
             edt_hint: options.edt_hint,
             edt_version: options.edt_version,
+            source_format: options.source_format,
+            format_release: None,
             cache: HashMap::new(),
             platform_roots: default_platform_roots(),
             edt_roots: default_edt_roots(),
             path_roots: captured_path_roots(),
             pinned_platform: None,
         }
+    }
+
+    /// Установки платформы под указанным путём или, без него, в корнях по умолчанию
+    /// и в канонических каталогах версий утилит из `PATH`. Новейшие первыми.
+    pub fn installations(&self) -> Vec<InstalledPlatform> {
+        if let Some(hint) = self.platform_hint.as_deref() {
+            return hinted_installations(hint);
+        }
+
+        let mut found = installed_platforms(&self.platform_roots);
+        for utility in INVENTORIED_COMPONENTS {
+            for candidate in path_candidates(utility, &self.path_roots) {
+                if !is_valid_executable(&candidate.path) {
+                    continue;
+                }
+                // Ссылка в PATH числится установкой той версии, куда ведёт.
+                let Ok(canonical) = std::fs::canonicalize(&candidate.path) else {
+                    continue;
+                };
+                let canonical = normalize_windows_verbatim_path(&canonical);
+                record_installation(&installation_root_for_executable(&canonical), &mut found);
+            }
+        }
+        sort_installations(found)
+    }
+
+    /// The administration server can demand a different exact release from the tools used
+    /// for source sets. Try the configured preference first and keep only eligible releases.
+    pub(crate) fn rac_candidates(&mut self) -> Result<Vec<PathBuf>, LocatorError> {
+        let utility = UtilityType::Rac;
+        let preferred = self.locate(utility)?;
+        let required = match self.source_format {
+            SourceFormatRelease::Required(_) => self.format_release()?,
+            SourceFormatRelease::Unused | SourceFormatRelease::Preferred(_) => None,
+        };
+        let required = required
+            .as_ref()
+            .or(self.effective_platform_version_requirement());
+        let boundary = self
+            .platform_hint
+            .as_deref()
+            .filter(|_| self.platform_policy == PlatformResolutionPolicy::Strict)
+            .map(strict_candidate_boundary);
+        let mut candidates = canonical_candidates(
+            utility,
+            self.platform_candidates(utility),
+            boundary.as_deref(),
+        );
+        candidates.retain(|candidate| match candidate.version.as_ref() {
+            Some(UtilityVersion::Platform(version)) => {
+                *version >= MINIMUM_PLATFORM && required.is_none_or(|mask| mask.matches(version))
+            }
+            _ => false,
+        });
+        candidates
+            .sort_by(|left, right| compare_versions(right.version.as_ref(), left.version.as_ref()));
+        let mut paths = vec![preferred.path];
+        for candidate in candidates {
+            if !paths.contains(&candidate.path) {
+                paths.push(candidate.path);
+            }
+        }
+        Ok(paths)
+    }
+
+    fn platform_candidates(&self, utility: UtilityType) -> Vec<Candidate> {
+        if let Some(hint) = self.platform_hint.as_deref() {
+            let resolution = match self.platform_policy {
+                PlatformResolutionPolicy::Lenient => FileHintSiblingResolution::Lexical,
+                PlatformResolutionPolicy::Strict => {
+                    FileHintSiblingResolution::CanonicalInstallation
+                }
+            };
+            let mut candidates = explicit_direct_candidates(hint, utility, resolution);
+            if hint.is_dir() {
+                candidates.extend(platform_candidates_any_version(
+                    utility,
+                    self.platform_hint.as_slice(),
+                    ResolutionSource::Explicit,
+                ));
+            }
+            return candidates;
+        }
+        let mut candidates = platform_candidates_any_version(
+            utility,
+            &self.platform_roots,
+            ResolutionSource::DefaultRoot,
+        );
+        candidates.extend(path_candidates(utility, &self.path_roots));
+        candidates
     }
 
     /// Resolve an executable path for the requested utility.
@@ -372,6 +683,7 @@ impl Locator {
         } else {
             self.locate_edt(utility)?
         };
+        refuse_below_minimum(&selected)?;
         self.cache.insert(cache_key, selected.clone());
         Ok(selected)
     }
@@ -398,7 +710,13 @@ impl Locator {
         };
         let current = match (utility, self.platform_policy, self.pinned_platform.as_ref()) {
             (
-                UtilityType::V8 | UtilityType::V8C | UtilityType::Ibcmd | UtilityType::Webinst,
+                UtilityType::V8
+                | UtilityType::V8C
+                | UtilityType::Ibcmd
+                | UtilityType::Ibsrv
+                | UtilityType::Ragent
+                | UtilityType::Rac
+                | UtilityType::Webinst,
                 PlatformResolutionPolicy::Strict,
                 Some(pinned),
             ) => select_pinned_candidate(
@@ -408,7 +726,13 @@ impl Locator {
                 &pinned.root,
             ),
             (
-                UtilityType::V8 | UtilityType::V8C | UtilityType::Ibcmd | UtilityType::Webinst,
+                UtilityType::V8
+                | UtilityType::V8C
+                | UtilityType::Ibcmd
+                | UtilityType::Ibsrv
+                | UtilityType::Ragent
+                | UtilityType::Rac
+                | UtilityType::Webinst,
                 PlatformResolutionPolicy::Strict,
                 None,
             ) => {
@@ -421,7 +745,13 @@ impl Locator {
                 )
             }
             (
-                UtilityType::V8 | UtilityType::V8C | UtilityType::Ibcmd | UtilityType::Webinst,
+                UtilityType::V8
+                | UtilityType::V8C
+                | UtilityType::Ibcmd
+                | UtilityType::Ibsrv
+                | UtilityType::Ragent
+                | UtilityType::Rac
+                | UtilityType::Webinst,
                 PlatformResolutionPolicy::Lenient,
                 Some(_) | None,
             ) => select_candidate(
@@ -437,6 +767,7 @@ impl Locator {
             ) => select_edt_candidate(vec![candidate], utility, None),
         }?;
 
+        let current = current.chosen(cached.chosen_by);
         (current == *cached).then_some(current)
     }
 
@@ -478,12 +809,21 @@ impl Locator {
             platform_policy,
             edt_hint,
             edt_version,
+            source_format: SourceFormatRelease::Unused,
+            format_release: None,
             cache: HashMap::new(),
             platform_roots,
             edt_roots,
             path_roots,
             pinned_platform: None,
         }
+    }
+
+    /// Поиск с выбором выпуска по формату исходников: так его строят тесты вне модуля.
+    #[cfg(test)]
+    pub(crate) fn with_source_format(mut self, source_format: SourceFormatRelease) -> Self {
+        self.source_format = source_format;
+        self
     }
 
     fn version_requirement_string(&self, utility: UtilityType) -> Option<String> {
@@ -513,13 +853,27 @@ impl Locator {
 
     fn locate_platform(&mut self, utility: UtilityType) -> Result<UtilityLocation, LocatorError> {
         if self.platform_policy == PlatformResolutionPolicy::Strict {
+            // Закреплённая установка при `sources` — установка выпуска формата: её и называет
+            // причина выбора.
+            let release = match self.source_format {
+                SourceFormatRelease::Required(_) => self.format_release.clone().flatten(),
+                SourceFormatRelease::Unused | SourceFormatRelease::Preferred(_) => None,
+            };
             if let Some(pinned) = self.pinned_platform.as_ref() {
+                let required = release
+                    .as_ref()
+                    .or(self.effective_platform_version_requirement());
+                let chosen_by = match release {
+                    Some(_) => PlatformChoice::SourceFormat,
+                    None => chosen_by_requirement(required),
+                };
                 return select_pinned_candidate(
                     utility,
                     pinned_platform_candidates(utility, pinned),
-                    self.effective_platform_version_requirement(),
+                    required,
                     &pinned.root,
                 )
+                .map(|location| location.chosen(chosen_by))
                 .ok_or_else(|| LocatorError::MissingSibling {
                     utility,
                     installation_root: pinned.root.clone(),
@@ -527,51 +881,34 @@ impl Locator {
             }
         }
 
-        let direct_explicit_candidates = self
-            .platform_hint
-            .as_deref()
-            .map(|hint| {
-                explicit_direct_candidates(
-                    hint,
-                    utility,
-                    match self.platform_policy {
-                        PlatformResolutionPolicy::Lenient => FileHintSiblingResolution::Lexical,
-                        PlatformResolutionPolicy::Strict => {
-                            FileHintSiblingResolution::CanonicalInstallation
-                        }
-                    },
-                )
-            })
-            .unwrap_or_default();
         let strict_boundary = match self.platform_policy {
             PlatformResolutionPolicy::Lenient => None,
             PlatformResolutionPolicy::Strict => {
                 self.platform_hint.as_deref().map(strict_candidate_boundary)
             }
         };
-        let versioned_explicit_candidates = self
-            .platform_hint
-            .as_deref()
-            .filter(|hint| hint.is_dir())
-            .map(|hint| {
-                platform_candidates_any_version(
-                    utility,
-                    std::slice::from_ref(&hint.to_path_buf()),
-                    ResolutionSource::Explicit,
-                )
-            })
-            .unwrap_or_default();
+        let candidates = self.platform_candidates(utility);
 
         if self.platform_hint.is_some() {
-            let mut explicit_candidates = direct_explicit_candidates;
-            explicit_candidates.extend(versioned_explicit_candidates);
-            let required = self.effective_platform_version_requirement();
+            // `sources` и путь: выпуск формата обязателен и под путём, при любом `strict`.
+            let release = match self.source_format {
+                SourceFormatRelease::Required(_) => self.format_release()?,
+                SourceFormatRelease::Unused | SourceFormatRelease::Preferred(_) => None,
+            };
+            let chosen_by = match release {
+                Some(_) => PlatformChoice::SourceFormat,
+                None => chosen_by_requirement(self.effective_platform_version_requirement()),
+            };
+            let required = release
+                .as_ref()
+                .or(self.effective_platform_version_requirement());
             if let Some(location) = select_candidate(
                 utility,
-                explicit_candidates.clone(),
+                candidates.clone(),
                 required,
                 strict_boundary.as_deref(),
             ) {
+                let location = location.chosen(chosen_by);
                 self.pin_platform(&location);
                 return Ok(location);
             }
@@ -579,7 +916,7 @@ impl Locator {
                 PlatformResolutionPolicy::Strict => Err(strict_resolution_error(
                     utility,
                     self.platform_hint.as_deref(),
-                    explicit_candidates,
+                    candidates,
                     required,
                     strict_boundary.as_deref(),
                 )),
@@ -599,13 +936,18 @@ impl Locator {
             };
         }
 
-        let mut candidates = platform_candidates_any_version(
-            utility,
-            &self.platform_roots,
-            ResolutionSource::DefaultRoot,
-        );
-        candidates.extend(path_candidates(utility, &self.path_roots));
-        let required = self.effective_platform_version_requirement();
+        let (required, chosen_by) = match self.effective_platform_version_requirement() {
+            Some(required) => (Some(required.clone()), PlatformChoice::Version),
+            // Версию ничто не задало: решает формат исходников, если его выпуск установлен.
+            // Выпуск закрепляется за всеми утилитами: компонента, которого в нём нет, нет
+            // вовсе — иначе утилита другого выпуска переписала бы формат. При `sources`
+            // выпуска нет — отказ раньше выбора кандидата и проверки минимума.
+            None => match self.format_release()? {
+                Some(release) => (Some(release), PlatformChoice::SourceFormat),
+                None => (None, PlatformChoice::Newest),
+            },
+        };
+        let required = required.as_ref();
         let location = select_candidate(utility, candidates, required, None).ok_or_else(|| {
             LocatorError::NotFound {
                 utility,
@@ -617,8 +959,47 @@ impl Locator {
                 ),
             }
         })?;
+        let location = location.chosen(chosen_by);
         self.pin_platform(&location);
         Ok(location)
+    }
+
+    /// Новейший выпуск формата исходников, у которого есть установка там, где ищет поиск, —
+    /// любой утилиты платформы. Компонент ищут только в нём. `Ok(None)` — формат выпуск не
+    /// выбирает или, по умолчанию, его выпуска нет; при `sources` отсутствие выпуска —
+    /// отказ с описью тех же установок, по которым он решён
+    /// (`INV.PLATFORM.A-MISSING-RELEASE-OF-THE-SOURCES-FORMAT-IS-REFUSED`).
+    fn format_release(&mut self) -> Result<Option<PlatformVersionRequirement>, LocatorError> {
+        let releases = match &self.source_format {
+            SourceFormatRelease::Unused => return Ok(None),
+            SourceFormatRelease::Preferred(releases) => releases,
+            SourceFormatRelease::Required(required) => &required.releases,
+        };
+        // Отказ не запоминается: его опись считается заново, а найденный выпуск — нет.
+        if let Some(found) = &self.format_release {
+            return Ok(found.clone());
+        }
+        let mut installations = self.installations();
+        // Пустой каталог версии не подтверждает, что её выпуск установлен.
+        installations.retain(|installed| !installed.components.is_empty());
+        let found = releases
+            .iter()
+            .find(|release| {
+                installations
+                    .iter()
+                    .any(|installation| release.matches(&installation.version))
+            })
+            .cloned();
+        if let (None, SourceFormatRelease::Required(required)) = (&found, &self.source_format) {
+            return Err(LocatorError::PlatformReleaseMissing(Box::new(
+                PlatformReleaseMissing {
+                    required: required.clone(),
+                    installations,
+                },
+            )));
+        }
+        self.format_release = Some(found.clone());
+        Ok(found)
     }
 
     fn pin_platform(&mut self, location: &UtilityLocation) {
@@ -667,6 +1048,21 @@ impl Locator {
                 detail: None,
             },
         )
+    }
+}
+
+/// Отказ утилите платформы ниже минимума. Все запуски платформы получают путь отсюда, поэтому
+/// отказ приходит раньше запуска; версии в пути нет — судить не о чем, утилита проходит.
+fn refuse_below_minimum(location: &UtilityLocation) -> Result<(), LocatorError> {
+    match &location.version {
+        Some(UtilityVersion::Platform(found)) if *found < MINIMUM_PLATFORM => {
+            Err(LocatorError::BelowMinimumPlatform {
+                utility: location.utility,
+                path: location.path.clone(),
+                found: found.clone(),
+            })
+        }
+        Some(UtilityVersion::Platform(_) | UtilityVersion::Edt(_)) | None => Ok(()),
     }
 }
 
@@ -793,18 +1189,29 @@ fn platform_candidates_any_version(
     candidates
 }
 
-/// Установка платформы, найденная в корне поиска: версия и состав компонентов.
-#[derive(Debug, Clone)]
-struct InstalledPlatform {
-    version: PlatformVersion,
+/// Установка платформы, найденная в корне поиска: версия, каталог и состав компонентов.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPlatform {
+    pub version: PlatformVersion,
+    /// Каталог версии, где установка найдена первой.
+    pub root: PathBuf,
     components: Vec<UtilityType>,
 }
 
+impl InstalledPlatform {
+    /// Есть ли в установке этот компонент.
+    pub fn has(&self, utility: UtilityType) -> bool {
+        self.components.contains(&utility)
+    }
+}
+
 /// Компоненты, состав которых различает опись.
-const INVENTORIED_COMPONENTS: [UtilityType; 4] = [
+const INVENTORIED_COMPONENTS: [UtilityType; 6] = [
     UtilityType::V8,
     UtilityType::V8C,
     UtilityType::Ibcmd,
+    UtilityType::Ibsrv,
+    UtilityType::Ragent,
     UtilityType::Webinst,
 ];
 
@@ -833,6 +1240,39 @@ fn hinted_installations(hint: &Path) -> Vec<InstalledPlatform> {
     if hint.is_file() {
         record_installation(&installation_root_for_executable(hint), &mut found);
         return sort_installations(found);
+    }
+    if hint.is_dir() {
+        let canonical = canonical_boundary(hint);
+        if let Some(root) = canonical.parent().filter(|_| {
+            canonical
+                .file_name()
+                .is_some_and(|name| executable_component_matches(name, "bin"))
+        }) {
+            if let Some(version) = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(PlatformVersion::parse_strict)
+            {
+                // Опись учитывает только утилиты, доступные через указанный bin.
+                let components: Vec<_> = INVENTORIED_COMPONENTS
+                    .into_iter()
+                    .filter(|&utility| {
+                        let candidates =
+                            direct_candidates(hint, utility, ResolutionSource::Explicit);
+                        canonical_candidates(utility, candidates, Some(root))
+                            .iter()
+                            .any(|candidate| candidate.installation_root == root)
+                    })
+                    .collect();
+                if !components.is_empty() {
+                    found.push(InstalledPlatform {
+                        version,
+                        root: root.to_path_buf(),
+                        components,
+                    });
+                }
+            }
+        }
     }
     record_installation(hint, &mut found);
     if let Ok(entries) = std::fs::read_dir(hint) {
@@ -873,6 +1313,9 @@ fn record_installation(dir: &Path, found: &mut Vec<InstalledPlatform>) {
 
     match found.iter_mut().find(|known| known.version == version) {
         Some(known) => {
+            if known.components.is_empty() && !components.is_empty() {
+                known.root = dir.to_path_buf();
+            }
             for component in components {
                 if !known.components.contains(&component) {
                     known.components.push(component);
@@ -881,6 +1324,7 @@ fn record_installation(dir: &Path, found: &mut Vec<InstalledPlatform>) {
         }
         None => found.push(InstalledPlatform {
             version,
+            root: dir.to_path_buf(),
             components,
         }),
     }
@@ -1171,6 +1615,7 @@ fn choose_candidate(
             version: chosen.version,
             source: chosen.source,
             installation_root: chosen.installation_root,
+            chosen_by: chosen_by_requirement(required),
         })
 }
 
@@ -1338,15 +1783,28 @@ fn executable_component_matches(actual: &std::ffi::OsStr, expected: &str) -> boo
     }
 }
 
+/// Версия платформы, которой принадлежит исполняемый файл, — по каталогу установки;
+/// `None`, если путь её не называет.
+pub fn platform_version_of(utility: UtilityType, executable: &Path) -> Option<PlatformVersion> {
+    match infer_version(utility, executable)? {
+        UtilityVersion::Platform(version) => Some(version),
+        UtilityVersion::Edt(_) => None,
+    }
+}
+
 fn infer_version(utility: UtilityType, path: &Path) -> Option<UtilityVersion> {
     let installation_root = installation_root_for_executable(path);
     let version_text = installation_root.file_name().and_then(|name| name.to_str());
     match utility {
-        UtilityType::V8 | UtilityType::V8C | UtilityType::Ibcmd | UtilityType::Webinst => {
-            version_text
-                .and_then(PlatformVersion::parse_strict)
-                .map(UtilityVersion::Platform)
-        }
+        UtilityType::V8
+        | UtilityType::V8C
+        | UtilityType::Ibcmd
+        | UtilityType::Ibsrv
+        | UtilityType::Ragent
+        | UtilityType::Rac
+        | UtilityType::Webinst => version_text
+            .and_then(PlatformVersion::parse_strict)
+            .map(UtilityVersion::Platform),
         UtilityType::EdtCli => version_text
             .and_then(EdtVersion::parse_lenient)
             .map(UtilityVersion::Edt),
@@ -1354,22 +1812,17 @@ fn infer_version(utility: UtilityType, path: &Path) -> Option<UtilityVersion> {
 }
 
 fn is_valid_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
         std::fs::metadata(path)
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     }
 
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 
@@ -1380,6 +1833,9 @@ fn executable_name_for(base: &'static str) -> &'static str {
             "1cv8" => "1cv8.exe",
             "1cv8c" => "1cv8c.exe",
             "ibcmd" => "ibcmd.exe",
+            "ibsrv" => "ibsrv.exe",
+            "ragent" => "ragent.exe",
+            "rac" => "rac.exe",
             "1cedtcli" => "1cedtcli.exe",
             "webinst" => "webinst.exe",
             _ => base,
@@ -1392,13 +1848,43 @@ fn executable_name_for(base: &'static str) -> &'static str {
     }
 }
 
+/// Interpret a Windows shared launcher directory only when inspecting a CLI search hint.
+pub(crate) fn inventory_search_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(parent) = path.parent() {
+        if path
+            .file_name()
+            .is_some_and(|name| executable_component_matches(name, "common"))
+            && path.join("1cestart.exe").is_file()
+            && hinted_installations(&path)
+                .iter()
+                .all(|installation| installation.components.is_empty())
+        {
+            return parent.to_path_buf();
+        }
+    }
+    path
+}
+
 fn default_platform_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        vec![
+        let mut roots = Vec::new();
+        if let Some(local) =
+            crate::support::machine::account::windows_local_app_data(&|name| std::env::var_os(name))
+        {
+            roots.extend(
+                ["Programs/1cv8", "Programs/1cv8_x86"].map(|relative| {
+                    crate::support::path::resolve_from(&local, Path::new(relative))
+                }),
+            );
+        }
+        // The last candidate wins a version tie. Keep the prior system/PATH choice.
+        roots.extend([
             PathBuf::from(r"C:\Program Files\1cv8"),
             PathBuf::from(r"C:\Program Files (x86)\1cv8"),
-        ]
+        ]);
+        roots
     }
 
     #[cfg(target_os = "linux")]
@@ -1439,11 +1925,49 @@ fn default_edt_roots() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::env::consts::EXE_SUFFIX;
+
     use super::{
         normalize_path_roots, normalize_windows_verbatim_path, EdtVersion, Locator, LocatorError,
-        PlatformResolutionPolicy, PlatformVersion, PlatformVersionRequirement, ResolutionSource,
-        UtilityType, UtilityVersion,
+        PlatformChoice, PlatformResolutionPolicy, PlatformVersion, PlatformVersionRequirement,
+        PlatformVersionSetting, RequiredRelease, ResolutionSource, SourceFormatInfo,
+        SourceFormatRelease, UtilityType, UtilityVersion,
     };
+
+    /// Новый тип утилиты без строки в таблице имён на Windows ищется без `.exe` и не находится
+    /// (так было с `ibsrv` в #537 и с `ragent` в #538).
+    #[test]
+    #[cfg(windows)]
+    fn every_utility_has_an_exe_name_on_windows() {
+        use super::UtilityType;
+        for utility in [
+            UtilityType::V8,
+            UtilityType::V8C,
+            UtilityType::Ibcmd,
+            UtilityType::EdtCli,
+            UtilityType::Webinst,
+            UtilityType::Ibsrv,
+            UtilityType::Ragent,
+            UtilityType::Rac,
+        ] {
+            // Перечень обязан быть полным: новый вариант без строки здесь не соберётся.
+            match utility {
+                UtilityType::V8
+                | UtilityType::V8C
+                | UtilityType::Ibcmd
+                | UtilityType::EdtCli
+                | UtilityType::Webinst
+                | UtilityType::Ibsrv
+                | UtilityType::Ragent
+                | UtilityType::Rac => {}
+            }
+            assert!(
+                utility.executable_name().ends_with(".exe"),
+                "{utility:?}: {}",
+                utility.executable_name()
+            );
+        }
+    }
     use std::fs;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
@@ -1542,6 +2066,21 @@ mod tests {
                 utility: UtilityType::V8,
                 boundary: canonical(&explicit),
             }
+        );
+    }
+
+    #[test]
+    fn rac_candidates_follow_the_configured_mask_in_version_order() {
+        let dir = tempdir().unwrap();
+        let oldest =
+            touch_versioned_platform_executable(dir.path(), "8.3.27.2074", UtilityType::Rac, true);
+        let newest =
+            touch_versioned_platform_executable(dir.path(), "8.3.27.2342", UtilityType::Rac, false);
+        touch_versioned_platform_executable(dir.path(), "8.5.4.2028", UtilityType::Rac, true);
+        let mut locator = strict_locator(dir.path().to_path_buf(), Some("8.3.27"), vec![], vec![]);
+        assert_eq!(
+            locator.rac_candidates().unwrap(),
+            [canonical(&newest), canonical(&oldest)]
         );
     }
 
@@ -1860,14 +2399,13 @@ mod tests {
 
     #[test]
     fn empty_path_component_is_captured_as_current_directory() {
-        let current = PathBuf::from("/captured/current-directory");
+        let dir = tempdir().expect("tempdir");
+        let current = dir.path().join("current-directory");
+        let configured = dir.path().join("configured").join("bin");
 
         assert_eq!(
-            normalize_path_roots(
-                vec![PathBuf::new(), PathBuf::from("/configured/bin")],
-                &current,
-            ),
-            vec![current, PathBuf::from("/configured/bin")]
+            normalize_path_roots(vec![PathBuf::new(), configured.clone()], &current),
+            vec![current, configured]
         );
     }
 
@@ -2090,6 +2628,440 @@ mod tests {
         assert_eq!(location.source, ResolutionSource::DefaultRoot);
     }
 
+    /// Поиск с предпочтением формата: выпуск, который пишет формат исходников.
+    fn format_locator(root: &Path, version: Option<&str>, release: &str) -> Locator {
+        let mut locator = lenient_locator(None, version, vec![root.to_path_buf()], Vec::new());
+        locator.source_format = SourceFormatRelease::Preferred(
+            PlatformVersionRequirement::parse(release)
+                .into_iter()
+                .collect(),
+        );
+        locator
+    }
+
+    /// Версию не задали: формат исходников выбирает свой выпуск, а не новейший, и выбор
+    /// называет причину.
+    #[test]
+    fn the_source_format_chooses_its_release_over_the_newest() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        for version in ["8.3.27.2074", "8.5.4.1878"] {
+            for utility in [UtilityType::V8, UtilityType::Ibcmd] {
+                touch_versioned_platform_executable(&root, version, utility, false);
+            }
+        }
+        let mut locator = format_locator(&root, None, "8.3.27");
+
+        for utility in [UtilityType::V8, UtilityType::Ibcmd] {
+            let location = locator.locate(utility).expect("located");
+            assert_eq!(
+                location.version,
+                Some(UtilityVersion::Platform(
+                    PlatformVersion::parse_strict("8.3.27.2074").expect("version")
+                )),
+                "{utility}"
+            );
+            assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+        }
+    }
+
+    /// Выпуск формата закреплён за всеми утилитами: компонента, которого в нём нет, не
+    /// берут из другого выпуска — тот переписал бы формат исходников.
+    #[test]
+    fn a_release_of_the_source_format_does_not_borrow_a_component_from_another() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        touch_versioned_platform_executable(&root, "8.3.27.2074", UtilityType::V8, false);
+        touch_versioned_platform_executable(&root, "8.5.4.1878", UtilityType::Ibcmd, false);
+        let mut locator = format_locator(&root, None, "8.3.27");
+
+        assert!(matches!(
+            locator.locate(UtilityType::Ibcmd),
+            Err(LocatorError::NotFound { .. })
+        ));
+    }
+
+    /// Выпуска формата нет: берётся новейшая, и выбор говорит, что версию ничто не задало.
+    #[test]
+    fn without_the_release_of_the_source_format_the_newest_is_chosen() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        touch_versioned_platform_executable(&root, "8.5.4.1878", UtilityType::V8, false);
+        let mut locator = format_locator(&root, None, "8.3.27");
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::Newest);
+    }
+
+    /// Каталог версии без единого компонента — не установка: выпуск формата в нём не
+    /// найден, и берётся новейшая.
+    #[test]
+    fn an_empty_release_directory_is_not_an_installation() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        std::fs::create_dir_all(root.join("8.3.27.2074")).expect("empty release");
+        touch_versioned_platform_executable(&root, "8.5.4.1878", UtilityType::V8, false);
+        let mut locator = format_locator(&root, None, "8.3.27");
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::Newest);
+    }
+
+    /// Каталог выпуска формата в `PATH`, где утилиты уже нет, установкой не считается: берётся
+    /// новейшая, а не отказ «не найдено».
+    #[test]
+    fn a_stale_path_entry_does_not_make_the_release_installed() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        touch_versioned_platform_executable(&root, "8.5.4.1878", UtilityType::V8, false);
+        let stale = dir.path().join("gone").join("8.3.27.2074").join("bin");
+        std::fs::create_dir_all(&stale).expect("stale PATH entry");
+        let mut locator = lenient_locator(None, None, vec![root], vec![stale]);
+        locator.source_format = SourceFormatRelease::Preferred(
+            PlatformVersionRequirement::parse("8.3.27")
+                .into_iter()
+                .collect(),
+        );
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::Newest);
+    }
+
+    /// Повторный поиск берёт утилиту из кэша и не теряет, почему выбрана её версия.
+    #[test]
+    fn a_cached_location_keeps_why_it_was_chosen() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        for version in ["8.3.27.2074", "8.5.4.1878"] {
+            touch_versioned_platform_executable(&root, version, UtilityType::V8, false);
+        }
+        let mut locator = format_locator(&root, None, "8.3.27");
+
+        let first = locator.locate(UtilityType::V8).expect("located");
+        let again = locator.locate(UtilityType::V8).expect("cached");
+        assert_eq!(again, first);
+        assert_eq!(again.chosen_by, PlatformChoice::SourceFormat);
+    }
+
+    /// Явная версия важнее формата исходников.
+    #[test]
+    fn an_explicit_version_outranks_the_source_format() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        for version in ["8.3.27.2074", "8.5.4.1878"] {
+            touch_versioned_platform_executable(&root, version, UtilityType::V8, false);
+        }
+        let mut locator = format_locator(&root, Some("8.5.4"), "8.3.27");
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(
+            location.version,
+            Some(UtilityVersion::Platform(
+                PlatformVersion::parse_strict("8.5.4.1878").expect("version")
+            ))
+        );
+        assert_eq!(location.chosen_by, PlatformChoice::Version);
+    }
+
+    /// `tools.platform.version: sources` для формата `format`: выпуск обязателен.
+    fn required_release(format: Option<&str>, release: Option<&str>) -> SourceFormatRelease {
+        SourceFormatRelease::Required(RequiredRelease {
+            releases: release
+                .and_then(PlatformVersionRequirement::parse)
+                .into_iter()
+                .collect(),
+            source_format: SourceFormatInfo {
+                version: format.map(str::to_owned),
+                file: PathBuf::from("/project/src/Configuration.xml"),
+                release: release.map(str::to_owned),
+            },
+            unreadable: None,
+        })
+    }
+
+    fn sources_locator(
+        hint: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        format: Option<&str>,
+        release: Option<&str>,
+    ) -> Locator {
+        let mut locator = lenient_locator(hint, None, roots, Vec::new());
+        locator.source_format = required_release(format, release);
+        locator
+    }
+
+    /// `sources`, формат 2.21, а установлены только 8.3.27 и 8.5.4: отказ до выбора
+    /// кандидата называет формат, файл, выпуск 8.5.1 и опись установок.
+    #[test]
+    fn a_missing_release_of_the_sources_format_is_refused_with_the_inventory() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        for version in ["8.3.27.2074", "8.5.4.1306"] {
+            touch_versioned_platform_executable(&root, version, UtilityType::V8, false);
+        }
+        let mut locator = sources_locator(None, vec![root], Some("2.21"), Some("8.5.1"));
+
+        for utility in [UtilityType::V8, UtilityType::Ibcmd, UtilityType::Ragent] {
+            let error = locator.locate(utility).expect_err("refused");
+            let missing = error.platform_release().expect("release refusal");
+            let refusal = missing.refusal();
+            assert_eq!(refusal.source_format.version.as_deref(), Some("2.21"));
+            assert_eq!(refusal.source_format.release.as_deref(), Some("8.5.1"));
+            let versions: Vec<&str> = refusal
+                .installations
+                .iter()
+                .map(|installation| installation.version.as_str())
+                .collect();
+            assert_eq!(versions, ["8.5.4.1306", "8.3.27.2074"]);
+            let message = error.to_string();
+            for named in [
+                "2.21",
+                "Configuration.xml",
+                "8.5.1",
+                "installed 8.5.4.1306, 8.3.27.2074",
+                "tools.platform.version",
+            ] {
+                assert!(message.contains(named), "{named}: {message}");
+            }
+        }
+    }
+
+    /// `sources`, и выпуск формата установлен: выбран он, как и по умолчанию.
+    #[test]
+    fn the_sources_setting_chooses_the_installed_release() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        for version in ["8.3.27.2074", "8.5.1.1529", "8.5.4.1306"] {
+            touch_versioned_platform_executable(&root, version, UtilityType::V8, false);
+        }
+        let mut locator = sources_locator(None, vec![root], Some("2.21"), Some("8.5.1"));
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(
+            location.version,
+            Some(UtilityVersion::Platform(
+                PlatformVersion::parse_strict("8.5.1.1529").expect("version")
+            ))
+        );
+        assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+    }
+
+    /// `sources`, а формат не распознан или раннеру не известен: выпуск не выбрать, отказ.
+    #[test]
+    fn an_unknown_sources_format_is_refused() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("roots");
+        touch_versioned_platform_executable(&root, "8.5.4.1306", UtilityType::V8, false);
+
+        for (format, named) in [(Some("2.99"), "not known"), (None, "not recognized")] {
+            let mut locator = sources_locator(None, vec![root.clone()], format, None);
+            let error = locator.locate(UtilityType::V8).expect_err("refused");
+            assert!(error.platform_release().is_some(), "{error}");
+            assert!(error.to_string().contains(named), "{error}");
+        }
+    }
+
+    /// `sources` и путь: выпуск формата обязателен и под путём, хотя `strict` не задан, а
+    /// опись называет установки под путём.
+    #[test]
+    fn the_sources_release_is_enforced_inside_the_path() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("platform");
+        touch_versioned_platform_executable(&root, "8.5.4.1306", UtilityType::V8, true);
+        let mut locator = sources_locator(Some(root.clone()), vec![], Some("2.21"), Some("8.5.1"));
+
+        let error = locator.locate(UtilityType::V8).expect_err("refused");
+        let refusal = error.platform_release().expect("release refusal").refusal();
+        assert_eq!(refusal.installations.len(), 1, "{error}");
+        assert_eq!(refusal.installations[0].version, "8.5.4.1306");
+
+        let wanted =
+            touch_versioned_platform_executable(&root, "8.5.1.1529", UtilityType::V8, true);
+        let mut locator = sources_locator(Some(root), vec![], Some("2.21"), Some("8.5.1"));
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.path, canonical(&wanted));
+        assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+    }
+
+    /// `sources` без пути: установка из `PATH` засчитывается и в выборе выпуска, и в описи
+    /// отказа — опись та же, по которой решён отказ.
+    #[test]
+    fn a_path_installation_counts_for_the_sources_release() {
+        let dir = tempdir().expect("tempdir");
+        let wanted = dir.path().join("path").join("8.5.1.1529").join("bin");
+        let other = dir.path().join("other").join("8.5.4.1306").join("bin");
+        touch_executable(&wanted.join(UtilityType::V8.executable_name()));
+        touch_executable(&other.join(UtilityType::V8.executable_name()));
+
+        let mut locator = lenient_locator(None, None, vec![], vec![wanted.clone()]);
+        locator.source_format = required_release(Some("2.21"), Some("8.5.1"));
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+        assert_eq!(location.source, ResolutionSource::Path);
+
+        let mut locator = lenient_locator(None, None, vec![], vec![other]);
+        locator.source_format = required_release(Some("2.21"), Some("8.5.1"));
+        let error = locator.locate(UtilityType::V8).expect_err("refused");
+        let refusal = error.platform_release().expect("release refusal").refusal();
+        let versions: Vec<&str> = refusal
+            .installations
+            .iter()
+            .map(|installation| installation.version.as_str())
+            .collect();
+        assert_eq!(versions, ["8.5.4.1306"], "{error}");
+    }
+
+    #[test]
+    fn installations_merge_components_of_the_same_version_from_default_roots_and_path() {
+        let dir = tempdir().expect("tempdir");
+        let default_root = dir.path().join("default");
+        let path_root = dir.path().join("path");
+        let version = "8.5.4.1306";
+        let designer =
+            touch_versioned_platform_executable(&default_root, version, UtilityType::V8, true);
+        let thin_client =
+            touch_versioned_platform_executable(&path_root, version, UtilityType::V8C, true);
+        let path_bin = thin_client.parent().expect("bin");
+        let locator = lenient_locator(
+            None,
+            None,
+            vec![default_root.clone()],
+            vec![path_bin.into()],
+        );
+
+        let installations = locator.installations();
+        assert_eq!(installations.len(), 1);
+        assert_eq!(installations[0].version.to_string(), version);
+        assert_eq!(installations[0].root, default_root.join(version));
+        assert_eq!(
+            installations[0].components,
+            [UtilityType::V8, UtilityType::V8C]
+        );
+
+        fs::remove_file(designer).expect("remove Designer from the default root");
+        let installations = locator.installations();
+        assert_eq!(installations.len(), 1);
+        assert_eq!(installations[0].root, canonical(&path_root.join(version)));
+        assert_eq!(installations[0].components, [UtilityType::V8C]);
+    }
+
+    /// `sources`, путь и `strict: true`: гарантии `strict` остаются — выпуск формата выбран
+    /// внутри границы пути, и соседние утилиты берутся из той же закреплённой установки.
+    #[test]
+    fn the_sources_release_keeps_the_strict_path_guarantees() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("platform");
+        for version in ["8.5.1.1529", "8.5.4.1306"] {
+            for utility in [UtilityType::V8, UtilityType::Ibcmd] {
+                touch_versioned_platform_executable(&root, version, utility, true);
+            }
+        }
+        let strict_sources = |root: PathBuf| {
+            let mut locator = Locator::with_search_roots(
+                Some(root),
+                None,
+                PlatformResolutionPolicy::Strict,
+                None,
+                None,
+                vec![],
+                vec![],
+                vec![],
+            );
+            locator.source_format = required_release(Some("2.21"), Some("8.5.1"));
+            locator
+        };
+
+        let mut locator = strict_sources(root.clone());
+        let designer = locator.locate(UtilityType::V8).expect("designer");
+        let ibcmd = locator.locate(UtilityType::Ibcmd).expect("pinned sibling");
+        for location in [&designer, &ibcmd] {
+            assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+            assert_eq!(location.installation_root, designer.installation_root);
+            assert_eq!(
+                location.version,
+                Some(UtilityVersion::Platform(
+                    PlatformVersion::parse_strict("8.5.1.1529").expect("version")
+                ))
+            );
+        }
+
+        fs::remove_dir_all(root.join("8.5.1.1529")).expect("remove the release");
+        let error = strict_sources(root)
+            .locate(UtilityType::V8)
+            .expect_err("refused");
+        assert!(error.platform_release().is_some(), "{error}");
+    }
+
+    /// Ссылка в `PATH` на установку вне корней поиска числится установкой той версии, куда
+    /// ведёт: `sources` её выбирает, а отказ называет её в описи.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_link_counts_as_the_installation_it_points_to() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("opt").join("8.5.1.1529").join("bin");
+        touch_executable(&target.join(UtilityType::V8.executable_name()));
+        let links = dir.path().join("links");
+        fs::create_dir_all(&links).expect("links");
+        std::os::unix::fs::symlink(
+            target.join(UtilityType::V8.executable_name()),
+            links.join(UtilityType::V8.executable_name()),
+        )
+        .expect("link");
+
+        let mut locator = lenient_locator(None, None, vec![], vec![links.clone()]);
+        locator.source_format = required_release(Some("2.21"), Some("8.5.1"));
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::SourceFormat);
+
+        let mut locator = lenient_locator(None, None, vec![], vec![links]);
+        locator.source_format = required_release(Some("2.20"), Some("8.3.27"));
+        let error = locator.locate(UtilityType::V8).expect_err("refused");
+        let refusal = error.platform_release().expect("release refusal").refusal();
+        assert_eq!(refusal.installations.len(), 1, "{error}");
+        assert_eq!(refusal.installations[0].version, "8.5.1.1529");
+    }
+
+    /// Каталог выпуска формата в `PATH`, чья утилита ведёт в другую версию, выпуском не
+    /// считается: поиск выбрал бы утилиту другой версии. По умолчанию берётся новейшая.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_alias_of_another_version_is_not_the_release_of_the_format() {
+        let dir = tempdir().expect("tempdir");
+        let real = dir.path().join("opt").join("8.5.4.1306").join("bin");
+        touch_executable(&real.join(UtilityType::V8.executable_name()));
+        let alias = dir.path().join("alias").join("8.3.27.2074").join("bin");
+        fs::create_dir_all(&alias).expect("alias");
+        std::os::unix::fs::symlink(
+            real.join(UtilityType::V8.executable_name()),
+            alias.join(UtilityType::V8.executable_name()),
+        )
+        .expect("link");
+        let mut locator = lenient_locator(None, None, vec![], vec![alias]);
+        locator.source_format = SourceFormatRelease::Preferred(
+            PlatformVersionRequirement::parse("8.3.27")
+                .into_iter()
+                .collect(),
+        );
+
+        let location = locator.locate(UtilityType::V8).expect("located");
+        assert_eq!(location.chosen_by, PlatformChoice::Newest);
+    }
+
+    /// `sources` разбирается одним местом вместе с маской.
+    #[test]
+    fn the_platform_version_setting_is_a_mask_or_sources() {
+        assert_eq!(
+            PlatformVersionSetting::parse("sources"),
+            Some(PlatformVersionSetting::Sources)
+        );
+        assert_eq!(
+            PlatformVersionSetting::parse("8.3.27"),
+            PlatformVersionRequirement::parse("8.3.27").map(PlatformVersionSetting::Mask)
+        );
+        assert_eq!(PlatformVersionSetting::parse("Sources"), None);
+        assert_eq!(PlatformVersionSetting::parse("8"), None);
+    }
+
     #[test]
     fn strict_without_path_uses_default_roots_with_version_filter() {
         let dir = tempdir().expect("tempdir");
@@ -2158,8 +3130,8 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility '1cv8' was not found: version 8.5.1 is installed (8.5.1.1519, 8.5.1.1469) \
-             but has no full client; full client found in 8.5.4.1306"
+            format!("utility '1cv8{EXE_SUFFIX}' was not found: version 8.5.1 is installed (8.5.1.1519, 8.5.1.1469) \
+             but has no full client; full client found in 8.5.4.1306")
         );
     }
 
@@ -2185,8 +3157,10 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility '1cv8' was not found: no installation matches version 8.6; \
+            format!(
+                "utility '1cv8{EXE_SUFFIX}' was not found: no installation matches version 8.6; \
              full client found in 8.3.27.2074"
+            )
         );
     }
 
@@ -2211,8 +3185,10 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility '1cv8' was not found: no installation matches version 8.6; \
+            format!(
+                "utility '1cv8{EXE_SUFFIX}' was not found: no installation matches version 8.6; \
              installed: 8.5.1.1519; no version has full client"
+            )
         );
     }
 
@@ -2234,8 +3210,10 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility 'ibcmd' was not found: no installation has server tools; \
+            format!(
+                "utility 'ibcmd{EXE_SUFFIX}' was not found: no installation has server tools; \
              installed: 8.3.27.2074"
+            )
         );
     }
 
@@ -2260,8 +3238,8 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility 'webinst' was not found: no installation has web server extensions; \
-             installed: 8.3.27.2074"
+            format!("utility 'webinst{EXE_SUFFIX}' was not found: no installation has web server extensions; \
+             installed: 8.3.27.2074")
         );
     }
 
@@ -2284,7 +3262,7 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "utility '1cv8' was not found: no 1C platform installation was found in {}",
+                "utility '1cv8{EXE_SUFFIX}' was not found: no 1C platform installation was found in {}",
                 root.display()
             )
         );
@@ -2312,8 +3290,8 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility '1cv8' was not found: version 8.5.1 is installed (8.5.1.1519) \
-             but has no full client; full client found in 8.3.27.2074"
+            format!("utility '1cv8{EXE_SUFFIX}' was not found: version 8.5.1 is installed (8.5.1.1519) \
+             but has no full client; full client found in 8.3.27.2074")
         );
     }
 
@@ -2345,8 +3323,8 @@ mod tests {
 
         assert_eq!(
             message,
-            "utility '1cv8' was not found: version 8.5.1 is installed (8.5.1.1519) \
-             but has no full client; full client found in 8.5.4.1306"
+            format!("utility '1cv8{EXE_SUFFIX}' was not found: version 8.5.1 is installed (8.5.1.1519) \
+             but has no full client; full client found in 8.5.4.1306")
         );
     }
 
@@ -2361,7 +3339,10 @@ mod tests {
             .expect_err("no edt cli")
             .to_string();
 
-        assert_eq!(message, "utility '1cedtcli' was not found");
+        assert_eq!(
+            message,
+            format!("utility '1cedtcli{EXE_SUFFIX}' was not found")
+        );
     }
 
     #[test]
@@ -2615,9 +3596,9 @@ mod tests {
             let _older_build =
                 touch_versioned_platform_executable(&root, "8.3.27.1000", utility, false);
             let patch_best =
-                touch_versioned_platform_executable(&root, "8.3.20.9999", utility, false);
+                touch_versioned_platform_executable(&root, "8.3.24.9999", utility, false);
             let _patch_older =
-                touch_versioned_platform_executable(&root, "8.3.20.1000", utility, true);
+                touch_versioned_platform_executable(&root, "8.3.24.1000", utility, true);
             let _other_minor =
                 touch_versioned_platform_executable(&root, "8.4.1.1", utility, false);
 
@@ -2636,7 +3617,7 @@ mod tests {
 
             let mut patch_locator = Locator::with_roots(
                 None,
-                Some(PlatformVersionRequirement::parse("8.3.20").expect("version")),
+                Some(PlatformVersionRequirement::parse("8.3.24").expect("version")),
                 None,
                 None,
                 vec![root.clone()],
@@ -2895,5 +3876,94 @@ mod tests {
             locator.locate(UtilityType::EdtCli).expect("locate").path,
             canonical(&wanted)
         );
+    }
+
+    /// Минимум проверяет сам поиск: 8.3.23 не выдаётся ни одной утилитой платформы, отказ
+    /// называет версию, путь и минимум, а 8.3.24 проходит.
+    #[test]
+    fn a_platform_below_the_minimum_is_refused_and_the_minimum_is_accepted() {
+        for utility in [
+            UtilityType::V8,
+            UtilityType::V8C,
+            UtilityType::Ibcmd,
+            UtilityType::Webinst,
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let root = dir.path().join("platform");
+            let old = touch_versioned_platform_executable(&root, "8.3.23.9999", utility, true);
+            let accepted = touch_versioned_platform_executable(&root, "8.3.24.1", utility, true);
+            let locator_for = |version: &str| {
+                Locator::with_roots(
+                    None,
+                    Some(PlatformVersionRequirement::parse(version).expect("version")),
+                    None,
+                    None,
+                    vec![root.clone()],
+                    vec![],
+                )
+            };
+
+            let error = locator_for("8.3.23")
+                .locate(utility)
+                .expect_err("below the minimum");
+            assert_eq!(
+                error,
+                LocatorError::BelowMinimumPlatform {
+                    utility,
+                    path: canonical(&old),
+                    found: PlatformVersion::parse_strict("8.3.23.9999").expect("version"),
+                }
+            );
+            let message = error.to_string();
+            assert!(message.contains("8.3.23.9999"), "{message}");
+            assert!(message.contains("platform 8.3.24 and newer"), "{message}");
+
+            let location = locator_for("8.3.24").locate(utility).expect("the minimum");
+            assert_eq!(location.path, canonical(&accepted));
+        }
+    }
+
+    /// Явный путь минимум не обходит, строгий он или нет.
+    #[test]
+    fn an_explicit_path_does_not_bypass_the_minimum() {
+        let dir = tempdir().expect("tempdir");
+        let install = dir.path().join("8.3.12.1855");
+        let binary = install.join("bin").join(UtilityType::V8.executable_name());
+        touch_executable(&binary);
+
+        let mut locator = Locator::with_roots(Some(install), None, None, None, vec![], vec![]);
+
+        assert!(matches!(
+            locator.locate(UtilityType::V8),
+            Err(LocatorError::BelowMinimumPlatform { .. })
+        ));
+    }
+
+    /// Версии в пути нет — судить о минимуме не по чему, утилита проходит. EDT минимум
+    /// платформы не касается, даже если номер его версии меньше.
+    #[test]
+    fn the_minimum_judges_only_a_visible_platform_version() {
+        let dir = tempdir().expect("tempdir");
+        let binary = dir
+            .path()
+            .join("custom")
+            .join(UtilityType::V8.executable_name());
+        touch_executable(&binary);
+        let mut locator = Locator::with_roots(Some(binary), None, None, None, vec![], vec![]);
+        assert_eq!(
+            locator
+                .locate(UtilityType::V8)
+                .expect("no visible version")
+                .version,
+            None
+        );
+
+        let edt = dir
+            .path()
+            .join("1c-edt-2023.3.1")
+            .join(UtilityType::EdtCli.executable_name());
+        touch_executable(&edt);
+        let mut locator = Locator::with_roots(None, None, Some(edt), None, vec![], vec![]);
+        locator.locate(UtilityType::EdtCli).expect("EDT");
     }
 }

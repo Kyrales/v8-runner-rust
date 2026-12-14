@@ -19,15 +19,16 @@ use std::time::{Duration, Instant};
 
 use crate::platform::process::{
     ProcessExecutionPolicy, ProcessInterruptionReason, ProcessInterruptionSafety, WorkGiven,
+    CRITICAL_INTERRUPTION_DEFERRED,
 };
 
 use russh::client;
 use russh::keys::ssh_key::{Fingerprint, HashAlg};
 use russh::ChannelMsg;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::platform::process::{ManagedSpawnMode, ProcessRequest, ProcessRunner};
 use crate::platform::sftp::{self, SftpClient, SftpError};
@@ -35,21 +36,33 @@ use crate::support::authority::Host;
 
 /// Первая команда любой сессии: без неё ответы — проза с приглашением.
 pub const JSON_MODE_COMMAND: &str = "options set --show-prompt=no --output-format=json";
-/// Вторая команда сессии: без подключения к базе любая команда `config` отвечает
+const ENABLE_PROGRESS_COMMAND: &str = "options set --notify-progress=yes";
+/// Подключение к базе: без него любая команда `config` отвечает
 /// `DesignerNotConnectedToInfoBase` (замер 15.09.2026).
 pub const CONNECT_COMMAND: &str = "common connect-ib";
-/// Команда, которой управляемый агент завершает работу.
 /// Закрытие соединения с базой без завершения точки входа.
 pub const DISCONNECT_COMMAND: &str = "common disconnect-ib";
-pub const SHUTDOWN_COMMAND: &str = "common shutdown";
 /// Адрес, который слушает управляемый агент: он живёт на машине раннера.
 pub const MANAGED_LISTEN_HOST: std::net::IpAddr =
     std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 /// Файл карты пользовательских каталогов в `AgentBaseDir`.
 pub const BASE_DIR_MAP_FILE: &str = "agentbasedir.json";
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const CLEANUP_GRACE: Duration = Duration::from_secs(30);
+/// Сколько управляемый агент ждут ответить на `common disconnect-ib`: команда отвечает за
+/// 40–190 мс (замер 07.11.2026); дольше агент её уже не выполнит, и процесс снимается.
+const RELEASE_GRACE: Duration = Duration::from_secs(5);
 const WAIT_SLICE: Duration = Duration::from_millis(200);
+/// Строка журнала: отмена бросила ответ команды, которую не обязаны дожидаться.
+pub(crate) const AGENT_COMMAND_ABANDONED: &str =
+    "agent command abandoned: the command was cancelled";
+/// Строка журнала первого сигнала у чужого агента: раннер ждёт итог и говорит, как перестать.
+const EXTERNAL_AGENT_WAITING_FOR_TERMINAL: &str =
+    "interruption requested after sending a command to an external agent; waiting for terminal reply; \
+     interrupt again to stop waiting (the agent may keep running the command)";
+/// Строка журнала второго сигнала: ожидание итога чужого агента брошено.
+const EXTERNAL_AGENT_COMMAND_ABANDONED: &str =
+    "external agent command abandoned: the runner stopped waiting for its terminal reply";
 
 /// Интервал keepalive: даёт каналу трафик, на котором TCP способен заметить мёртвый шлюз.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -59,7 +72,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// `extensions properties get --extension=`, итоговый (после него `success` не
 /// приходит); `generation-id` — промежуточное уведомление шлюза автономного сервера
 /// внутри ответа на `update-db-cfg` (новый токен), итог команды приходит после него.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentMessageType {
     Log,
@@ -140,8 +153,14 @@ impl<'de> Deserialize<'de> for AgentErrorType {
     }
 }
 
+impl Serialize for AgentErrorType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// Одно сообщение из массива ответа.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AgentMessage {
     #[serde(rename = "type")]
     pub kind: AgentMessageType,
@@ -157,9 +176,6 @@ pub struct AgentMessage {
 #[derive(Debug, Clone, Default)]
 pub struct AgentReply {
     pub messages: Vec<AgentMessage>,
-    /// Прерывание, пришедшее в критической фазе и отложенное до её исхода: команда
-    /// доведена, но вызывающий обязан сказать об этом в результате.
-    pub deferred_interruption: Option<ProcessInterruptionReason>,
 }
 
 impl AgentMessage {
@@ -201,7 +217,7 @@ impl AgentReply {
                     .error_type
                     .clone()
                     .unwrap_or(AgentErrorType::UnknownError),
-                message: message.message.clone().unwrap_or_default(),
+                message: self.failure_message(message),
             }),
             Some(message) if message.kind == AgentMessageType::Canceled => {
                 Err(AgentError::Canceled {
@@ -215,6 +231,59 @@ impl AgentReply {
                 count: self.messages.len(),
             }),
         }
+    }
+
+    /// Typed causes and nearby file logs have separate shares of the bounded
+    /// diagnostic budget; terminal prose cannot be displaced by either.
+    fn failure_message(&self, terminal: &AgentMessage) -> String {
+        let mut result = excerpt(terminal.message.as_deref().unwrap_or_default(), 2048);
+        let end = self
+            .messages
+            .iter()
+            .position(|message| std::ptr::eq(message, terminal))
+            .unwrap_or(self.messages.len());
+        // Reserve one global truncation marker, including its separator. Each
+        // selected message also pays for its separator before consuming text.
+        let mut remaining = 6144 - "\n[truncated]".chars().count();
+        let mut selected = Vec::new();
+        let mut omitted = false;
+        for kind in [AgentMessageType::LoadingIssue, AgentMessageType::Log] {
+            let mut budget = if kind == AgentMessageType::LoadingIssue {
+                remaining.min(4096)
+            } else {
+                remaining
+            };
+            for (index, message) in self.messages[..end].iter().enumerate().rev() {
+                if message.kind != kind {
+                    continue;
+                }
+                let Some(text) = message.message.as_deref().filter(|text| !text.is_empty()) else {
+                    continue;
+                };
+                if budget <= 1 {
+                    omitted = true;
+                    continue;
+                }
+                let mut chars = text.chars();
+                let part: String = chars.by_ref().take(budget - 1).collect();
+                omitted |= chars.next().is_some();
+                let cost = part.chars().count() + 1;
+                budget -= cost;
+                remaining -= cost;
+                selected.push((index, part));
+            }
+        }
+        selected.sort_unstable_by_key(|(index, _)| *index);
+        for (_, part) in selected {
+            if !result.is_empty() {
+                result.push('\n');
+            }
+            result.push_str(&part);
+        }
+        if omitted {
+            result.push_str("\n[truncated]");
+        }
+        result
     }
 
     /// Журнал ответа как улика: все `message` по порядку.
@@ -285,6 +354,19 @@ pub enum AgentError {
         delivered: bool,
     },
 
+    /// Второй сигнал бросил ожидание итога команды чужого агента: раннер его не дождался, а
+    /// агент, возможно, ещё её выполняет. Это не отмена — конец команды не наблюдался.
+    #[error(
+        "stopped waiting for the agent after a second interrupt: command '{command}' was \
+         abandoned; the agent may still be running it and may still hold the infobase"
+    )]
+    Abandoned { command: String },
+
+    /// Команда запроса, которую после отмены агенту не отдали: работы он не получил, и в
+    /// базе она ничего не начинала.
+    #[error("agent command '{command}' was not sent: the command was cancelled")]
+    NotSent { command: String },
+
     #[error("agent reply is not a JSON message array: {detail}; head: {head}")]
     InvalidReply { detail: String, head: String },
 
@@ -303,6 +385,16 @@ pub enum AgentError {
     #[error("agent asked a question the runner does not answer: {message}")]
     Question { message: String },
 
+    /// Ни один путь для одноразового ключа хоста агент не прочтёт
+    /// (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`).
+    #[error(
+        "the Designer agent reads its host key only from an ASCII path, and none was available \
+         (tried: {}); move the project to an ASCII path or declare tools.designer_agent.host-key \
+         at one",
+        .tried.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+    )]
+    HostKeyPathNotReadable { tried: Vec<PathBuf> },
+
     #[error("failed to prepare the agent workspace '{path}': {source}")]
     Workspace {
         path: PathBuf,
@@ -315,6 +407,13 @@ pub enum AgentError {
     #[error("sftp exchange with the agent failed at '{path}': {detail}")]
     Exchange { path: String, detail: String },
 
+    #[error("sftp exchange with the agent failed at '{path}': {detail}")]
+    SftpStatus {
+        path: String,
+        code: u32,
+        detail: String,
+    },
+
     /// Точка входа назвала запись каталога именем, непригодным как компонент пути.
     /// Отдельный вид, а не текст внутри `Exchange`: по нему решают, и решать по прозе
     /// нельзя (`DEC.2026-09-12.TOOL-PROSE-NEVER-DECIDES`).
@@ -324,8 +423,58 @@ pub enum AgentError {
     #[error("managed agent could not be launched: {0}")]
     Launch(#[source] crate::platform::process::ProcessError),
 
+    /// Порт управляемого агента занят другим процессом: свободный порт раннер выбирает
+    /// перед запуском, и между выбором и запуском его мог занять кто-то ещё.
+    #[error(
+        "port {port} of the managed agent is taken by another process ({detail}): run the command again for another free port, or declare a free tools.designer_agent.port"
+    )]
+    PortTaken { port: u16, detail: String },
+
+    /// Система не дала свободного порта на адресе управляемого агента.
+    #[error(
+        "the system gave no free port on {MANAGED_LISTEN_HOST} for the managed agent: {source}; declare tools.designer_agent.port"
+    )]
+    NoFreePort {
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// На порту управляемого агента ответил SSH-сервер с чужим ключом хоста: это не тот
+    /// агент, которого поднял раннер, и сессия к нему не открывается.
+    #[error(
+        "{endpoint} answered with host key {presented}, not with the key the runner handed to the agent it launched ({expected}): another SSH server holds the port, and the runner does not talk to it"
+    )]
+    ForeignAgentOnPort {
+        endpoint: String,
+        expected: String,
+        presented: String,
+    },
+
     #[error("managed agent did not accept a session within {timeout_ms} ms; last: {last}")]
     StartupTimedOut { timeout_ms: u64, last: String },
+
+    /// Процесс агента завершился, не приняв ни одной сессии. Код выхода причину не
+    /// различает (замер #429: и занятый порт, и нечитаемый ключ — rc=0), поэтому ответ
+    /// приводит строку `/Out` агента как есть.
+    #[error("managed agent exited ({status}) before accepting a session; /Out: {out}")]
+    ExitedBeforeSession { status: String, out: String },
+
+    /// Живого агента сторож снял или снимает: команда поднимает нового
+    /// (`INV.PLATFORM.A-LIVE-AGENT-IS-TAKEN-ONLY-BY-ITS-KEY`).
+    #[error("{detail}; a new live agent is needed")]
+    LiveAgentGone { detail: String },
+
+    /// Отказ сторожа живого агента.
+    #[error("the live agent keeper failed: {detail}")]
+    Keeper { detail: String },
+
+    /// Канала сторожа нет или он не принимает подключение: сторож ещё не поднялся или уже ушёл.
+    #[error("the live agent keeper is not reachable at {channel}: {source}")]
+    KeeperUnreachable {
+        channel: String,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error("agent base dir '{base_dir}' has no directory for user '{user}': {detail}")]
     UserDirUnknown {
@@ -381,7 +530,13 @@ pub struct AgentSessionRequest {
 pub struct WaitPolicy {
     pub deadline: Option<Instant>,
     pub cancellation: CancellationToken,
-    pub safety: ProcessInterruptionSafety,
+    /// Второй сигнал: перестать ждать итог команды чужого агента, уже отменённой первым.
+    /// Свой агент и служебные команды его не слушают.
+    abandonment: CancellationToken,
+    /// Класс безопасности меняет только сама платформа (`critical`, `cleanup`): критическую
+    /// политику сценарий берёт у `critical()` там, где отсрочку потом называют
+    /// (`agent_session::run_critical`, команды внутри `with_session`).
+    safety: ProcessInterruptionSafety,
     /// Куда отметить, что команда запроса отправлена агенту. Служебные команды сессии —
     /// подключение к базе, закрытие — идут без отметки, и снимает её сама платформа
     /// (`without_work`): снаружи поле не видно.
@@ -395,8 +550,18 @@ impl WaitPolicy {
         Self {
             deadline: policy.timeout.map(|timeout| Instant::now() + timeout),
             cancellation: policy.cancellation,
+            abandonment: CancellationToken::new(),
             safety: policy.safety,
             work: policy.work,
+        }
+    }
+
+    /// Та же политика со вторым сигналом команды: по нему ожидание итога чужого агента
+    /// бросается.
+    pub fn with_abandonment(self, abandonment: CancellationToken) -> Self {
+        Self {
+            abandonment,
+            ..self
         }
     }
 
@@ -405,7 +570,23 @@ impl WaitPolicy {
     /// завершение обязано закончиться — иначе прерванная сессия висела бы вечно.
     /// Берётся меньшее из запаса на завершение и уже стоящего срока, если тот есть.
     pub fn cleanup(&self) -> Self {
-        let grace = Instant::now() + SHUTDOWN_GRACE;
+        self.cleanup_within(CLEANUP_GRACE)
+    }
+
+    /// Срок отпускания своего агента, который отмена команды не обрывает: агент, снятый
+    /// посреди `disconnect-ib`, мог бы держать базу дольше, чем стоят эти секунды.
+    fn release_window(grace: Duration) -> Self {
+        Self {
+            deadline: Some(Instant::now() + grace),
+            cancellation: CancellationToken::new(),
+            abandonment: CancellationToken::new(),
+            safety: ProcessInterruptionSafety::Interruptible,
+            work: None,
+        }
+    }
+
+    fn cleanup_within(&self, grace: Duration) -> Self {
+        let grace = Instant::now() + grace;
         Self {
             deadline: Some(self.deadline.map_or(grace, |deadline| deadline.min(grace))),
             // Очистка не наследует критический класс: иначе она перестала бы слушать
@@ -434,6 +615,41 @@ impl WaitPolicy {
         }
     }
 
+    /// Ожидание команды, которую сторож живого агента выполняет по запросу клиента: без срока,
+    /// отменяет его сам сторож, когда клиент ушёл посреди некритической команды. Работы команды
+    /// оно не отмечает: её отмечает клиент в своём процессе.
+    pub(in crate::platform) fn for_keeper(cancellation: CancellationToken, critical: bool) -> Self {
+        Self {
+            deadline: None,
+            cancellation,
+            abandonment: CancellationToken::new(),
+            safety: if critical {
+                ProcessInterruptionSafety::CriticalNonAbortable
+            } else {
+                ProcessInterruptionSafety::Interruptible
+            },
+            work: None,
+        }
+    }
+
+    /// Ожидание `common disconnect-ib`, которым сторож отключает живого агента от базы после
+    /// сессии команды: тот же короткий срок, что у отпускания своего агента.
+    pub(in crate::platform) fn for_keeper_release() -> Self {
+        Self::release_window(RELEASE_GRACE)
+    }
+
+    /// Объявлена ли фаза критической: её команду доводят до исхода.
+    pub fn is_critical(&self) -> bool {
+        matches!(self.safety, ProcessInterruptionSafety::CriticalNonAbortable)
+    }
+
+    /// Отмечает работу команды, если отметка есть: команда ушла агенту через сторожа.
+    pub fn mark_work_given(&self) {
+        if let Some(work) = &self.work {
+            work.mark_work_given();
+        }
+    }
+
     /// Та же политика со сроком и отменой, но фаза объявлена критической: команда,
     /// меняющая информационную базу, доводится до исхода, а прерывание записывается
     /// и отдаётся вызывающему отложенным предупреждением.
@@ -452,6 +668,7 @@ impl Default for WaitPolicy {
         Self {
             deadline: None,
             cancellation: CancellationToken::new(),
+            abandonment: CancellationToken::new(),
             safety: ProcessInterruptionSafety::Interruptible,
             work: Some(WorkGiven::for_command()),
         }
@@ -530,12 +747,68 @@ impl HostKeyExpectation {
 ///
 /// Ключ хоста сверяется здесь и больше нигде: это единственное место, где библиотека
 /// спрашивает раннер, тот ли сервер ответил.
-struct ClientEvents {
+pub(super) struct ClientEvents {
     expectation: HostKeyExpectation,
 
     /// Куда лечь увиденному ключу. Обработчик уезжает в `connect` по значению, а
     /// разбираться с отказом приходится снаружи — иначе причина осталась бы внутри.
     presented: Arc<Mutex<Option<String>>>,
+}
+
+/// Открывает SSH-транспорт. Пароль и выбор подсистемы принадлежат вызывающему.
+pub(super) async fn connect_ssh(
+    endpoint: &AgentEndpoint,
+    expectation: &HostKeyExpectation,
+    handshake: Option<Duration>,
+) -> Result<client::Handle<ClientEvents>, AgentError> {
+    let named = endpoint.to_string();
+    let host = endpoint.host.to_string();
+    let presented = Arc::new(Mutex::new(None));
+    let connect = client::connect(
+        Arc::new(ssh_client_config()),
+        (host.as_str(), endpoint.port),
+        ClientEvents {
+            expectation: expectation.clone(),
+            presented: presented.clone(),
+        },
+    );
+    let connected = match handshake {
+        Some(limit) => {
+            tokio::time::timeout(limit, connect)
+                .await
+                .map_err(|_| AgentError::Unreachable {
+                    endpoint: named.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("no SSH answer within {} ms", limit.as_millis()),
+                    ),
+                })?
+        }
+        None => connect.await,
+    };
+    connected.map_err(|error| match error {
+        russh::Error::IO(source) => AgentError::Unreachable {
+            endpoint: named.clone(),
+            source,
+        },
+        // Причина отказа по ключу едет отдельно от `Result<bool, _>` обработчика.
+        russh::Error::UnknownKey => AgentError::HostKeyRejected {
+            endpoint: named.clone(),
+            expected: match expectation {
+                HostKeyExpectation::Pinned(fingerprint) => fingerprint.to_string(),
+                HostKeyExpectation::Unpinned => "any public key".to_owned(),
+            },
+            presented: presented
+                .lock()
+                .expect("host key slot")
+                .clone()
+                .unwrap_or_else(|| "nothing".to_owned()),
+        },
+        source => AgentError::Handshake {
+            endpoint: named.clone(),
+            source,
+        },
+    })
 }
 
 impl client::Handler for ClientEvents {
@@ -582,6 +855,21 @@ impl client::Handler for ClientEvents {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentOwnership {
+    Managed,
+    External,
+}
+
+/// Подключать ли агента к базе, открывая сессию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AtOpen {
+    /// `common connect-ib` после машинного режима и настройки уведомлений.
+    Connect,
+    /// Без подключения: агент поднят, но базы не держит, пока его не подключат.
+    Idle,
+}
+
 /// Открытая сессия: соединение, канал shell и накопленный, ещё не разобранный ответ.
 pub struct AgentSession {
     runtime: tokio::runtime::Runtime,
@@ -592,17 +880,52 @@ pub struct AgentSession {
     pending: Vec<u8>,
     stderr: Vec<u8>,
     endpoint: AgentEndpoint,
+    ownership: AgentOwnership,
     transcript: Option<std::fs::File>,
+    known_secrets: Vec<String>,
     ended: bool,
     /// Прерывание, защёлкнутое в критической фазе за время сессии; первое побеждает.
     /// Сессия помнит его, потому что результат платформы собирают после её закрытия.
     deferred_interruption: Option<ProcessInterruptionReason>,
+    /// Прерывание, которое отложила последняя команда, — и когда её ответ не дочитан.
+    command_deferral: Option<ProcessInterruptionReason>,
+    /// Прерывание, пришедшее после отправки команды чужому агенту, и когда его заметили:
+    /// снять команду раннер не может, поэтому дочитывает её итог через все батчи ответа.
+    /// Сбрасывает его следующая команда.
+    awaited_interruption: Option<(ProcessInterruptionReason, Instant)>,
+    /// Бросил ли второй сигнал команду этой сессии: агент, возможно, ещё пишет в свой
+    /// каталог, и убирать за ним след нельзя.
+    abandoned: bool,
+    /// Пришёл ли от агента хоть один JSON-массив. До него проза — баннер и приглашение
+    /// shell, а не ответ: конец сессии после неё — закрытая сессия, а не неверный ответ.
+    json_seen: bool,
+    /// Опция привязана к shell. Терминальный отказ оставляет фазовый прогресс.
+    progress_option_checked: bool,
 }
 
 impl AgentSession {
     /// Открывает сессию и переводит её в машинный режим. Успех означает, что
     /// аутентификация прошла и агент ответил JSON, — этим и доказывается готовность.
     pub fn open(request: &AgentSessionRequest, policy: &WaitPolicy) -> Result<Self, AgentError> {
+        Self::open_within(
+            request,
+            policy,
+            AgentOwnership::External,
+            None,
+            AtOpen::Connect,
+        )
+    }
+
+    /// То же, но рукопожатие транспорта ограничено `handshake`: слушатель, который принял
+    /// соединение и молчит, — не агент, и его ответа ждать нельзя. Истёкший срок отвечает
+    /// `Unreachable`, как не принятое соединение.
+    fn open_within(
+        request: &AgentSessionRequest,
+        policy: &WaitPolicy,
+        ownership: AgentOwnership,
+        handshake: Option<Duration>,
+        at_open: AtOpen,
+    ) -> Result<Self, AgentError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -612,48 +935,13 @@ impl AgentSession {
             })?;
         let endpoint = request.endpoint.clone();
         let named = endpoint.to_string();
-        let host = endpoint.host.to_string();
-        debug!(endpoint = %named, user = request.user.as_str(), "opening agent session");
+        // Имя пользователя базы в журнал не идёт, как и у Конфигуратора (`/N ***`): журнал
+        // действий читают те, кому учётных данных базы не давали.
+        debug!(endpoint = %named, "opening agent session");
 
-        let expectation = request.host_key.clone();
-        let presented: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (connection, channel) =
             runtime.block_on(async {
-                let config = Arc::new(ssh_client_config());
-                let mut connection = client::connect(
-                    config,
-                    (host.as_str(), endpoint.port),
-                    ClientEvents {
-                        expectation: expectation.clone(),
-                        presented: presented.clone(),
-                    },
-                )
-                .await
-                .map_err(|error| match error {
-                    russh::Error::IO(source) => AgentError::Unreachable {
-                        endpoint: named.clone(),
-                        source,
-                    },
-                    // Отказ по ключу — не сбой рукопожатия: сервер ответил исправно,
-                    // просто это не тот сервер. Причина едет отдельно, потому что через
-                    // `Result<bool, _>` обработчика она пройти не может.
-                    russh::Error::UnknownKey => AgentError::HostKeyRejected {
-                        endpoint: named.clone(),
-                        expected: match &expectation {
-                            HostKeyExpectation::Pinned(fingerprint) => fingerprint.to_string(),
-                            HostKeyExpectation::Unpinned => "any public key".to_owned(),
-                        },
-                        presented: presented
-                            .lock()
-                            .expect("host key slot")
-                            .clone()
-                            .unwrap_or_else(|| "nothing".to_owned()),
-                    },
-                    source => AgentError::Handshake {
-                        endpoint: named.clone(),
-                        source,
-                    },
-                })?;
+                let mut connection = connect_ssh(&endpoint, &request.host_key, handshake).await?;
                 let auth = connection
                     .authenticate_password(request.user.clone(), request.password.clone())
                     .await
@@ -706,22 +994,101 @@ impl AgentSession {
             pending: Vec::new(),
             stderr: Vec::new(),
             endpoint,
+            ownership,
             transcript,
+            known_secrets: [&request.user, &request.password]
+                .into_iter()
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .collect(),
             ended: false,
             deferred_interruption: None,
+            command_deferral: None,
+            awaited_interruption: None,
+            abandoned: false,
+            json_seen: false,
+            progress_option_checked: false,
         };
         // Режим ответа и подключение к базе — служебные команды открытия сессии: работы
         // команды они не отмечают.
         let service = policy.without_work();
         session.run(JSON_MODE_COMMAND, &service)?.outcome()?;
-        session.run(CONNECT_COMMAND, &service)?.outcome()?;
+        if at_open == AtOpen::Connect {
+            session.connect_infobase(&service)?;
+        }
         Ok(session)
+    }
+
+    /// Подключает агента к базе (`common connect-ib`). Ответ «уже подключён»
+    /// (`DesignerAlreadyConnectedToInfoBase`) — тоже подключение: так отвечает агент, которого
+    /// подключили раньше (`INV.PLATFORM.A-MANAGED-AGENT-OUTLIVES-THE-COMMAND`). Служебная
+    /// команда работы команды не отмечает.
+    pub fn connect_infobase(&mut self, policy: &WaitPolicy) -> Result<(), AgentError> {
+        self.connect_infobase_reporting(policy, &mut |_| {})
+    }
+
+    /// То же, что `connect_infobase`, но ответ агента на подключение, уже с маской секретов,
+    /// отдаётся `on_batch`: сторож живого агента передаёт его в журнал команды.
+    pub fn connect_infobase_reporting(
+        &mut self,
+        policy: &WaitPolicy,
+        on_batch: &mut dyn FnMut(&[AgentMessage]),
+    ) -> Result<(), AgentError> {
+        let service = policy.without_work();
+        if !self.progress_option_checked {
+            match self.run(ENABLE_PROGRESS_COMMAND, &service)?.outcome() {
+                Ok(_) | Err(AgentError::Command { .. }) => self.progress_option_checked = true,
+                Err(error) => return Err(error),
+            }
+        }
+        match self
+            .run_streaming(CONNECT_COMMAND, &service, on_batch)?
+            .outcome()
+        {
+            Ok(_)
+            | Err(AgentError::Command {
+                error_type: AgentErrorType::DesignerAlreadyConnectedToInfoBase,
+                ..
+            }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Отключает агента от базы (`common disconnect-ib`), не закрывая сессии: так живой агент
+    /// отпускает базу другому исполнителю (#644). Служебная команда работы команды не отмечает.
+    pub fn disconnect_infobase(&mut self, policy: &WaitPolicy) -> Result<(), AgentError> {
+        self.run(DISCONNECT_COMMAND, &policy.without_work())?
+            .outcome()
+            .map(|_| ())
     }
 
     /// Одна команда — последовательность JSON-массивов до первого с итоговым
     /// сообщением: долгие команды шлют прогресс и журнал отдельными массивами
     /// (замер 15.09.2026: `load-config-from-files` — `progress`, `progress`, …, `success`).
+    /// Команду запроса после отмены не отправляет: отказ `NotSent`.
     pub fn run(&mut self, command: &str, policy: &WaitPolicy) -> Result<AgentReply, AgentError> {
+        self.run_streaming(command, policy, &mut |_| {})
+    }
+
+    /// То же, что `run`, но каждый массив ответа, уже с маской секретов, сначала отдаётся
+    /// `on_batch`: сторож живого агента передаёт их команде по мере прихода.
+    pub fn run_streaming(
+        &mut self,
+        command: &str,
+        policy: &WaitPolicy,
+        on_batch: &mut dyn FnMut(&[AgentMessage]),
+    ) -> Result<AgentReply, AgentError> {
+        self.command_deferral = None;
+        self.awaited_interruption = None;
+        // Команду запроса после отмены агенту не отдают, как раннер не запускает процесс:
+        // отмена до работы — безопасная точка. Служебные команды — открытие, закрытие —
+        // идут и после неё, иначе сессию было бы не закрыть.
+        if policy.work.is_some() && policy.cancellation.is_cancelled() {
+            return Err(AgentError::NotSent {
+                command: self.display_command(command),
+            });
+        }
+        let started = Instant::now();
         self.send(command)?;
         // Команда ушла агенту: это работа команды, чем бы она ни кончилась. Служебные
         // команды сессии приходят без отметки.
@@ -729,37 +1096,76 @@ impl AgentSession {
             work.mark_work_given();
         }
         let mut messages = Vec::new();
-        let mut deferred_interruption = None;
         loop {
-            let raw = self.read_reply(command, policy, &mut deferred_interruption)?;
-            let batch: Vec<AgentMessage> =
-                serde_json::from_slice(&raw).map_err(|error| AgentError::InvalidReply {
-                    detail: error.to_string(),
-                    head: head_of(&raw),
-                })?;
+            let raw = self.read_reply(command, policy)?;
+            let mut batch = parse_batch(&raw)?;
+            let secrets: Vec<&str> = self.known_secrets.iter().map(String::as_str).collect();
+            if let Some(log) = self.transcript.as_mut() {
+                let mut display = serde_json::to_value(&batch).expect("agent messages serialize");
+                mask_agent_display(&mut display, &secrets);
+                let _ = writeln!(log, "{display}");
+            }
+            for message in &mut batch {
+                if let Some(text) = &mut message.message {
+                    *text = crate::platform::secrets::mask_text(text, &secrets);
+                }
+            }
+            on_batch(&batch);
             let done = batch.iter().any(AgentMessage::is_terminal);
             messages.extend(batch);
             if done {
                 break;
             }
         }
-        if let Some(reason) = deferred_interruption {
-            self.deferred_interruption.get_or_insert(reason);
+        let reply = AgentReply { messages };
+        let secrets: Vec<&str> = self.known_secrets.iter().map(String::as_str).collect();
+        log_reply(command, &secrets, &reply, started.elapsed());
+        if let Some((reason, observed)) = self.awaited_interruption {
+            // Вопрос останавливает чтение, но не подтверждает конец команды. Отказ
+            // агента сохраняет свою причину; явная отмена агентом подтверждает конец.
+            match reply.outcome() {
+                Ok(_) | Err(AgentError::Canceled { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            return Err(match reason {
+                ProcessInterruptionReason::Cancelled => AgentError::Cancelled {
+                    command: self.display_command(command),
+                    delivered: true,
+                },
+                ProcessInterruptionReason::TimedOut => AgentError::TimedOut {
+                    command: self.display_command(command),
+                    timeout_ms: observed.saturating_duration_since(started).as_millis() as u64,
+                },
+            });
         }
-        let reply = AgentReply {
-            messages,
-            deferred_interruption,
-        };
-        debug!(command, messages = reply.messages.len(), "agent replied");
         Ok(reply)
+    }
+
+    /// Точка входа, к которой сессия подключена.
+    pub fn endpoint(&self) -> &AgentEndpoint {
+        &self.endpoint
+    }
+
+    /// Прерывание, которое отложила последняя команда, — и тогда, когда её ответ не
+    /// дочитан или оказался отказом. Читают его сразу после `run`: следующая команда его
+    /// сбрасывает.
+    pub fn last_command_deferral(&self) -> Option<ProcessInterruptionReason> {
+        self.command_deferral
     }
 
     /// Отпускает чужой агент, не трогая его процесса — у чужого процесса раннер не хозяин:
     /// закрывает соединение с базой служебной командой — иначе точка входа держит
     /// блокировку Конфигуратора и после разрыва SSH — и саму сессию. Ответ не важен, работы
     /// команды это не отмечает.
-    pub fn release(mut self, policy: &WaitPolicy) {
-        let _ = self.run(DISCONNECT_COMMAND, &policy.cleanup().without_work());
+    pub fn release(self, policy: &WaitPolicy) {
+        self.release_under(&policy.cleanup());
+    }
+
+    fn release_under(mut self, cleanup: &WaitPolicy) {
+        self.discard_stale();
+        if let Err(error) = self.run(DISCONNECT_COMMAND, &cleanup.without_work()) {
+            debug!(%error, "agent did not confirm common disconnect-ib");
+        }
         self.disconnect();
     }
 
@@ -819,7 +1225,14 @@ impl AgentSession {
                         detail: error.to_string(),
                     })
                 }
-                Err(error) => {
+                Err(error @ SftpError::Status { code, .. }) => {
+                    return Err(AgentError::SftpStatus {
+                        path: path.to_owned(),
+                        code,
+                        detail: error.to_string(),
+                    })
+                }
+                Err(error @ SftpError::Io(_)) => {
                     return Err(AgentError::Exchange {
                         path: path.to_owned(),
                         detail: error.to_string(),
@@ -927,9 +1340,13 @@ impl AgentSession {
         })
     }
 
-    /// Локальный каталог целиком — на сторону точки входа (символические ссылки
-    /// разыменовываются).
-    pub fn sftp_put_dir(&mut self, local: &Path, remote: &str) -> Result<(), AgentError> {
+    /// Локальный каталог — на сторону точки входа. Выбранные ссылки разыменовываются.
+    pub fn sftp_put_dir(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        includes: &impl Fn(&Path, bool) -> std::io::Result<bool>,
+    ) -> Result<(), AgentError> {
         self.sftp_mkdir_all(remote)?;
         let entries = std::fs::read_dir(local).map_err(|error| AgentError::Exchange {
             path: remote.to_owned(),
@@ -943,8 +1360,15 @@ impl AgentSession {
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_remote = format!("{remote}/{name}");
             let child_local = entry.path();
-            if child_local.is_dir() {
-                self.sftp_put_dir(&child_local, &child_remote)?;
+            let directory = child_local.is_dir();
+            if !includes(&child_local, directory).map_err(|error| AgentError::Exchange {
+                path: child_remote.clone(),
+                detail: format!("cannot verify source '{}': {error}", child_local.display()),
+            })? {
+                continue;
+            }
+            if directory {
+                self.sftp_put_dir(&child_local, &child_remote, includes)?;
             } else {
                 self.sftp_put_file(&child_local, &child_remote)?;
             }
@@ -1042,16 +1466,15 @@ impl AgentSession {
         }
     }
 
-    /// Просит агента завершиться и закрывает сессию; возвращает ответ, если он был.
-    /// Завершение — служебная команда: работы команды оно не отмечает.
-    pub fn shutdown(mut self, policy: &WaitPolicy) -> Option<AgentReply> {
-        // Ответ на shutdown может и не прийти — сессию закрывает сам агент; ждать его
-        // дольше короткого срока незачем, даже если бюджет команды не ограничен.
-        let capped = policy.cleanup().without_work();
-        // Агент может закрыть соединение, не ответив: EOF здесь — не отказ.
-        let reply = self.run(SHUTDOWN_COMMAND, &capped).ok();
-        self.disconnect();
-        reply
+    /// Недочитанное от прежней команды — например, неверный ответ, на котором она
+    /// кончилась, — ответом на служебную команду (`disconnect-ib`) не является:
+    /// без сброса разбор упал бы на нём сразу (`InvalidReply`), не дождавшись ответа агента.
+    /// Журнал сохраняет только размер сброшенного: неразобранные байты могут содержать секреты.
+    fn discard_stale(&mut self) {
+        let stale = std::mem::take(&mut self.pending);
+        if let Some(log) = self.transcript.as_mut() {
+            let _ = writeln!(log, "[stale agent bytes omitted: {} bytes]", stale.len());
+        }
     }
 
     fn disconnect(&mut self) {
@@ -1081,8 +1504,9 @@ impl AgentSession {
                 stderr: self.stderr_text(),
             });
         }
+        let display = self.display_command(command);
         if let Some(log) = self.transcript.as_mut() {
-            let _ = writeln!(log, "> {command}");
+            let _ = writeln!(log, "> {display}");
         }
         let payload = format!("{command}\n");
         let channel = &self.channel;
@@ -1094,19 +1518,30 @@ impl AgentSession {
             })
     }
 
+    /// Бросил ли второй сигнал команду этой сессии: тогда агент, возможно, ещё её
+    /// выполняет, и след прогона на его стороне остаётся ему.
+    pub fn abandoned(&self) -> bool {
+        self.abandoned
+    }
+
     /// Прерывание, защёлкнутое в критической фазе за время сессии.
     pub fn deferred_interruption(&self) -> Option<ProcessInterruptionReason> {
         self.deferred_interruption
     }
 
+    /// Критическая фаза откладывает отмену или истёкший срок, и сессия помнит это в тот же
+    /// миг: ответ, который потом не дочитан, этого факта не теряет. Первое побеждает.
+    fn defer(&mut self, command: &str, reason: ProcessInterruptionReason) {
+        if self.command_deferral.is_none() {
+            warn!(command = %self.display_command(command), reason = ?reason, "{}", CRITICAL_INTERRUPTION_DEFERRED);
+        }
+        self.command_deferral.get_or_insert(reason);
+        self.deferred_interruption.get_or_insert(reason);
+    }
+
     /// Читает канал до первого полного JSON-массива. Всё до открывающей скобки — не
-    /// ответ (баннер или приглашение до JSON-режима) и записывается только в журнал.
-    fn read_reply(
-        &mut self,
-        command: &str,
-        policy: &WaitPolicy,
-        deferred: &mut Option<ProcessInterruptionReason>,
-    ) -> Result<Vec<u8>, AgentError> {
+    /// ответ (баннер или приглашение до JSON-режима); в журнал идёт только его размер.
+    fn read_reply(&mut self, command: &str, policy: &WaitPolicy) -> Result<Vec<u8>, AgentError> {
         let started = Instant::now();
         // Критическая фаза меняет базу, и бросать её на полпути дороже, чем ждать
         // (`DEC.2026-04-20.A-MUTATING-CRITICAL-PHASE-IS-NOT-HARD-KILLED`): отмена и
@@ -1117,49 +1552,68 @@ impl AgentSession {
             policy.safety,
             ProcessInterruptionSafety::CriticalNonAbortable
         );
+        // Чужой процесс раннер не может снять и дождаться. Только доставленная
+        // команда запроса ждёт своего итога; служебная очистка сохраняет свой предел.
+        // Ожидание ограничивает второй сигнал (`policy.abandonment`): тогда команда брошена.
+        let wait_for_external_end =
+            self.ownership == AgentOwnership::External && policy.work.is_some() && !critical;
         loop {
-            if let Some(reply) = self.take_complete_array()? {
-                if let Some(log) = self.transcript.as_mut() {
-                    let _ = log.write_all(&reply);
-                    let _ = log.write_all(b"\n");
-                }
+            let reply = self.take_complete_array()?;
+            let now = Instant::now();
+            let remaining = policy
+                .deadline
+                .map(|deadline| deadline.saturating_duration_since(now));
+            let reason = if policy.cancellation.is_cancelled() {
+                Some(ProcessInterruptionReason::Cancelled)
+            } else if remaining == Some(Duration::ZERO) {
+                Some(ProcessInterruptionReason::TimedOut)
+            } else {
+                None
+            };
+            let starts_waiting = wait_for_external_end && self.awaited_interruption.is_none();
+            if let Some(reason) = reason.filter(|_| starts_waiting) {
+                warn!(command = %self.display_command(command), ?reason, "{}", EXTERNAL_AGENT_WAITING_FOR_TERMINAL);
+                self.awaited_interruption = Some((reason, now));
+            }
+            if let Some(reply) = reply {
                 return Ok(reply);
             }
             if self.ended {
-                return Err(AgentError::SessionClosed {
-                    endpoint: self.endpoint.to_string(),
-                    stderr: self.stderr_text(),
+                return Err(self.ended_without_reply());
+            }
+            // Второй сигнал бросает только уже начатое ожидание: без первого его нет.
+            if self.awaited_interruption.is_some() && policy.abandonment.is_cancelled() {
+                warn!(command = %self.display_command(command), "{}", EXTERNAL_AGENT_COMMAND_ABANDONED);
+                self.abandoned = true;
+                return Err(AgentError::Abandoned {
+                    command: self.display_command(command),
                 });
             }
-            if policy.cancellation.is_cancelled() {
-                if !critical {
-                    // Ответ читается после отправки: команда запроса уже работа команды.
-                    return Err(AgentError::Cancelled {
-                        command: command.to_owned(),
-                        delivered: policy.work.is_some(),
-                    });
-                }
-                deferred.get_or_insert(ProcessInterruptionReason::Cancelled);
-            }
-            let wait = match policy.deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    match (remaining.is_zero(), critical) {
-                        (true, false) => {
-                            return Err(AgentError::TimedOut {
-                                command: command.to_owned(),
-                                timeout_ms: started.elapsed().as_millis() as u64,
-                            })
+            // Свой агент и служебные команды прерываются сразу; чужой ждёт итога выше.
+            let interrupts_now = !wait_for_external_end;
+            if let Some(reason) = reason.filter(|_| interrupts_now) {
+                match reason {
+                    reason if critical => self.defer(command, reason),
+                    ProcessInterruptionReason::Cancelled => {
+                        if policy.work.is_some() {
+                            info!(command = %self.display_command(command), "{}", AGENT_COMMAND_ABANDONED);
                         }
-                        (true, true) => {
-                            deferred.get_or_insert(ProcessInterruptionReason::TimedOut);
-                            WAIT_SLICE
-                        }
-                        (false, _) => remaining.min(WAIT_SLICE),
+                        return Err(AgentError::Cancelled {
+                            command: self.display_command(command),
+                            delivered: policy.work.is_some(),
+                        });
+                    }
+                    ProcessInterruptionReason::TimedOut => {
+                        return Err(AgentError::TimedOut {
+                            command: self.display_command(command),
+                            timeout_ms: started.elapsed().as_millis() as u64,
+                        });
                     }
                 }
-                None => WAIT_SLICE,
-            };
+            }
+            let wait = remaining
+                .filter(|remaining| !remaining.is_zero())
+                .map_or(WAIT_SLICE, |remaining| remaining.min(WAIT_SLICE));
             let channel = &mut self.channel;
             let event = self
                 .runtime
@@ -1177,34 +1631,43 @@ impl AgentSession {
     }
 
     fn take_complete_array(&mut self) -> Result<Option<Vec<u8>>, AgentError> {
-        let Some(start) = self.pending.iter().position(|byte| *byte == b'[') else {
-            return Ok(None);
-        };
-        if start > 0 {
-            let skipped = self.pending.drain(..start).collect::<Vec<_>>();
-            if let Some(log) = self.transcript.as_mut() {
-                let _ = log.write_all(&skipped);
+        let skipped = skip_to_array(&mut self.pending);
+        if let Some(log) = self.transcript.as_mut() {
+            if !skipped.is_empty() {
+                let _ = writeln!(log, "[agent banner omitted: {} bytes]", skipped.len());
             }
         }
-        let mut stream = serde_json::Deserializer::from_slice(&self.pending)
-            .into_iter::<serde::de::IgnoredAny>();
-        match stream.next() {
-            Some(Ok(_)) => {
-                let end = stream.byte_offset();
-                let reply = self.pending.drain(..end).collect::<Vec<_>>();
-                Ok(Some(reply))
-            }
-            Some(Err(error)) if error.is_eof() => Ok(None),
-            Some(Err(error)) => Err(AgentError::InvalidReply {
-                detail: error.to_string(),
-                head: head_of(&self.pending),
-            }),
-            None => Ok(None),
+        let reply = take_array(&mut self.pending)?;
+        self.json_seen |= reply.is_some();
+        Ok(reply)
+    }
+
+    /// Канал кончился, а полного массива нет. Недочитанные байты — проза вместо массива или
+    /// оборванный массив — неверный ответ; без них сессия просто закрылась.
+    fn ended_without_reply(&self) -> AgentError {
+        match unread_reply(&self.pending, self.json_seen) {
+            Some(detail) => AgentError::InvalidReply {
+                detail: detail.to_owned(),
+                head: omitted_output(&self.pending),
+            },
+            None => AgentError::SessionClosed {
+                endpoint: self.endpoint.to_string(),
+                stderr: self.stderr_text(),
+            },
         }
     }
 
+    fn display_command(&self, command: &str) -> String {
+        let secrets: Vec<&str> = self.known_secrets.iter().map(String::as_str).collect();
+        crate::platform::secrets::mask_text(command, &secrets)
+    }
+
     fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&self.stderr).trim().to_owned()
+        if self.stderr.is_empty() {
+            String::new()
+        } else {
+            omitted_output(&self.stderr)
+        }
     }
 }
 
@@ -1214,49 +1677,196 @@ impl Drop for AgentSession {
     }
 }
 
-fn head_of(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    text.chars().take(200).collect()
+/// Снимает с начала буфера всё до открывающей скобки. Эти байты — не ответ (баннер или
+/// приглашение до JSON-режима): в журнал идёт их размер, итогом команды они не становятся.
+/// Без скобки буфер остаётся как есть: массив может прийти следующим пакетом.
+fn skip_to_array(pending: &mut Vec<u8>) -> Vec<u8> {
+    match pending.iter().position(|byte| *byte == b'[') {
+        Some(start) => pending.drain(..start).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Снимает с буфера, начатого скобкой, первый полный JSON-массив. Скобка, за которой не
+/// JSON, — неверный ответ, а не повод читать дальше.
+fn take_array(pending: &mut Vec<u8>) -> Result<Option<Vec<u8>>, AgentError> {
+    if pending.first() != Some(&b'[') {
+        return Ok(None);
+    }
+    let mut stream =
+        serde_json::Deserializer::from_slice(pending).into_iter::<serde::de::IgnoredAny>();
+    match stream.next() {
+        Some(Ok(_)) => {
+            let end = stream.byte_offset();
+            Ok(Some(pending.drain(..end).collect()))
+        }
+        Some(Err(error)) if error.is_eof() => Ok(None),
+        Some(Err(error)) => Err(AgentError::InvalidReply {
+            detail: safe_json_error(&error),
+            head: omitted_output(pending),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// Что осталось в буфере, когда канал кончился: оборванный массив — неверный ответ, проза —
+/// тоже, но только после первого JSON-массива сессии (`json_seen`): до него это баннер и
+/// приглашение shell. Пустота и пробельные байты ответом не были.
+fn unread_reply(pending: &[u8], json_seen: bool) -> Option<&'static str> {
+    if pending.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else if pending.first() == Some(&b'[') {
+        Some("the reply was cut off when the session ended")
+    } else if json_seen {
+        Some("the session ended after text that is not a message array")
+    } else {
+        None
+    }
+}
+
+/// Массив ответа — только массив сообщений известного типа: всё иное — неверный ответ.
+fn parse_batch(raw: &[u8]) -> Result<Vec<AgentMessage>, AgentError> {
+    serde_json::from_slice(raw).map_err(|error| AgentError::InvalidReply {
+        detail: safe_json_error(&error),
+        head: omitted_output(raw),
+    })
+}
+
+fn safe_json_error(error: &serde_json::Error) -> String {
+    format!(
+        "invalid agent message array ({:?}, line {}, column {})",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
+fn omitted_output(bytes: &[u8]) -> String {
+    format!("[unparsed agent output omitted: {} bytes]", bytes.len())
+}
+
+/// Bound the displayed text without first joining the complete transcript.
+fn excerpt(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let mut result: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        result.push_str("\n[truncated]");
+    }
+    result
+}
+
+/// Отладочная строка `agent replied` об одной команде агента: команда с маской секретов, число
+/// сообщений ответа и время от отправки до последнего кадра. Её пишут и разовая сессия, и
+/// живой агент, чтобы трасса показывала, сколько шла загрузка и сколько применение.
+pub(crate) fn log_reply(command: &str, secrets: &[&str], reply: &AgentReply, elapsed: Duration) {
+    debug!(
+        command = %crate::platform::secrets::mask_text(command, secrets),
+        messages = reply.messages.len(),
+        elapsed_ms = crate::support::time::millis(elapsed),
+        "agent replied"
+    );
+}
+
+/// Protocol values stay intact; only this display copy masks decoded strings and keys.
+/// Строка журнала разговора для одного массива ответа: с маской секретов, как её пишет сессия.
+/// Её же пишет команда, которая говорит с живым агентом через сторожа.
+pub fn transcript_line(batch: &[AgentMessage], secrets: &[&str]) -> String {
+    let mut display = serde_json::to_value(batch).expect("agent messages serialize");
+    mask_agent_display(&mut display, secrets);
+    display.to_string()
+}
+
+fn mask_agent_display(value: &mut serde_json::Value, secrets: &[&str]) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = crate::platform::secrets::mask_text(text, secrets)
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                mask_agent_display(value, secrets);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            *values = std::mem::take(values)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    mask_agent_display(&mut value, secrets);
+                    (crate::platform::secrets::mask_text(&key, secrets), value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 /// Запуск Конфигуратора в агентском режиме. Из ключей базы берётся только адрес:
 /// `/N` и `/P` в этом режиме игнорируются, учётные данные идут через SSH.
-#[derive(Debug, Clone)]
 pub struct AgentLaunch {
     pub v8: PathBuf,
     pub infobase_args: Vec<String>,
-    pub port: u16,
+    /// Объявленный порт. Без него каждый запуск получает новый свободный порт.
+    pub port: Option<u16>,
+    /// Объявленный ключ для `/AgentSSHHostKey`. Иначе каждая попытка получает одноразовый.
     pub host_key: Option<PathBuf>,
+    /// Каталог одноразовых ключей в рабочей копии: `workPath/agent/host-keys` у разового агента,
+    /// `workPath/agent/live/<key16>/host-keys` у живого. Путь не в ASCII — ключ ложится во
+    /// временный каталог ОС (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`).
+    pub host_key_dir: PathBuf,
+    pub user: String,
+    pub password: String,
+    pub transcript_log: Option<PathBuf>,
     pub base_dir: PathBuf,
-    /// Куда зеркалится stdout/stderr процесса агента: улика при неудачном запуске.
+    /// Текущий каталог процесса агента. Агент пишет туда файл настроек пользователя
+    /// (`1cv8u.pfl`) при первой сессии, поэтому он свой, внутри `workPath`, а не каталог,
+    /// из которого запущен раннер (`INV.PLATFORM.A-MANAGED-AGENT-RUNS-IN-ITS-OWN-DIRECTORY`).
+    pub workdir: PathBuf,
+    /// Куда зеркалится stdout/stderr процесса агента: улика при неудачном запуске. Рядом
+    /// лежит `/Out` агента (`.out.log`): причину выхода до первой сессии агент пишет только
+    /// туда.
     pub process_log: PathBuf,
 }
 
 impl AgentLaunch {
-    pub fn args(&self) -> Vec<String> {
+    fn args(&self, port: u16, host_key: &Path) -> Vec<String> {
         let mut args = vec!["DESIGNER".to_owned()];
         args.extend(self.infobase_args.iter().cloned());
         args.push("/AgentMode".to_owned());
         args.push("/AgentPort".to_owned());
-        args.push(self.port.to_string());
+        args.push(port.to_string());
         args.push("/AgentListenAddress".to_owned());
         args.push(MANAGED_LISTEN_HOST.to_string());
-        match self.host_key.as_ref() {
-            Some(key) => {
-                args.push("/AgentSSHHostKey".to_owned());
-                args.push(key.display().to_string());
-            }
-            None => args.push("/AgentSSHHostKeyAuto".to_owned()),
-        }
+        args.push("/AgentSSHHostKey".to_owned());
+        args.push(host_key.display().to_string());
         args.push("/AgentBaseDir".to_owned());
         args.push(self.base_dir.display().to_string());
+        args.push("/Out".to_owned());
+        args.push(self.out_file().display().to_string());
         args
     }
 
-    pub fn endpoint(&self) -> AgentEndpoint {
-        AgentEndpoint {
-            host: Host::Address(MANAGED_LISTEN_HOST),
-            port: self.port,
+    /// Запрос процесса агента: программа, ключи, свой текущий каталог и журналы.
+    fn request(&self, port: u16, host_key: &Path) -> ProcessRequest {
+        ProcessRequest {
+            program: self.v8.clone(),
+            args: self.args(port, host_key),
+            workdir: Some(self.workdir.clone()),
+            stdout_log_path: Some(self.process_log.with_extension("stdout.log")),
+            stderr_log_path: Some(self.process_log.with_extension("stderr.log")),
+            startup_probe: Some(Duration::from_millis(300)),
+            windows_verbatim_args: Vec::new(),
+        }
+    }
+
+    /// Файл `/Out` агента.
+    fn out_file(&self) -> PathBuf {
+        self.process_log.with_extension("out.log")
+    }
+
+    fn host_key_for_attempt(&self) -> Result<LaunchHostKey, AgentError> {
+        match &self.host_key {
+            Some(path) => Ok(LaunchHostKey::Declared(path.clone())),
+            None => EphemeralHostKey::create_for(&self.host_key_dir, &host_key_fallback_roots())
+                .map(LaunchHostKey::OneTime),
         }
     }
 }
@@ -1266,46 +1876,166 @@ pub struct ManagedAgent {
     process: Option<crate::platform::process::ManagedSpawnResult>,
     session: Option<AgentSession>,
     base_dir: PathBuf,
+    /// Ключ хоста этого запуска: одноразовый файл живёт, пока жив агент.
+    host_key: LaunchHostKey,
 }
 
 impl ManagedAgent {
-    /// Поднимает процесс и ждёт, пока он примет аутентифицированную сессию. Пока порт
-    /// не принимает соединений, агент ещё поднимается; любой другой отказ повтором
-    /// не лечится и останавливает ожидание сразу.
+    /// Поднимает процесс и ждёт аутентифицированную сессию. При коллизии на
+    /// автоматически выбранном порту один раз поднимает процесс на другом порту.
     pub fn launch(
         runner: &dyn ProcessRunner,
-        launch: &AgentLaunch,
-        session: AgentSessionRequest,
+        launch: AgentLaunch,
         startup_timeout: Duration,
         policy: &WaitPolicy,
     ) -> Result<Self, AgentError> {
-        std::fs::create_dir_all(&launch.base_dir).map_err(|source| AgentError::Workspace {
-            path: launch.base_dir.clone(),
-            source,
-        })?;
-        let request = ProcessRequest {
-            program: launch.v8.clone(),
-            args: launch.args(),
-            workdir: None,
-            stdout_log_path: Some(launch.process_log.with_extension("stdout.log")),
-            stderr_log_path: Some(launch.process_log.with_extension("stderr.log")),
-            startup_probe: Some(Duration::from_millis(300)),
-        };
-        let process = runner
-            // Процесс агента — подъём сессии, а не работа команды: отметки у него нет.
-            .spawn_managed(&request, ManagedSpawnMode::Wait, None)
-            .map_err(AgentError::Launch)?;
-        debug!(
-            pid = process.pid(),
-            port = launch.port,
-            "designer agent launched"
-        );
+        Self::launch_in(
+            runner,
+            launch,
+            startup_timeout,
+            policy,
+            ManagedSpawnMode::Wait,
+            AtOpen::Connect,
+        )
+    }
 
+    /// То же для сторожа живого агента: процесс агента умирает вместе со сторожем
+    /// (`INV.PLATFORM.A-LIVE-AGENT-DIES-WITH-ITS-KEEPER`), поэтому звать это можно только из
+    /// потока, который живёт столько же, сколько сторож ([`ManagedSpawnMode::Tied`]).
+    /// `at_open` — подключать ли агента к базе при подъёме: агента, поднятого заранее для
+    /// `push`, не подключают, пока разбор не нашёл работы (#574).
+    pub fn launch_for_keeper(
+        runner: &dyn ProcessRunner,
+        launch: AgentLaunch,
+        startup_timeout: Duration,
+        policy: &WaitPolicy,
+        at_open: AtOpen,
+    ) -> Result<Self, AgentError> {
+        Self::launch_in(
+            runner,
+            launch,
+            startup_timeout,
+            policy,
+            ManagedSpawnMode::Tied,
+            at_open,
+        )
+    }
+
+    fn launch_in(
+        runner: &dyn ProcessRunner,
+        launch: AgentLaunch,
+        startup_timeout: Duration,
+        policy: &WaitPolicy,
+        mode: ManagedSpawnMode,
+        at_open: AtOpen,
+    ) -> Result<Self, AgentError> {
+        let port = match launch.port {
+            Some(port) => port,
+            None => free_managed_port(None)?,
+        };
         let started = Instant::now();
+        match Self::launch_once(
+            runner,
+            &launch,
+            port,
+            started,
+            startup_timeout,
+            policy,
+            mode,
+            at_open,
+        ) {
+            Err(AgentError::ForeignAgentOnPort { .. } | AgentError::PortTaken { .. })
+                if launch.port.is_none()
+                    && started.elapsed() < startup_timeout
+                    && policy
+                        .deadline
+                        .is_none_or(|deadline| Instant::now() < deadline) =>
+            {
+                policy.refuse_if_cancelled("open")?;
+                debug!(port, "managed agent port collision; retrying on a new port");
+                let next_port = free_managed_port(Some(port))?;
+                Self::launch_once(
+                    runner,
+                    &launch,
+                    next_port,
+                    started,
+                    startup_timeout,
+                    policy,
+                    mode,
+                    at_open,
+                )
+            }
+            result => result,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_once(
+        runner: &dyn ProcessRunner,
+        launch: &AgentLaunch,
+        port: u16,
+        started: Instant,
+        startup_timeout: Duration,
+        policy: &WaitPolicy,
+        mode: ManagedSpawnMode,
+        at_open: AtOpen,
+    ) -> Result<Self, AgentError> {
+        let host_key = launch.host_key_for_attempt()?;
+        let session = AgentSessionRequest {
+            endpoint: AgentEndpoint {
+                host: Host::Address(MANAGED_LISTEN_HOST),
+                port,
+            },
+            user: launch.user.clone(),
+            password: launch.password.clone(),
+            transcript_log: launch.transcript_log.clone(),
+            host_key: host_key.expectation(),
+        };
+        for dir in [&launch.base_dir, &launch.workdir] {
+            std::fs::create_dir_all(dir).map_err(|source| AgentError::Workspace {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+        // `/Out` прошлого запуска не должен стать причиной этого.
+        crate::support::fs::remove_path_if_exists(&launch.out_file()).map_err(|source| {
+            AgentError::Workspace {
+                path: launch.out_file(),
+                source,
+            }
+        })?;
+        let request = launch.request(port, host_key.path());
+        let mut process = runner
+            // Процесс агента — подъём сессии, а не работа команды: отметки у него нет.
+            .spawn_managed(&request, mode, None)
+            .map_err(|error| match port_taken(port) {
+                Some(detail) => AgentError::PortTaken { port, detail },
+                None => AgentError::Launch(error),
+            })?;
+        debug!(pid = process.pid(), port, "designer agent launched");
+
         let opened = loop {
-            let last = match AgentSession::open(&session, policy) {
+            let last = match AgentSession::open_within(
+                &session,
+                policy,
+                AgentOwnership::Managed,
+                Some(HANDSHAKE_PROBE),
+                at_open,
+            ) {
                 Ok(opened) => break opened,
                 Err(error @ AgentError::Unreachable { .. }) => error.to_string(),
+                Err(AgentError::HostKeyRejected {
+                    endpoint,
+                    expected,
+                    presented,
+                }) => {
+                    process.terminate();
+                    return Err(AgentError::ForeignAgentOnPort {
+                        endpoint,
+                        expected,
+                        presented,
+                    });
+                }
                 Err(error) => {
                     process.terminate();
                     return Err(error);
@@ -1318,6 +2048,22 @@ impl ManagedAgent {
                     delivered: false,
                 });
             }
+            // Агент, вышедший до первой сессии, сессию уже не примет: ждать срок незачем.
+            // Порт, занятый после выхода, — структурный признак «порт занят»; прочее
+            // называет `/Out` агента.
+            if let Some(status) = process.exited() {
+                let out = out_evidence(&launch.out_file());
+                return Err(match port_taken(port) {
+                    Some(detail) => AgentError::PortTaken {
+                        port,
+                        detail: format!("{detail}; /Out: {out}"),
+                    },
+                    None => AgentError::ExitedBeforeSession {
+                        status: status.to_string(),
+                        out,
+                    },
+                });
+            }
             if started.elapsed() >= startup_timeout {
                 process.terminate();
                 return Err(AgentError::StartupTimedOut {
@@ -1327,10 +2073,18 @@ impl ManagedAgent {
             }
             thread::sleep(RETRY_INTERVAL);
         };
+        // Ключ вне рабочей копии агент уже прочёл: сессия с ним открыта, а других сессий раннер
+        // этому процессу агента не открывает. Файл уходит сразу
+        // (`INV.PLATFORM.RUNNER-FILES-STAY-IN-THE-WORKING-COPY`); отпечаток остаётся.
+        let mut host_key = host_key;
+        if let LaunchHostKey::OneTime(key) = &mut host_key {
+            key.forget_copy_outside_the_working_copy();
+        }
         Ok(Self {
             process: Some(process),
             session: Some(opened),
             base_dir: launch.base_dir.clone(),
+            host_key,
         })
     }
 
@@ -1338,29 +2092,46 @@ impl ManagedAgent {
         self.session.as_mut().expect("session lives with the agent")
     }
 
+    pub fn session_ref(&self) -> &AgentSession {
+        self.session.as_ref().expect("session lives with the agent")
+    }
+
+    /// Точка входа сессии с поднятым агентом.
+    pub fn endpoint(&self) -> &AgentEndpoint {
+        self.session
+            .as_ref()
+            .expect("session lives with the agent")
+            .endpoint()
+    }
+
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
 
-    /// Просит агента завершиться и ждёт процесс; не вышедший вовремя — снимается.
-    pub fn shutdown(mut self, policy: &WaitPolicy) {
+    /// Номер процесса агента.
+    pub fn pid(&self) -> Option<u32> {
+        self.process.as_ref().map(|process| process.pid())
+    }
+
+    /// Ожидание ключа хоста, на котором закреплена сессия: отпечаток идёт в запись живого агента.
+    pub fn host_key_expectation(&self) -> HostKeyExpectation {
+        self.host_key.expectation()
+    }
+
+    /// Закрывает соединение агента с базой (`common disconnect-ib`) и сессию и снимает процесс,
+    /// не дожидаясь, что он выйдет сам: `common shutdown` агенту не отдаётся
+    /// (`INV.PLATFORM.A-MANAGED-AGENT-IS-RELEASED-AND-REMOVED`). Отказ или молчание
+    /// `disconnect-ib` снятия не отменяют, исхода команды они не меняют; отмена команды
+    /// срока отпускания не обрывает.
+    ///
+    /// Процесс снимается его job-объектом (на Unix — `SIGKILL` группы) без ожидания выхода:
+    /// команда отвечает сразу, а снятие дерева система доводит сама (#637).
+    pub fn release_and_remove(mut self) {
         if let Some(session) = self.session.take() {
-            session.shutdown(policy);
+            session.release_under(&WaitPolicy::release_window(RELEASE_GRACE));
         }
         if let Some(process) = self.process.take() {
-            // Ожидание выхода агента — служебное: работы команды оно не отмечает.
-            let grace = ProcessExecutionPolicy::platform_step(
-                Some(Duration::from_secs(15)),
-                CancellationToken::new(),
-                ProcessInterruptionSafety::Interruptible,
-            );
-            match process.wait_for_exit(&grace) {
-                Ok(outcome) if outcome.timed_out => {
-                    warn!("designer agent ignored shutdown and was terminated")
-                }
-                Ok(_) => {}
-                Err(error) => warn!(error = %error, "designer agent shutdown wait failed"),
-            }
+            process.remove();
         }
     }
 }
@@ -1370,6 +2141,290 @@ impl Drop for ManagedAgent {
         // Сессия закрывается первой, чтобы процесс не ждал клиента при снятии.
         self.session.take();
         self.process.take();
+    }
+}
+
+/// Сколько знаков `/Out` агента приводит отказ.
+const OUT_EVIDENCE_CHARS: usize = 400;
+
+/// Текст `/Out` агента для отказа — улика, а не решение; нет файла или текста — пометка.
+fn out_evidence(path: &Path) -> String {
+    crate::support::fs::read_platform_log(path)
+        .ok()
+        .and_then(|text| crate::support::fs::evidence_lines(&text))
+        .map_or_else(
+            || "no /Out text".to_owned(),
+            |text| text.chars().take(OUT_EVIDENCE_CHARS).collect(),
+        )
+}
+
+/// Срок рукопожатия при подъёме управляемого агента: поднявшийся агент присылает баннер
+/// SSH сразу, а молчащий слушатель на порту не должен держать ожидание.
+const HANDSHAKE_PROBE: Duration = Duration::from_secs(2);
+
+/// Занят ли порт на адресе управляемого агента: `Some` — чем, `None` — свободен.
+fn port_taken(port: u16) -> Option<String> {
+    std::net::TcpListener::bind((MANAGED_LISTEN_HOST, port))
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// Свободный порт на адресе управляемого агента: система назначает его привязке к
+/// порту `0`, привязка тут же закрывается, и номер уходит агенту в `/AgentPort`.
+fn free_managed_port(exclude: Option<u16>) -> Result<u16, AgentError> {
+    let pick = || -> std::io::Result<_> {
+        let listener = std::net::TcpListener::bind((MANAGED_LISTEN_HOST, 0))?;
+        let port = listener.local_addr()?.port();
+        if Some(port) == exclude {
+            // Держим исключённый порт, пока ОС выбирает другой.
+            return Ok(std::net::TcpListener::bind((MANAGED_LISTEN_HOST, 0))?
+                .local_addr()?
+                .port());
+        }
+        Ok(port)
+    };
+    pick().map_err(|source| AgentError::NoFreePort { source })
+}
+
+/// Одноразовый ключ хоста управляемого агента.
+///
+/// Без объявленного `host-key` раннер создаёт ED25519-ключ на каждый запуск и отдаёт его
+/// агенту тем же `/AgentSSHHostKey`, что и объявленный; ожидание сессии закрепляется на
+/// его отпечатке, поэтому другой SSH-сервер на том же порту отвергается. Файл доступен
+/// только владельцу и удаляется вместе с агентом.
+#[derive(Debug)]
+pub struct EphemeralHostKey {
+    path: PathBuf,
+    fingerprint: Fingerprint,
+    /// Свой каталог этого ключа вне `workPath`: создан только для владельца и уходит вместе с
+    /// ключом (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`).
+    private_dir: Option<PathBuf>,
+}
+
+/// Ключ хоста, который получает управляемый агент.
+#[derive(Debug)]
+enum LaunchHostKey {
+    /// `tools.designer_agent.host-key`: файл владельца, раннер его не трогает.
+    Declared(PathBuf),
+    /// Одноразовый ключ этого запуска.
+    OneTime(EphemeralHostKey),
+}
+
+impl LaunchHostKey {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Declared(path) => path,
+            Self::OneTime(key) => key.path(),
+        }
+    }
+
+    /// Ожидание сессии: открытая часть того самого ключа, что ушёл агенту.
+    pub fn expectation(&self) -> HostKeyExpectation {
+        match self {
+            Self::Declared(path) => HostKeyExpectation::of_host_key_file(path),
+            Self::OneTime(key) => key.expectation(),
+        }
+    }
+}
+
+/// Ключ ED25519 из зерна и его текст в формате OpenSSH.
+fn ed25519_key(
+    seed: &[u8; 32],
+    comment: &str,
+) -> Result<(russh::keys::PrivateKey, String), String> {
+    let key = russh::keys::PrivateKey::new(
+        russh::keys::ssh_key::private::KeypairData::Ed25519(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(seed),
+        ),
+        comment,
+    )
+    .map_err(|error| error.to_string())?;
+    let text = key
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .map_err(|error| error.to_string())?;
+    Ok((key, text.to_string()))
+}
+
+/// Ключ хоста для SSH-шлюза службы. Живёт вместе с её записью: от запуска к запуску он тот же, и
+/// закреплённый отпечаток остаётся верным.
+pub fn write_service_host_key(path: &Path) -> std::io::Result<()> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(std::io::Error::other)?;
+    let (_, text) =
+        ed25519_key(&seed, "v8-runner managed server").map_err(std::io::Error::other)?;
+    crate::support::fs::write_file_atomically(path, |file| file.write_all(text.as_bytes()))
+}
+
+/// Отпечаток ключа хоста в виде, который принимает `standalone.host-fingerprint`.
+pub fn host_key_fingerprint(path: &Path) -> Option<String> {
+    let key = russh::keys::load_secret_key(path, None).ok()?;
+    Some(key.public_key().fingerprint(HashAlg::Sha256).to_string())
+}
+
+/// Префикс имени одноразового ключа; за ним — номер процесса раннера, который ключ создал.
+const ONE_TIME_KEY_PREFIX: &str = "host-key-";
+
+/// Убирает одноразовые ключи, чей раннер уже не работает: файл, переживший аварийный выход
+/// (`panic = "abort"`, снятый процесс), не копится в `workPath`. Ключи живых раннеров —
+/// и этого тоже — остаются.
+fn remove_orphaned_keys(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(owner) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(ONE_TIME_KEY_PREFIX))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !crate::support::machine::is_process_alive(owner) {
+            // Свой каталог ключа вне `workPath` уходит целиком; чужой не даст удалить его ACL.
+            let path = entry.path();
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
+}
+
+/// Читает ли агент Конфигуратора ключ хоста по этому пути (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`).
+/// На Windows — только по пути в ASCII: с кириллицей он отвечает «Фатальная ошибка SSH-сервера:
+/// Ошибка установки ключа хоста» и выходит (замер #582). Другие ОС не замерены, и путь не
+/// ограничивается.
+pub(crate) fn agent_reads_host_key_at(path: &Path) -> bool {
+    !cfg!(windows) || path.to_str().is_some_and(str::is_ascii)
+}
+
+/// Корень, где ложится одноразовый ключ, когда агент не прочтёт его в рабочей копии: только
+/// временный каталог ОС. Это единственное исключение из
+/// `INV.PLATFORM.RUNNER-FILES-STAY-IN-THE-WORKING-COPY` для агента: ключ там живёт до первой
+/// сессии агента (#735).
+pub(crate) fn host_key_fallback_roots() -> Vec<PathBuf> {
+    vec![std::env::temp_dir()]
+}
+
+impl EphemeralHostKey {
+    pub fn create(dir: &Path) -> Result<Self, AgentError> {
+        let workspace = |source| AgentError::Workspace {
+            path: dir.to_path_buf(),
+            source,
+        };
+        std::fs::create_dir_all(dir).map_err(workspace)?;
+        let invalid = |detail: String| {
+            workspace(std::io::Error::new(std::io::ErrorKind::InvalidData, detail))
+        };
+        // Зерно ключа — из системного генератора (`getrandom`, тот же крейт, что уже в сборке
+        // у `uuid`); его отказ — отказ запуска агента, а не паника.
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|error| AgentError::Workspace {
+            path: dir.to_path_buf(),
+            source: std::io::Error::other(format!(
+                "the system random generator gave no seed for the one-time host key: {error}"
+            )),
+        })?;
+        let (key, text) = ed25519_key(&seed, "v8-runner managed agent").map_err(invalid)?;
+        remove_orphaned_keys(dir);
+        let path = dir.join(format!(
+            "{ONE_TIME_KEY_PREFIX}{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(workspace)?;
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            // Файл уже создан, а владельца, который удалит его при сбросе, ещё нет.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(workspace(error));
+        }
+        Ok(Self {
+            path,
+            fingerprint: key.public_key().fingerprint(HashAlg::Sha256),
+            private_dir: None,
+        })
+    }
+
+    /// Одноразовый ключ для агента рабочей копии в её каталоге ключей `own`
+    /// (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`). Агент читает этот путь — ключ там. Иначе
+    /// ключ ложится в новый каталог со случайным именем под первым корнем из `roots`, путь к
+    /// которому агент прочтёт. Каталог создаётся только для владельца и только этим вызовом, так
+    /// что заранее подложенный чужой каталог не годится. Ни одного такого корня — отказ до
+    /// запуска со всеми испробованными путями.
+    pub fn create_for(own: &Path, roots: &[PathBuf]) -> Result<Self, AgentError> {
+        let own = own.to_path_buf();
+        if agent_reads_host_key_at(&own) {
+            return Self::create(&own);
+        }
+        let mut tried = vec![own];
+        for root in roots {
+            let dir = root.join(format!(
+                "{ONE_TIME_KEY_PREFIX}{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            if !agent_reads_host_key_at(&dir) {
+                tried.push(dir);
+                continue;
+            }
+            remove_orphaned_keys(root);
+            let made = std::fs::create_dir_all(root)
+                .and_then(|()| crate::support::temp::create_private_dir(&dir));
+            if let Err(error) = made {
+                debug!(dir = %dir.display(), %error, "host key directory refused");
+                tried.push(dir);
+                continue;
+            }
+            return match Self::create(&dir) {
+                Ok(mut key) => {
+                    key.private_dir = Some(dir);
+                    Ok(key)
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    Err(error)
+                }
+            };
+        }
+        Err(AgentError::HostKeyPathNotReadable { tried })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Убирает файл ключа, если он лежит вне рабочей копии (во временном каталоге ОС): агент его
+    /// уже прочёл. Ключ в рабочей копии живёт, пока жив агент.
+    pub fn forget_copy_outside_the_working_copy(&mut self) {
+        if let Some(dir) = self.private_dir.take() {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    /// Ожидание сессии: только этот ключ.
+    pub fn expectation(&self) -> HostKeyExpectation {
+        HostKeyExpectation::Pinned(self.fingerprint)
+    }
+}
+
+impl Drop for EphemeralHostKey {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = &self.private_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -1435,6 +2490,7 @@ mod tests {
         let base = WaitPolicy {
             deadline: Some(deadline),
             cancellation: cancellation.clone(),
+            abandonment: CancellationToken::new(),
             safety: ProcessInterruptionSafety::GracefulThenKill,
             work: Some(WorkGiven::for_command()),
         };
@@ -1487,6 +2543,7 @@ mod tests {
         let capped = WaitPolicy {
             deadline: Some(soon),
             cancellation: CancellationToken::new(),
+            abandonment: CancellationToken::new(),
             safety: ProcessInterruptionSafety::GracefulThenKill,
             work: Some(WorkGiven::for_command()),
         }
@@ -1501,6 +2558,7 @@ mod tests {
         let bounded = WaitPolicy {
             deadline: Some(far),
             cancellation: CancellationToken::new(),
+            abandonment: CancellationToken::new(),
             safety: ProcessInterruptionSafety::GracefulThenKill,
             work: Some(WorkGiven::for_command()),
         }
@@ -1521,23 +2579,130 @@ mod tests {
             r#"[{"type":"log","message":"Ошибка: всё плохо"},{"type":"success","message":""}]"#,
         )
         .expect("parse");
-        let reply = AgentReply {
-            messages: reply,
-            deferred_interruption: None,
-        };
+        let reply = AgentReply { messages: reply };
         assert!(reply.outcome().is_ok());
 
         let reply: Vec<AgentMessage> = serde_json::from_str(
             r#"[{"type":"error","error-type":"InfoBaseNotFound","message":"Успешно"}]"#,
         )
         .expect("parse");
-        let reply = AgentReply {
-            messages: reply,
-            deferred_interruption: None,
-        };
+        let reply = AgentReply { messages: reply };
         match reply.outcome() {
             Err(AgentError::Command { error_type, .. }) => {
                 assert_eq!(error_type, AgentErrorType::InfoBaseNotFound)
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    /// Проза, в которой встретилась скобка, — неверный ответ, а не успех и не повод ждать.
+    #[test]
+    fn prose_in_place_of_a_message_array_is_an_invalid_reply() {
+        for prose in [
+            "Выгрузка конфигурации успешно завершена [100%]\n",
+            "Configuration dumped successfully [OK]\n",
+            "[success]\n",
+        ] {
+            let mut pending = prose.as_bytes().to_vec();
+            skip_to_array(&mut pending);
+            match take_array(&mut pending) {
+                Err(AgentError::InvalidReply { .. }) => {}
+                other => panic!("{prose:?} gave {other:?}"),
+            }
+        }
+    }
+
+    /// Проза без массива ответом не становится: она уходит в журнал, а итога нет.
+    #[test]
+    fn prose_without_an_array_is_not_a_reply() {
+        for prose in [
+            "Выгрузка конфигурации успешно завершена\n",
+            "Success\n",
+            "{\"type\":\"success\"}\n",
+        ] {
+            let mut pending = prose.as_bytes().to_vec();
+            assert!(skip_to_array(&mut pending).is_empty(), "{prose:?}");
+            let reply = take_array(&mut pending).expect("no bracket, no verdict");
+            assert!(reply.is_none(), "{prose:?}");
+        }
+
+        let mut pending = b"designer> Success\n[{\"type\":\"error\"}]".to_vec();
+        assert_eq!(skip_to_array(&mut pending), b"designer> Success\n");
+        let reply = take_array(&mut pending).expect("array after prose");
+        let messages = parse_batch(&reply.expect("the array")).expect("messages");
+        let reply = AgentReply { messages };
+        assert!(
+            matches!(reply.outcome(), Err(AgentError::Command { .. })),
+            "the prose before the array decides nothing"
+        );
+    }
+
+    /// Конец канала посреди массива или после прозы, пришедшей вслед за JSON, — неверный
+    /// ответ; пустой конец и баннер до первого массива — закрытая сессия.
+    #[test]
+    fn a_reply_cut_off_or_left_as_prose_at_the_end_of_the_session_is_an_invalid_reply() {
+        let cut_off = br#"[{"type":"progress"},{"type":"succ"#;
+        let prose = "Выгрузка успешно завершена\n".as_bytes();
+        for json_seen in [false, true] {
+            assert_eq!(unread_reply(b"", json_seen), None);
+            assert_eq!(unread_reply(b" \r\n", json_seen), None);
+            assert!(unread_reply(cut_off, json_seen).is_some());
+        }
+        assert!(unread_reply(prose, true).is_some());
+    }
+
+    /// Баннер и приглашение shell до JSON-режима — не ответ: сессия, закрытая после них,
+    /// остаётся закрытой сессией, а не неверным ответом.
+    #[test]
+    fn a_banner_before_the_first_array_then_the_end_of_the_session_is_a_closed_session() {
+        assert_eq!(unread_reply(b"1C Designer Shell\ndesigner> ", false), None);
+    }
+
+    /// Сообщение неизвестного типа или без типа и массив не из сообщений — неверный ответ.
+    #[test]
+    fn a_message_of_an_unknown_or_missing_type_is_an_invalid_reply() {
+        for raw in [
+            r#"[{"type":"done","message":"Успешно"}]"#,
+            r#"[{"message":"Успешно"}]"#,
+            r#"[{"type":"success","error-type":42}]"#,
+            r#"["Успешно"]"#,
+            r#"[true]"#,
+        ] {
+            match parse_batch(raw.as_bytes()) {
+                Err(AgentError::InvalidReply { .. }) => {}
+                other => panic!("{raw} gave {other:?}"),
+            }
+        }
+    }
+
+    /// Ответ без итогового сообщения — отказ, а не успех, о чём бы ни говорил журнал.
+    #[test]
+    fn a_reply_without_a_terminal_message_is_a_refusal() {
+        for raw in [
+            "[]",
+            r#"[{"type":"log","message":"Успешно"}]"#,
+            r#"[{"type":"progress","message":"100%"},{"type":"log","message":"Success"}]"#,
+        ] {
+            let reply = AgentReply {
+                messages: parse_batch(raw.as_bytes()).expect("messages"),
+            };
+            match reply.outcome() {
+                Err(AgentError::NoTerminalMessage { .. }) => {}
+                other => panic!("{raw} gave {other:?}"),
+            }
+        }
+    }
+
+    /// Ошибка без `error-type` остаётся отказом: рода у неё нет, а успехом она не становится.
+    #[test]
+    fn an_error_without_an_error_type_is_still_a_refusal() {
+        let reply = AgentReply {
+            messages: parse_batch(r#"[{"type":"error","message":"Успешно"}]"#.as_bytes())
+                .expect("messages"),
+        };
+        match reply.outcome() {
+            Err(AgentError::Command { error_type, .. }) => {
+                assert_eq!(error_type, AgentErrorType::UnknownError)
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
@@ -1566,6 +2731,7 @@ mod tests {
         let wait = WaitPolicy {
             deadline: Some(Instant::now() + Duration::from_secs(60)),
             cancellation: CancellationToken::new(),
+            abandonment: CancellationToken::new(),
             safety: ProcessInterruptionSafety::Interruptible,
             work: Some(WorkGiven::for_command()),
         };
@@ -1614,7 +2780,6 @@ mod tests {
         .expect("message");
         assert!(!notice.is_terminal());
         let reply = AgentReply {
-            deferred_interruption: None,
             messages: serde_json::from_str(
                 r#"[{"message":"Принятие изменений...","type":"log"},{"body":"9d88","type":"generation-id"},{"message":"Обновление конфигурации базы данных успешно завершено","type":"log"},{"type":"success"}]"#,
             )
@@ -1627,7 +2792,6 @@ mod tests {
     #[test]
     fn an_extension_properties_message_alone_ends_the_reply() {
         let reply = AgentReply {
-            deferred_interruption: None,
             messages: serde_json::from_str(
                 r#"[{"type":"extension-properties","body":{"name":"Зонд"}}]"#,
             )
@@ -1644,6 +2808,212 @@ mod tests {
     }
 
     #[test]
+    fn command_error_keeps_preceding_file_diagnostics() {
+        for terminal in ["", "Configuration files could not be loaded"] {
+            let reply = AgentReply {
+                messages: serde_json::from_value(serde_json::json!([
+                    {"type":"log", "message":"Reports/Sales/Forms/Main/Ext/Form.xml"},
+                    {"type":"loading-issue", "message":"Invalid data path: Rows.Reference"},
+                    {"type":"error", "error-type":"ConfigFilesError", "message":terminal}
+                ]))
+                .expect("messages"),
+            };
+            match reply.outcome().expect_err("the terminal error decides") {
+                AgentError::Command {
+                    error_type,
+                    message,
+                } => {
+                    assert_eq!(error_type, AgentErrorType::ConfigFilesError);
+                    assert!(
+                        message.contains("Reports/Sales/Forms/Main/Ext/Form.xml"),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains("Invalid data path: Rows.Reference"),
+                        "{message}"
+                    );
+                    assert!(message.contains(terminal), "{message}");
+                }
+                other => panic!("wrong refusal: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn failure_diagnostics_keep_the_nearest_file_and_typed_cause_after_long_logs() {
+        let reply = AgentReply {
+            messages: serde_json::from_value(serde_json::json!([
+                {"type":"log", "message":"noise".repeat(1400)},
+                {"type":"log", "message":"Reports/Sales/Forms/Main/Ext/Form.xml"},
+                {"type":"loading-issue", "message":"Invalid data path: Rows.Reference"},
+                {"type":"error", "error-type":"ConfigFilesError", "message":""}
+            ]))
+            .expect("messages"),
+        };
+        let AgentError::Command {
+            error_type,
+            message,
+        } = reply.outcome().unwrap_err()
+        else {
+            panic!("expected a typed command error");
+        };
+        assert_eq!(error_type, AgentErrorType::ConfigFilesError);
+        let file = message
+            .find("Reports/Sales/Forms/Main/Ext/Form.xml")
+            .expect("closest filename must survive preceding logs");
+        let cause = message
+            .find("Invalid data path: Rows.Reference")
+            .expect("typed cause must survive preceding logs");
+        assert!(file < cause, "diagnostics retain chronological order");
+        assert!(message.contains("[truncated]"));
+        assert!(message.chars().count() <= 6144);
+    }
+
+    #[test]
+    fn typed_diagnostics_reserve_log_space_and_return_their_unused_share() {
+        for long_typed in [false, true] {
+            let log = format!("closest-file.xml {} end-of-file-context", "л".repeat(5000));
+            let cause = if long_typed {
+                format!("closest typed cause {}", "п".repeat(7000))
+            } else {
+                "closest typed cause".to_owned()
+            };
+            let reply = AgentReply {
+                messages: serde_json::from_value(serde_json::json!([
+                    {"type":"loading-issue", "message":"older typed cause"},
+                    {"type":"log", "message":"older log"},
+                    {"type":"log", "message":log},
+                    {"type":"loading-issue", "message":cause},
+                    {"type":"error", "error-type":"ConfigFilesError", "message":""}
+                ]))
+                .expect("messages"),
+            };
+            let AgentError::Command { message, .. } = reply.outcome().unwrap_err() else {
+                panic!("expected command error");
+            };
+            assert!(
+                message.find("closest-file.xml").unwrap()
+                    < message.find("closest typed cause").unwrap()
+            );
+            assert!(message.chars().count() <= 6144);
+            if long_typed {
+                assert!(!message.contains("older typed cause"));
+                assert!(!message.contains("older log"));
+                assert!(message.chars().filter(|ch| *ch == 'л').count() >= 1900);
+                assert!(message.contains("[truncated]"));
+            } else {
+                assert!(
+                    message.contains("end-of-file-context"),
+                    "unused typed capacity goes to logs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_agent_diagnostics_keep_the_terminal_message_with_a_bounded_unicode_excerpt() {
+        let reply = AgentReply {
+            messages: serde_json::from_value(serde_json::json!([
+                {"type":"log", "message":"д".repeat(20_000)},
+                {"type":"error", "error-type":"ConfigFilesError", "message":"terminal cause"}
+            ]))
+            .expect("messages"),
+        };
+        match reply.outcome().expect_err("refusal") {
+            AgentError::Command { message, .. } => {
+                assert!(
+                    message.starts_with("terminal cause"),
+                    "terminal must have its own budget"
+                );
+                assert!(message.contains("[truncated]"));
+                assert!(message.chars().count() < 8_300);
+            }
+            other => panic!("wrong refusal: {other}"),
+        }
+        let success = AgentReply {
+            messages: serde_json::from_value(serde_json::json!([
+                {"type":"log", "message":"ConfigFilesError: alarming prose"},
+                {"type":"success", "body":{"unchanged":true}}
+            ]))
+            .expect("messages"),
+        };
+        assert_eq!(success.outcome().unwrap().unwrap()["unchanged"], true);
+    }
+
+    #[test]
+    fn agent_display_masks_decoded_values_and_keys_without_changing_protocol_body() {
+        let secret = format!("private{}{}{}пароль", '"', '\\', '\n');
+        let original = serde_json::json!({
+            "type":"error", "error-type":"ConfigFilesError",
+            "message": format!("Forms/Main/Ext/Form.xml: {secret}"),
+            "body": {(secret.clone()): format!("quoted value: {secret}"), "source":"Forms/Main/Ext/Form.xml"}
+        });
+        let encoded = original.to_string().replace("private", "\\u0070rivate");
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).expect("escaped JSON");
+        assert_eq!(decoded, original);
+        let mut display = decoded.clone();
+        mask_agent_display(&mut display, &[&secret]);
+        assert_eq!(decoded, original, "semantic fields must stay intact");
+        let text = display.to_string();
+        assert!(!text.contains("private"), "{text}");
+        assert!(!text.contains("rivate"), "{text}");
+        assert!(!text.contains("пароль"), "{text}");
+        assert!(text.contains("Forms/Main/Ext/Form.xml"));
+        assert_eq!(display["error-type"], "ConfigFilesError");
+        assert!(
+            display["body"].get("***").is_some(),
+            "decoded object key is masked"
+        );
+    }
+
+    #[test]
+    fn malformed_agent_output_never_echoes_the_unparsed_input() {
+        for raw in [
+            br#"[{"type":"secret-password"}]"#.as_slice(),
+            br#"[{"type":"error",not-json-secret-password}]"#.as_slice(),
+        ] {
+            let error = parse_batch(raw).expect_err("not a message array");
+            let shown = error.to_string();
+            assert!(!shown.contains("secret-password"), "{shown}");
+            assert!(shown.contains("omitted"), "{shown}");
+            assert!(matches!(error, AgentError::InvalidReply { .. }));
+        }
+        let mut malformed = b"[secret-password]".to_vec();
+        let error = take_array(&mut malformed).expect_err("malformed JSON");
+        assert!(!error.to_string().contains("secret-password"));
+        assert_eq!(
+            malformed, b"[secret-password]",
+            "display must not alter input"
+        );
+    }
+
+    #[test]
+    fn many_short_diagnostics_share_the_same_bounded_budget() {
+        let mut messages: Vec<AgentMessage> = (0..20_000)
+            .map(|_| AgentMessage {
+                kind: AgentMessageType::Log,
+                error_type: None,
+                message: Some("д".into()),
+                body: None,
+            })
+            .collect();
+        messages.push(AgentMessage {
+            kind: AgentMessageType::Error,
+            error_type: Some(AgentErrorType::ConfigFilesError),
+            message: Some("terminal cause".into()),
+            body: None,
+        });
+        match (AgentReply { messages }).outcome().unwrap_err() {
+            AgentError::Command { message, .. } => {
+                assert!(message.starts_with("terminal cause"));
+                assert!(message.contains("[truncated]"));
+                assert!(message.chars().count() < 8_300);
+            }
+            other => panic!("wrong refusal: {other}"),
+        }
+    }
+
+    #[test]
     fn unknown_error_type_is_kept_verbatim() {
         let parsed: AgentMessage =
             serde_json::from_str(r#"{"type":"error","error-type":"SomethingNew","message":""}"#)
@@ -1654,18 +3024,120 @@ mod tests {
         );
     }
 
+    /// Одноразовый ключ: файл только для владельца, удаляется вместе с ключом; ключи
+    /// неживых раннеров следующий ключ убирает, ключи живых оставляет.
+    #[test]
+    fn a_one_time_host_key_lives_with_its_owner_and_sweeps_orphans() {
+        let dir = tempfile::tempdir().expect("dir");
+        let orphan = dir
+            .path()
+            .join(format!("{ONE_TIME_KEY_PREFIX}{}-orphan", u32::MAX));
+        let alive = dir
+            .path()
+            .join(format!("{ONE_TIME_KEY_PREFIX}{}-alive", std::process::id()));
+        let foreign = dir.path().join("someone-elses-file");
+        for path in [&orphan, &alive, &foreign] {
+            std::fs::write(path, "key").expect("file");
+        }
+
+        let key = EphemeralHostKey::create(dir.path()).expect("key");
+
+        assert!(!orphan.exists(), "a key of a gone runner stays");
+        assert!(alive.exists() && foreign.exists());
+        assert!(key.path().is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(key.path())
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(matches!(key.expectation(), HostKeyExpectation::Pinned(_)));
+        let path = key.path().to_path_buf();
+        drop(key);
+        assert!(!path.exists(), "the one-time key outlived its owner");
+    }
+
+    /// Агент не читает ключ хоста по пути с кириллицей: при таком `workPath` одноразовый ключ
+    /// ложится в новый каталог под корнем с путём в ASCII, только для владельца, и уходит вместе
+    /// с каталогом; без такого корня — отказ со всеми испробованными путями
+    /// (`INV.PLATFORM.A-HOST-KEY-PATH-IS-ASCII`).
+    #[cfg(windows)]
+    #[test]
+    fn a_one_time_host_key_leaves_a_cyrillic_work_path_for_a_private_ascii_directory() {
+        let temp = tempfile::tempdir().expect("dir");
+        let ascii_keys = temp.path().join("work").join("agent").join("host-keys");
+        let key = EphemeralHostKey::create_for(&ascii_keys, &[]).expect("key in workPath");
+        assert!(key.path().starts_with(&ascii_keys));
+        drop(key);
+
+        let cyrillic_work = temp
+            .path()
+            .join("Рабочая папка")
+            .join("ws3")
+            .join("agent")
+            .join("host-keys");
+        let root = temp.path().join("keys");
+        // Каталог, подложенный заранее под похожим именем, ключ не получает.
+        let planted = root.join(format!(
+            "{ONE_TIME_KEY_PREFIX}{}-planted",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&planted).expect("planted");
+        let key = EphemeralHostKey::create_for(&cyrillic_work, &[root.clone()]).expect("key");
+        assert!(
+            agent_reads_host_key_at(key.path()),
+            "{}",
+            key.path().display()
+        );
+        assert!(key.path().starts_with(&root));
+        assert!(!key.path().starts_with(&planted));
+        let dir = key.path().parent().expect("dir").to_path_buf();
+        assert_ne!(dir, root);
+        drop(key);
+        assert!(!dir.exists(), "the key directory outlived the key");
+
+        // Ключ вне рабочей копии уходит, как только агент его прочёл; отпечаток остаётся (#735).
+        let mut key = EphemeralHostKey::create_for(&cyrillic_work, &[root.clone()]).expect("key");
+        let dir = key.path().parent().expect("dir").to_path_buf();
+        key.forget_copy_outside_the_working_copy();
+        assert!(!dir.exists(), "the key outside the working copy stayed");
+        assert!(matches!(key.expectation(), HostKeyExpectation::Pinned(_)));
+        let mut own = EphemeralHostKey::create_for(&ascii_keys, &[]).expect("key in workPath");
+        own.forget_copy_outside_the_working_copy();
+        assert!(
+            own.path().is_file(),
+            "a key in the working copy lives with the agent"
+        );
+
+        let refused = EphemeralHostKey::create_for(&cyrillic_work, &[temp.path().join("ключи")])
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(&refused, AgentError::HostKeyPathNotReadable { tried } if tried.len() == 2),
+            "{refused}"
+        );
+    }
+
     #[test]
     fn launch_args_carry_only_the_agent_keys_and_the_infobase_address() {
         let launch = AgentLaunch {
             v8: PathBuf::from("/opt/1cv8/1cv8"),
             infobase_args: vec!["/F".to_owned(), "/tmp/ib".to_owned()],
-            port: 1543,
-            host_key: None,
+            port: Some(1543),
+            host_key: Some(PathBuf::from("/work/host_key")),
+            host_key_dir: PathBuf::from("/work/agent/host-keys"),
+            user: String::new(),
+            password: String::new(),
+            transcript_log: None,
             base_dir: PathBuf::from("/work/agent"),
+            workdir: PathBuf::from("/work/agent/workdir"),
             process_log: PathBuf::from("/work/logs/agent"),
         };
         assert_eq!(
-            launch.args(),
+            launch.args(1543, Path::new("/work/host_key")),
             vec![
                 "DESIGNER",
                 "/F",
@@ -1675,10 +3147,38 @@ mod tests {
                 "1543",
                 "/AgentListenAddress",
                 "127.0.0.1",
-                "/AgentSSHHostKeyAuto",
+                "/AgentSSHHostKey",
+                "/work/host_key",
                 "/AgentBaseDir",
                 "/work/agent",
+                "/Out",
+                "/work/logs/agent.out.log",
             ]
+        );
+    }
+
+    /// Агент работает в своём каталоге внутри `workPath`: файл настроек пользователя,
+    /// который он пишет в текущий каталог при первой сессии, не попадает туда, откуда
+    /// запущен раннер.
+    #[test]
+    fn a_managed_agent_runs_in_its_own_directory() {
+        let launch = AgentLaunch {
+            v8: PathBuf::from("/opt/1cv8/1cv8"),
+            infobase_args: vec!["/F".to_owned(), "/tmp/ib".to_owned()],
+            port: Some(1543),
+            host_key: Some(PathBuf::from("/work/host_key")),
+            host_key_dir: PathBuf::from("/work/agent/host-keys"),
+            user: String::new(),
+            password: String::new(),
+            transcript_log: None,
+            base_dir: PathBuf::from("/work/agent/base"),
+            workdir: PathBuf::from("/work/agent/workdir"),
+            process_log: PathBuf::from("/work/logs/agent"),
+        };
+        let request = launch.request(1543, Path::new("/work/host_key"));
+        assert_eq!(
+            request.workdir.as_deref(),
+            Some(Path::new("/work/agent/workdir"))
         );
     }
 
@@ -1693,12 +3193,17 @@ mod tests {
         let launch = AgentLaunch {
             v8: PathBuf::from("/opt/1cv8/1cv8"),
             infobase_args: connection.infobase_args(),
-            port: 1543,
-            host_key: None,
+            port: Some(1543),
+            host_key: Some(PathBuf::from("/work/host_key")),
+            host_key_dir: PathBuf::from("/work/agent/host-keys"),
+            user: String::new(),
+            password: String::new(),
+            transcript_log: None,
             base_dir: PathBuf::from("/work/agent"),
+            workdir: PathBuf::from("/work/agent/workdir"),
             process_log: PathBuf::from("/work/logs/agent"),
         };
-        let args = launch.args();
+        let args = launch.args(1543, Path::new("/work/host_key"));
         assert_eq!(&args[..3], ["DESIGNER", "/S", "srv:1541\\demo"], "{args:?}");
         assert!(
             !args.iter().any(|arg| arg == "/IBConnectionString"),

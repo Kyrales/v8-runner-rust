@@ -12,7 +12,11 @@ use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::EnvFilter;
 
+use crate::domain::progress::{AgentProgressKind, ProgressPhase};
+use crate::output::text::{AGENT_LINE_INDENT, AGENT_LINE_MARK};
+
 const ACTION_LOG_FILE_ENV: &str = "V8TR_ACTION_LOG_FILE";
+const LIVE_PROGRESS_TARGET: &str = "v8_runner::live_progress";
 const LIVE_PROGRESS_FILTER_DIRECTIVE: &str = "v8_runner::live_progress=info";
 
 #[derive(Debug, Error)]
@@ -80,12 +84,13 @@ fn init_action_logging_impl(
         file: if defer_file_open {
             None
         } else {
-            open_log_file(log_path.as_deref())?
+            open_log_file(log_path.as_deref(), work_path)?
         },
         deferred_file: if defer_file_open {
             log_path.as_ref().map(|path| {
                 Arc::new(DeferredActionLog {
                     path: path.clone(),
+                    work_path: work_path.to_path_buf(),
                     file: Mutex::new(None),
                 })
             })
@@ -107,12 +112,18 @@ fn init_action_logging_impl(
             .try_init()
             .map_err(|error| LoggingInitError::Install(error.to_string()))?;
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(writer)
-            .with_timer(UtcTimer)
-            .with_ansi(false)
-            .with_target(false)
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(writer)
+                    .with_timer(UtcTimer)
+                    .with_ansi(false)
+                    .with_target(false),
+            )
+            .with(ProgressEventsLayer)
             .try_init()
             .map_err(|error| LoggingInitError::Install(error.to_string()))?;
     }
@@ -129,6 +140,39 @@ fn env_filter_with_live_progress(level: &str) -> EnvFilter {
     };
     EnvFilter::try_new(filter)
         .unwrap_or_else(|_| EnvFilter::new(format!("info,{LIVE_PROGRESS_FILTER_DIRECTIVE}")))
+}
+
+/// Ход команды при ответе JSON: события живого прогресса журнала уходят в поток `--events -`
+/// (`CTR.WIRE.PROGRESS-EVENTS`). Без открытого потока слой ничего не делает.
+struct ProgressEventsLayer;
+
+impl<S: Subscriber> tracing_subscriber::Layer<S> for ProgressEventsLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != LIVE_PROGRESS_TARGET || !crate::output::events::is_open() {
+            return;
+        }
+        let mut fields = EventFieldVisitor::default();
+        event.record(&mut fields);
+        let phase = fields
+            .progress_phase
+            .as_deref()
+            .and_then(ProgressPhase::parse);
+        if let (Some(kind), Some(text)) = (
+            fields
+                .agent_type
+                .as_deref()
+                .and_then(AgentProgressKind::parse),
+            fields.agent_text.as_deref(),
+        ) {
+            crate::output::events::agent(kind, text, phase.zip(fields.agent_percent));
+        } else if let (Some("running"), Some(phase)) = (fields.timeline_status.as_deref(), phase) {
+            crate::output::events::step(
+                phase,
+                fields.progress_set.as_deref(),
+                fields.progress_attempt_group,
+            );
+        }
+    }
 }
 
 fn resolve_action_log_path(
@@ -155,17 +199,30 @@ fn resolve_action_log_path(
     None
 }
 
-fn open_log_file(path: Option<&Path>) -> Result<Option<Arc<Mutex<File>>>, LoggingInitError> {
+/// Заводит каталог журнала. Журнал под `workPath` — первый писатель в него: `workPath`
+/// появляется со своим `.gitignore` (`INV.USE-CASES.THE-WORK-PATH-IGNORES-ITSELF`).
+fn prepare_log_parent(path: &Path, work_path: &Path) -> io::Result<()> {
+    if path.starts_with(work_path) {
+        crate::support::local_dir::prepare_work_dir(work_path)?;
+    }
+    match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent),
+        None => Ok(()),
+    }
+}
+
+fn open_log_file(
+    path: Option<&Path>,
+    work_path: &Path,
+) -> Result<Option<Arc<Mutex<File>>>, LoggingInitError> {
     let Some(path) = path else {
         return Ok(None);
     };
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| LoggingInitError::OpenFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
+    prepare_log_parent(path, work_path).map_err(|source| LoggingInitError::OpenFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     let file = OpenOptions::new()
         .create(true)
@@ -194,6 +251,7 @@ struct ActionLogWriter {
 
 struct DeferredActionLog {
     path: PathBuf,
+    work_path: PathBuf,
     file: Mutex<Option<File>>,
 }
 
@@ -220,6 +278,12 @@ struct EventFieldVisitor {
     timeline_label: Option<String>,
     timeline_status: Option<String>,
     timeline_detail: Option<String>,
+    progress_phase: Option<String>,
+    progress_set: Option<String>,
+    progress_attempt_group: Option<u64>,
+    agent_type: Option<String>,
+    agent_text: Option<String>,
+    agent_percent: Option<f64>,
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ActionLogMakeWriter {
@@ -257,6 +321,12 @@ where
         let meta = event.metadata();
         let mut visitor = EventFieldVisitor::default();
         event.record(&mut visitor);
+
+        if let (Some(kind), Some(text)) =
+            (visitor.agent_type.as_deref(), visitor.agent_text.as_deref())
+        {
+            return write_agent_lines(&mut writer, kind, text);
+        }
 
         if let Some(label) = visitor.timeline_label.as_deref() {
             return self.format_timeline_event(
@@ -339,6 +409,22 @@ impl CliEventFormatter {
 
         Ok(())
     }
+}
+
+/// Строки хода агента под узлом этапа: вид `agent` грамматики `CTR.CLI.TEXT-OUTPUT`. Отступ
+/// глубже подробности, чтобы ход читался внутри этапа, который его вызвал.
+fn write_agent_lines(writer: &mut Writer<'_>, kind: &str, text: &str) -> std::fmt::Result {
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        write_timeline_pipe(writer)?;
+        write!(writer, "{AGENT_LINE_INDENT}")?;
+        if writer.has_ansi_escapes() {
+            write!(writer, "\x1b[90m{AGENT_LINE_MARK} {kind}:\x1b[0m")?;
+        } else {
+            write!(writer, "{AGENT_LINE_MARK} {kind}:")?;
+        }
+        writeln!(writer, " {line}")?;
+    }
+    Ok(())
 }
 
 fn running_started_at_detail() -> String {
@@ -431,6 +517,22 @@ fn bracketed_prefix(value: &str) -> Option<(&str, &str)> {
 }
 
 impl tracing::field::Visit for EventFieldVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "progress_attempt_group" {
+            self.progress_attempt_group = Some(value);
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        if field.name() == "agent_percent" {
+            self.agent_percent = Some(value);
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
             self.message = Some(value.to_owned());
@@ -454,6 +556,10 @@ impl EventFieldVisitor {
             "timeline_label" => self.timeline_label = Some(value),
             "timeline_status" => self.timeline_status = Some(value),
             "timeline_detail" => self.timeline_detail = Some(value),
+            "progress_phase" => self.progress_phase = Some(value),
+            "progress_set" => self.progress_set = Some(value),
+            "agent_type" => self.agent_type = Some(value),
+            "agent_text" => self.agent_text = Some(value),
             _ => return false,
         }
         true
@@ -598,9 +704,7 @@ impl DeferredActionLog {
             .lock()
             .map_err(|_| io::Error::other("deferred action log mutex poisoned"))?;
         if file.is_none() {
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+            prepare_log_parent(&self.path, &self.work_path)?;
             *file = Some(
                 OpenOptions::new()
                     .create(true)

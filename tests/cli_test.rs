@@ -122,6 +122,8 @@ fn write_native_edt_project(
     .expect("module marker");
 }
 
+/// Поддельная Vanessa Automation. Каталог JUnit-отчёта она, как нынешняя Vanessa, берёт
+/// из вложенного `ОтчетJUnit.КаталогВыгрузкиJUnit`, а без него — из верхнего поля.
 fn write_va_test_script(
     path: &Path,
     calls_log: &Path,
@@ -130,7 +132,7 @@ fn write_va_test_script(
     exit_code: i32,
 ) {
     let body = format!(
-        "printf '%s\\n' \"$*\" >> '{}'\npayload=\"\"\nout=\"\"\nexecute=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/C\" ]; then payload=\"$arg\"; fi\n  case \"$arg\" in /C*) payload=\"${{arg#/C}}\" ;; esac\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  if [ \"$prev\" = \"/Execute\" ]; then execute=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncfg=$(printf '%s' \"$payload\" | sed 's/^\"//; s/\"$//; s/^StartFeaturePlayer;VAParams=//')\ncp \"$cfg\" '{}'\nreport_dir=$(python3 - <<'PY' \"$cfg\"\nimport json, sys\nwith open(sys.argv[1], 'r', encoding='utf-8') as fh:\n    data = json.load(fh)\nprint(data['КаталогВыгрузкиJUnit'])\nPY\n)\ntext_log=$(python3 - <<'PY' \"$cfg\"\nimport json, sys\nwith open(sys.argv[1], 'r', encoding='utf-8') as fh:\n    data = json.load(fh)\nprint(data['ИмяФайлаЛогВыполненияСценариев'])\nPY\n)\nmkdir -p \"$report_dir\" \"$(dirname \"$out\")\" \"$(dirname \"$text_log\")\"\ncat <<'XML' > \"$report_dir/result.xml\"\n{}\nXML\nprintf 'va execute=%s\\n' \"$execute\" > \"$out\"\nprintf 'INFO ok\\nОшибка VA из текстового лога\\n' > \"$text_log\"\nexit {}",
+        "printf '%s\\n' \"$*\" >> '{}'\npayload=\"\"\nout=\"\"\nexecute=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/C\" ]; then payload=\"$arg\"; fi\n  case \"$arg\" in /C*) payload=\"${{arg#/C}}\" ;; esac\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  if [ \"$prev\" = \"/Execute\" ]; then execute=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncfg=$(printf '%s' \"$payload\" | sed 's/^\"//; s/\"$//; s/^StartFeaturePlayer;VAParams=//')\ncp \"$cfg\" '{}'\nreport_dir=$(python3 - <<'PY' \"$cfg\"\nimport json, sys\nwith open(sys.argv[1], 'r', encoding='utf-8') as fh:\n    data = json.load(fh)\nnested = data.get('ОтчетJUnit')\nif isinstance(nested, dict) and nested.get('КаталогВыгрузкиJUnit'):\n    print(nested['КаталогВыгрузкиJUnit'])\nelse:\n    print(data['КаталогВыгрузкиJUnit'])\nPY\n)\ntext_log=$(python3 - <<'PY' \"$cfg\"\nimport json, sys\nwith open(sys.argv[1], 'r', encoding='utf-8') as fh:\n    data = json.load(fh)\nprint(data['ИмяФайлаЛогВыполненияСценариев'])\nPY\n)\nmkdir -p \"$report_dir\" \"$(dirname \"$out\")\" \"$(dirname \"$text_log\")\"\ncat <<'XML' > \"$report_dir/result.xml\"\n{}\nXML\nprintf 'va execute=%s\\n' \"$execute\" > \"$out\"\nprintf 'INFO ok\\nОшибка VA из текстового лога\\n' > \"$text_log\"\nexit {}",
         calls_log.display(),
         captured_params.display(),
         report_xml,
@@ -159,14 +161,29 @@ fn write_config(
         )
     };
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ntests:\n  execution_timeout_seconds: {}\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  platform:\n    path: '{}'\n{}",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}tests:\n  execution_timeout_seconds: {}\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  platform:\n    path: '{}'\n{}",
         work_path.display(),
         timeout_seconds,
         install_dir.display(),
         additional_launch_keys_block,
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(path, config).expect("config");
-    write_local_origin(path, "File=/tmp/ib", Some("secret"));
+    write_local_origin(path, "File=ib", Some("secret"));
+}
+
+/// Память о базе `origin` проекта, как после её создания раннером: сборка перед тестами идёт
+/// не с первого знакомства.
+fn remember_origin(project: &Path) {
+    support::memory::remember_base(
+        project,
+        "origin",
+        support::memory::Base::File(&project.join("ib")),
+        &[support::memory::Set::configuration(
+            "main",
+            &project.join("main"),
+        )],
+    );
 }
 
 /// Адрес базы живёт в местном слое рядом с проектным файлом.
@@ -222,8 +239,7 @@ fn configure_server_infobase(config_path: &Path) {
 fn replace_origin_connection(config_path: &Path, connection: &str) {
     let local_path = config_path.with_file_name("v8project.local.yaml");
     let local = fs::read_to_string(&local_path).expect("local config");
-    fs::write(&local_path, local.replace("File=/tmp/ib", connection))
-        .expect("updated local config");
+    fs::write(&local_path, local.replace("File=ib", connection)).expect("updated local config");
 }
 
 fn setup_project_with_additional_launch_keys(
@@ -275,6 +291,7 @@ fn setup_project_with_additional_launch_keys(
         timeout_seconds,
         additional_launch_keys,
     );
+    remember_origin(&base_path);
 
     (dir, config_path, build_calls, test_calls, captured_config)
 }
@@ -338,16 +355,18 @@ fn setup_va_project_with_work_name(
         )
     };
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ntests:\n  execution_timeout_seconds: 5\n  va:\n    params_path: '{}'\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: '{}'\n        features_to_run:\n          - login\n        filter_tags:\n          - '@smoke'\n        ignore_tags:\n          - '@draft'\n        scenario_filter:\n          - Проверка логина\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  va:\n    epf_path: '{}'\n  platform:\n    path: '{}'\n{}",
+        "workPath: '{}'\nformat: DESIGNER\n{designer_leads}tests:\n  execution_timeout_seconds: 5\n  va:\n    params_path: '{}'\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: '{}'\n        features_to_run:\n          - login\n        filter_tags:\n          - '@smoke'\n        ignore_tags:\n          - '@draft'\n        scenario_filter:\n          - Проверка логина\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  va:\n    epf_path: '{}'\n  platform:\n    path: '{}'\n{}",
         work_path.display(),
         va_params.display(),
         features_dir.display(),
         va_epf.display(),
         install_dir.display(),
         additional_launch_keys_block,
-    );
+ designer_leads = support::DESIGNER_LEADS,
+);
     fs::write(&config_path, config).expect("config");
-    write_local_origin(&config_path, "File=/tmp/ib", Some("secret"));
+    write_local_origin(&config_path, "File=ib", Some("secret"));
+    remember_origin(&base_path);
 
     (dir, config_path, build_calls, test_calls, captured_params)
 }
@@ -453,6 +472,53 @@ fn test_all_full_json_runs_build_first_and_returns_report() {
     assert_eq!(payload["data"]["retained_paths"], Value::Null);
 }
 
+/// `test` на базе без памяти о ней отказывает так же, как `push`: род `untracked_base`, те же
+/// выходы, платформа не запускается, а шаг сборки называет отказ, а не «build failed».
+#[test]
+fn a_test_on_a_base_without_memory_is_refused_like_a_push() {
+    let (dir, config_path, build_calls, test_calls, _captured_config) = setup_project(
+        "work",
+        JUNIT_SMOKE_REPORT_FIXTURE,
+        "12:00:00.000 [INF] ok",
+        0,
+        false,
+        5,
+        None,
+    );
+    fs::remove_dir_all(dir.path().join("project").join(".local").join("infobases"))
+        .expect("forget the base");
+
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "test",
+            "yaxunit",
+            "all",
+        ])
+        .output()
+        .expect("run");
+
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(output.status.code(), Some(3), "{payload}");
+    assert_eq!(payload["error"]["code"], "untracked_base", "{payload}");
+    assert_eq!(payload["error"]["next"]["command"], "pull", "{payload}");
+    let message = payload["error"]["message"].as_str().expect("message");
+    assert!(message.contains("push --force`"), "{message}");
+    let build_step = payload["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["name"] == "build")
+        .expect("build step");
+    let step = build_step["message"].as_str().expect("step message");
+    assert!(step.contains("no memory of"), "{payload}");
+    assert!(!step.contains("build failed"), "{payload}");
+    assert!(!build_calls.exists(), "the platform does not start");
+    assert!(!test_calls.exists(), "no test runs");
+}
+
 #[test]
 fn test_yaxunit_no_build_skips_build_for_prepared_file_infobase() {
     let (dir, config_path, build_calls, test_calls, _captured_config) = setup_project(
@@ -478,7 +544,7 @@ fn test_yaxunit_no_build_skips_build_for_prepared_file_infobase() {
             &config_path.display().to_string(),
             "--json-message",
             "test",
-            "--no-build",
+            "--no-push",
             "yaxunit",
             "all",
         ])
@@ -534,7 +600,7 @@ fn test_no_build_does_not_require_edt_source_tree() {
             &config_path.display().to_string(),
             "--json-message",
             "test",
-            "--no-build",
+            "--no-push",
             "yaxunit",
             "all",
         ])
@@ -564,7 +630,7 @@ fn test_yaxunit_no_build_runs_for_server_infobase() {
             &config_path.display().to_string(),
             "--json-message",
             "test",
-            "--no-build",
+            "--no-push",
             "yaxunit",
             "all",
         ])
@@ -574,6 +640,97 @@ fn test_yaxunit_no_build_runs_for_server_infobase() {
     assert!(output.status.success());
     assert!(!build_calls.exists());
     assert!(test_calls.exists());
+}
+
+/// Автономная цель в местном слое: `body` — поля базы `origin` с отступом в четыре пробела.
+fn write_standalone_origin(config_path: &Path, body: &str) {
+    fs::write(
+        config_path.with_file_name("v8project.local.yaml"),
+        format!("infobases:\n  origin:\n{body}"),
+    )
+    .expect("local config");
+}
+
+fn run_prepared_yaxunit(config_path: &Path) -> std::process::Output {
+    v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "test",
+            "--no-push",
+            "yaxunit",
+            "all",
+        ])
+        .output()
+        .expect("run")
+}
+
+/// Клиент тестов идёт к автономной цели по строке прямого шлюза ключом `/S` и получает
+/// реквизиты базы — по тому же правилу адреса, что `launch` без `--via`.
+#[test]
+fn a_test_client_goes_by_the_direct_gate_of_a_standalone_server() {
+    let (_dir, config_path, build_calls, test_calls, _captured_config) =
+        setup_project("work", JUNIT_SMOKE_REPORT_FIXTURE, "", 0, false, 5, None);
+    write_standalone_origin(
+        &config_path,
+        "    connection: 'Srvr=127.0.0.1:1541;Ref=demo'\n    user: Admin\n    password: s3cret\n    web:\n      url: 'http://localhost/standalone'\n    standalone: {}\n",
+    );
+
+    let output = run_prepared_yaxunit(&config_path);
+
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!build_calls.exists());
+    let calls = fs::read_to_string(test_calls).expect("test calls");
+    assert!(
+        calls.contains("/S 127.0.0.1:1541\\demo /N Admin /P s3cret"),
+        "{calls}"
+    );
+    assert!(!calls.contains("/WS"), "{calls}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("s3cret"),
+        "ответ не должен нести пароль"
+    );
+}
+
+/// Без строки прямого шлюза клиент тестов получает адрес /WS и реквизиты ИБ.
+#[test]
+fn a_test_client_without_the_direct_gate_goes_by_the_web_address() {
+    let (dir, config_path, build_calls, test_calls, _captured_config) =
+        setup_project("work", JUNIT_SMOKE_REPORT_FIXTURE, "", 0, false, 5, None);
+    let exchange = dir.path().join("exchange");
+    fs::create_dir_all(&exchange).expect("exchange");
+    write_standalone_origin(
+        &config_path,
+        &format!(
+            "    user: Admin\n    password: s3cret\n    web:\n      url: 'http://localhost/standalone'\n    standalone:\n      gate: 127.0.0.1:1543\n      exchange:\n        dir: '{}'\n",
+            exchange.display()
+        ),
+    );
+
+    let output = run_prepared_yaxunit(&config_path);
+
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!build_calls.exists());
+    let calls = fs::read_to_string(test_calls).expect("test calls");
+    assert!(calls.contains("/WS http://localhost/standalone"), "{calls}");
+    assert!(!calls.contains("/S "), "{calls}");
+    assert!(
+        calls.contains("/WS http://localhost/standalone /N Admin /P s3cret"),
+        "{calls}"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("s3cret"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cret"));
 }
 
 #[test]
@@ -592,7 +749,7 @@ fn test_no_build_rejects_missing_file_infobase_before_platform_launch() {
             &config_path.display().to_string(),
             "--json-message",
             "test",
-            "--no-build",
+            "--no-push",
             "yaxunit",
             "all",
         ])
@@ -666,8 +823,6 @@ fn test_text_output_splits_pipeline_into_timeline_stages() {
             "--config",
             &config_path.display().to_string(),
             "--no-color",
-            "--log-level",
-            "warn",
             "test",
             "yaxunit",
             "all",
@@ -688,7 +843,7 @@ fn test_text_output_splits_pipeline_into_timeline_stages() {
     assert!(!stdout.contains("parse JUnit report"));
     assert!(!stdout.contains("parse runner log"));
     assert!(!stdout.contains("secret"));
-    assert!(!stdout.contains(" INFO "), "{stdout}");
+    assert!(!stdout.contains(" INFO "));
     assert!(!stdout.contains("Test target: all"));
     assert!(!stdout.contains("Summary: total="));
     assert!(!stdout.contains("starting test run"));
@@ -977,10 +1132,6 @@ fn test_va_builds_vanessa_command_and_overlay() {
         .as_str()
         .expect("КаталогВыгрузкиJUnit")
         .contains("/junit"));
-    assert_eq!(
-        params["ОтчетJUnit"]["КаталогВыгрузкиJUnit"],
-        params["КаталогВыгрузкиJUnit"]
-    );
     assert_eq!(params["ДелатьЛогВыполненияСценариевВТекстовыйФайл"], true);
     assert_eq!(params["ВыводитьВЛогВыполнениеШагов"], true);
     assert_eq!(params["ПодробныйЛогВыполненияСценариев"], 1);
@@ -1012,12 +1163,21 @@ fn test_va_builds_vanessa_command_and_overlay() {
 }
 
 #[test]
-fn test_va_rejects_malformed_nested_junit_before_enterprise_launch() {
-    let (dir, config_path, _build_calls, test_calls, _captured_params) =
+fn test_va_directs_nested_junit_directory_into_the_run() {
+    let (dir, config_path, _build_calls, _test_calls, captured_params) =
         setup_va_project(JUNIT_SMOKE_REPORT_FIXTURE, &[]);
+    let template_junit_dir = dir.path().join("build").join("out").join("junit");
+    let template = serde_json::json!({
+        "existing": true,
+        "КаталогВыгрузкиJUnit": template_junit_dir.display().to_string(),
+        "ОтчетJUnit": {
+            "КаталогВыгрузкиJUnit": template_junit_dir.display().to_string(),
+            "ИмяФайлаОтчета": "keep-me",
+        },
+    });
     fs::write(
         dir.path().join("cfg").join("va-base.json"),
-        r#"{"ОтчетJUnit":"invalid"}"#,
+        serde_json::to_vec_pretty(&template).expect("template json"),
     )
     .expect("params template");
 
@@ -1032,9 +1192,57 @@ fn test_va_rejects_malformed_nested_junit_before_enterprise_launch() {
         .output()
         .expect("run");
 
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("ОтчетJUnit"));
-    assert!(!test_calls.exists(), "Enterprise test client was launched");
+    assert!(
+        output.status.success(),
+        "status={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let params: Value =
+        serde_json::from_slice(&fs::read(captured_params).expect("params")).expect("params json");
+    let top_level = params["КаталогВыгрузкиJUnit"]
+        .as_str()
+        .expect("КаталогВыгрузкиJUnit");
+    assert!(top_level.ends_with("/junit"), "{top_level}");
+    assert_ne!(top_level, template_junit_dir.display().to_string());
+    assert_eq!(params["ОтчетJUnit"]["КаталогВыгрузкиJUnit"], top_level);
+    assert_eq!(params["ОтчетJUnit"]["ИмяФайлаОтчета"], "keep-me");
+    assert!(
+        !template_junit_dir.exists(),
+        "the report must not land in the template directory"
+    );
+
+    // Раннер ищет отчёт только в каталоге своего прогона: разобранный итог значит, что
+    // отчёт лёг туда, а не в каталог шаблона.
+    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["data"]["report"]["summary"]["total"], 1);
+}
+
+#[test]
+fn test_va_creates_the_nested_junit_directory_when_the_template_lacks_it() {
+    let (_dir, config_path, _build_calls, _test_calls, captured_params) =
+        setup_va_project(JUNIT_SMOKE_REPORT_FIXTURE, &[]);
+
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "test",
+            "va",
+        ])
+        .output()
+        .expect("run");
+
+    assert!(output.status.success());
+    let params: Value =
+        serde_json::from_slice(&fs::read(captured_params).expect("params")).expect("params json");
+    assert_eq!(
+        params["ОтчетJUnit"]["КаталогВыгрузкиJUnit"],
+        params["КаталогВыгрузкиJUnit"]
+    );
 }
 
 #[test]
@@ -1055,7 +1263,7 @@ fn test_va_no_build_skips_build_for_prepared_file_infobase() {
             &config_path.display().to_string(),
             "--json-message",
             "test",
-            "--no-build",
+            "--no-push",
             "va",
         ])
         .output()
@@ -1280,7 +1488,9 @@ fn test_module_build_failure_prevents_enterprise_launch() {
 }
 
 #[test]
-fn test_module_edt_extension_build_uses_full_load_before_enterprise_launch() {
+fn test_module_refuses_unforced_designer_extension_load_before_enterprise_launch() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -1349,10 +1559,15 @@ fn test_module_edt_extension_build_uses_full_load_before_enterprise_launch() {
         edt_cli_path.display(),
     );
     fs::write(&config_path, config).expect("config");
-    write_local_origin(&config_path, "File=/tmp/ib", None);
+    write_local_origin(&config_path, &format!("File={tmp}/ib"), None);
 
     let first = v8_runner_command()
-        .args(["--config", &config_path.display().to_string(), "build"])
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "build",
+            "--force",
+        ])
         .output()
         .expect("prime build");
     assert!(first.status.success());
@@ -1362,6 +1577,8 @@ fn test_module_edt_extension_build_uses_full_load_before_enterprise_launch() {
         "procedure Test()\n  // changed after snapshot\nendprocedure",
     )
     .expect("modify extension");
+
+    fs::remove_file(&build_calls).expect("clear fixture build calls");
 
     let output = v8_runner_command()
         .args([
@@ -1376,32 +1593,18 @@ fn test_module_edt_extension_build_uses_full_load_before_enterprise_launch() {
         .output()
         .expect("run");
 
-    assert!(output.status.success());
-    let build_calls_text = fs::read_to_string(&build_calls).expect("build calls");
-    let edt_calls_text = fs::read_to_string(&edt_calls).expect("edt calls");
-    let test_calls_text = fs::read_to_string(&test_calls).expect("test calls");
+    assert!(!output.status.success());
     let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
-
-    assert!(build_calls_text.contains("-Extension client_mcp"));
-    assert!(!build_calls_text.contains("-partial"));
-    let extension_source = base_path
-        .join("exts/client-mcp")
-        .canonicalize()
-        .expect("extension source");
-    assert!(
-        edt_calls_text.contains(&format!("export --project {}", extension_source.display())),
-        "{edt_calls_text}"
-    );
-    assert!(test_calls_text.contains("RunUnitTests="));
-    assert_eq!(payload["ok"], true);
-    assert_eq!(
-        payload["data"]["target"]["module"]["name"],
-        "ClientMcpSmoke"
-    );
+    assert_eq!(payload["ok"], false, "{payload}");
+    assert_eq!(payload["data"]["error_kind"], "build_failed", "{payload}");
+    assert!(!build_calls.exists(), "no source-set loaded");
+    assert!(!test_calls.exists(), "test client was not started");
 }
 
 #[test]
 fn repeated_test_skips_unchanged_source_backed_tool_extension_build() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -1448,7 +1651,16 @@ fn repeated_test_skips_unchanged_source_backed_tool_extension_build() {
         tool_source.display(),
     );
     fs::write(&config_path, config).expect("config");
-    write_local_origin(&config_path, "File=/tmp/ib", None);
+    write_local_origin(&config_path, &format!("File={tmp}/ib"), None);
+    support::memory::remember_base(
+        &base_path,
+        "origin",
+        support::memory::Base::File(&bases.path().join("ib")),
+        &[support::memory::Set::configuration(
+            "configuration",
+            &base_path.join("configuration"),
+        )],
+    );
 
     let first = v8_runner_command()
         .args([
@@ -1509,6 +1721,153 @@ fn repeated_test_skips_unchanged_source_backed_tool_extension_build() {
     assert!(fs::read_to_string(&test_calls)
         .expect("second test calls")
         .contains("RunUnitTests="));
+}
+
+#[test]
+fn scoped_yaxunit_never_launches_without_confirmed_dependency_state() {
+    let (dir, config, _build_calls, test_calls, _) =
+        setup_project("work", JUNIT_SMOKE_REPORT_FIXTURE, "", 0, false, 5, None);
+    let ib = dir.path().join("test-ib");
+    let sibling = dir.path().join("sibling");
+    configure_file_infobase(&config, &ib, FileInfobaseState::Prepared);
+    fs::create_dir_all(&sibling).expect("second IB");
+    let sibling_marker = sibling.join("1Cv8.1CD");
+    fs::write(&sibling_marker, "independent database").expect("second IB marker");
+    let local = config.with_file_name("v8project.local.yaml");
+    let mut local_yaml = fs::read_to_string(&local).expect("local origin YAML");
+    local_yaml.push_str(&format!(
+        "  sibling:\n    connection: 'File={}'\n",
+        sibling.display()
+    ));
+    fs::write(&local, local_yaml).expect("named targets");
+    let target = config.parent().expect("project");
+    for name in ["YaXUnit", "Tests", "Other"] {
+        let root = target.join(name);
+        fs::create_dir_all(&root).expect("extension directory");
+        fs::write(root.join("Configuration.xml"), format!(
+            "<MetaDataObject><Configuration><Properties><Name>{name}</Name></Properties></Configuration></MetaDataObject>"
+        )).expect("extension descriptor");
+    }
+    let text = fs::read_to_string(&config).expect("config").replace(
+        "source-set:\n",
+        "source-set:\n  - { name: Tests, type: EXTENSION, path: Tests, dependsOn: [YaXUnit] }\n  - { name: YaXUnit, type: EXTENSION, path: YaXUnit, dependsOn: [main] }\n  - { name: Other, type: EXTENSION, path: Other }\n",
+    );
+    fs::write(&config, text).expect("declare dependencies");
+    let output = v8_runner_command()
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--infobase",
+            "origin",
+            "--json-message",
+            "test",
+            "yaxunit",
+            "--source-set",
+            "Tests",
+            "all",
+        ])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("JSON receipt");
+    assert_eq!(receipt["command"], "test", "{receipt}");
+    assert_eq!(receipt["ok"], false, "{receipt}");
+    assert!(
+        matches!(
+            receipt["error"]["code"].as_str(),
+            Some("untracked_base" | "non_fast_forward")
+        ),
+        "{receipt}"
+    );
+    assert!(!test_calls.exists(), "the client was not started");
+    assert_eq!(
+        fs::read_to_string(&sibling_marker).expect("second IB"),
+        "independent database"
+    );
+}
+
+#[test]
+fn yaxunit_full_keeps_cases_and_suite_problems_on_a_red_run() {
+    let report = r#"<testsuites>
+      <testsuite name="Spec [Server]" package="Tests" classname="Spec" time="0.123">
+        <testcase name="pass" classname="Spec" time="0.050"/>
+        <testcase name="fail" classname="Spec" time="0.040">
+          <failure message="want &amp; got">assertion trace</failure>
+        </testcase>
+        <testcase name="bad" classname="Spec" time="0.030">
+          <error message="threw">exception trace</error>
+        </testcase>
+        <error message="fixture failed">suite trace /P junit-password</error>
+      </testsuite>
+    </testsuites>"#;
+    let (dir, config, _build, _client, _) = setup_project("work", report, "", 0, false, 5, None);
+    configure_file_infobase(
+        &config,
+        &dir.path().join("prepared"),
+        FileInfobaseState::Prepared,
+    );
+    let output = v8_runner_command()
+        .arg("--config")
+        .arg(config)
+        .args([
+            "--json-message",
+            "test",
+            "--full",
+            "--no-push",
+            "yaxunit",
+            "all",
+        ])
+        .output()
+        .expect("run");
+    assert!(!output.status.success());
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("JSON receipt");
+    assert_eq!(receipt["data"]["error_kind"], "test_failures", "{receipt}");
+    let report = &receipt["data"]["report"];
+    assert_eq!(report["summary"]["total"], 3);
+    assert_eq!(report["summary"]["passed"], 1);
+    assert_eq!(report["summary"]["failed"], 1);
+    assert_eq!(report["summary"]["errors"], 1);
+    let suite = &report["suites"][0];
+    assert_eq!(suite["package"], "Tests");
+    assert_eq!(suite["class_name"], "Spec");
+    assert_eq!(suite["name"], "Spec [Server]");
+    assert_eq!(suite["duration_ms"], 123);
+    assert_eq!(suite["cases"][0]["status"], "PASSED");
+    assert_eq!(suite["cases"][1]["status"], "FAILED");
+    assert_eq!(suite["cases"][1]["failure_message"], "want & got");
+    assert_eq!(suite["cases"][2]["status"], "ERROR");
+    assert_eq!(suite["problems"][0]["status"], "ERROR");
+    assert_eq!(suite["problems"][0]["message"], "fixture failed");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("junit-password"),
+        "JUnit diagnostics must mask a password"
+    );
+}
+
+#[test]
+fn yaxunit_distinguishes_an_empty_selection_from_unusable_junit() {
+    for (report, expected, has_report) in [
+        ("<testsuites/>", "no_tests_selected", true),
+        ("   ", "junit_empty", false),
+        ("<testsuites><testsuite", "junit_malformed", false),
+    ] {
+        let (dir, config, _build, _client, _) =
+            setup_project("work", report, "", 0, false, 5, None);
+        configure_file_infobase(
+            &config,
+            &dir.path().join("prepared"),
+            FileInfobaseState::Prepared,
+        );
+        let output = run_prepared_yaxunit(&config);
+        assert!(!output.status.success());
+        let receipt: Value = serde_json::from_slice(&output.stdout).expect("JSON receipt");
+        assert_eq!(receipt["data"]["error_kind"], expected, "{receipt}");
+        assert_eq!(
+            receipt["data"]["report"].is_object(),
+            has_report,
+            "{receipt}"
+        );
+    }
 }
 
 #[test]
@@ -1622,4 +1981,114 @@ fn test_timeout_retains_artifacts() {
         .as_str()
         .expect("platform log");
     assert!(!platform_log.is_empty());
+}
+
+/// #4: конфиг во вложенном каталоге, команда из корня рабочего каталога. Один относительный
+/// `tools.va.epf_path` даёт один абсолютный путь в проверке конфигурации, в `/Execute`
+/// `test va` и от `WorkspaceRoot` порождённых VAParams, по которому Vanessa разрешает
+/// относительные пути своих параметров.
+#[test]
+fn vanessa_resolves_a_relative_epf_path_from_a_nested_config_directory() {
+    let dir = temp_workspace();
+    let workspace = dir.path().join("workspace");
+    let profile_dir = workspace.join(".local").join("profiles");
+    let install_dir = dir.path().join("platform");
+    let build_calls = dir.path().join("build.calls.log");
+    let test_calls = dir.path().join("test.calls.log");
+    let captured_params = dir.path().join("captured-va-params.json");
+    let epf_relative = Path::new("build").join("tools").join("vanessa.epf");
+    let epf = profile_dir.join(&epf_relative);
+    fs::create_dir_all(epf.parent().expect("epf dir")).expect("epf dir");
+    fs::create_dir_all(profile_dir.join("main")).expect("main");
+    fs::create_dir_all(profile_dir.join("features")).expect("features");
+    fs::write(&epf, "epf").expect("epf");
+    fs::write(profile_dir.join("va.json"), "{}\n").expect("params");
+    fs::write(
+        profile_dir.join("features").join("login.feature"),
+        "Feature: Login\n",
+    )
+    .expect("feature");
+    fs::write(
+        profile_dir.join("main").join("Module.bsl"),
+        "procedure Test() endprocedure",
+    )
+    .expect("module");
+    write_build_script(&install_dir.join("bin").join("1cv8"), &build_calls, false);
+    write_va_test_script(
+        &install_dir.join("bin").join("1cv8c"),
+        &test_calls,
+        &captured_params,
+        JUNIT_SMOKE_REPORT_FIXTURE,
+        0,
+    );
+    let config_path = profile_dir.join("v8project.yaml");
+    fs::write(
+        &config_path,
+        format!(
+            "workPath: ./work\nformat: DESIGNER\n{designer_leads}tests:\n  execution_timeout_seconds: 5\n  va:\n    params_path: ./va.json\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: ./features\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: main\ntools:\n  va:\n    epf_path: ./build/tools/vanessa.epf\n  platform:\n    path: '{}'\n",
+            install_dir.display(),
+ designer_leads = support::DESIGNER_LEADS,
+),
+    )
+    .expect("config");
+    write_local_origin(&config_path, "File=./ib", None);
+    support::memory::remember_base(
+        &profile_dir,
+        "origin",
+        support::memory::Base::File(&profile_dir.join("ib")),
+        &[support::memory::Set::configuration(
+            "main",
+            &profile_dir.join("main"),
+        )],
+    );
+    let run_test_va = || {
+        v8_runner_command()
+            .args([
+                "--config",
+                ".local/profiles/v8project.yaml",
+                "--json-message",
+                "test",
+                "va",
+            ])
+            .current_dir(&workspace)
+            .output()
+            .expect("run")
+    };
+
+    let output = run_test_va();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config_dir = fs::canonicalize(&profile_dir).expect("canonical config dir");
+    let expected_epf = config_dir.join(&epf_relative);
+    let calls = fs::read_to_string(&test_calls).expect("test calls");
+    assert!(
+        calls.contains(&format!("/Execute {} ", expected_epf.display())),
+        "{calls}"
+    );
+    let params = fs::read_to_string(&captured_params).expect("params");
+    assert!(!params.contains("/./"), "{params}");
+    let params: Value = serde_json::from_str(&params).expect("params json");
+    let workspace_root = PathBuf::from(params["WorkspaceRoot"].as_str().expect("WorkspaceRoot"));
+    assert_eq!(workspace_root, config_dir);
+    assert_eq!(workspace_root.join(&epf_relative), expected_epf);
+    assert_eq!(
+        params["КаталогФич"].as_str(),
+        Some(config_dir.join("features").to_str().expect("utf-8"))
+    );
+
+    fs::remove_file(&epf).expect("remove epf");
+    let output = run_test_va();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "tools.va.epf_path does not exist: {}",
+            expected_epf.display()
+        )),
+        "{stdout}"
+    );
 }

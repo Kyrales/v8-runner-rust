@@ -4,11 +4,12 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::config::model::{
-    AppConfig, SourceFormat, SourceSetConfig, SourceSetPurpose, ToolExtensionConfig,
-    ToolExtensionInput, ToolExtensionSourceConfig, VanessaProfileConfig,
+    names_an_ipv6_host, AppConfig, InfobaseConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+    ToolExtensionConfig, ToolExtensionInput, ToolExtensionSourceConfig, VanessaProfileConfig,
 };
+use crate::domain::capability::{Operation, TargetKind};
 use crate::platform::connection::V8Connection;
-use crate::platform::locator::PlatformVersionRequirement;
+use crate::platform::locator::PlatformVersionSetting;
 use crate::support::authority::{host_and_port_of_authority, host_of_authority};
 use crate::support::edt_project::{self, EdtProjectKind};
 use crate::support::path::is_safe_path_segment;
@@ -28,6 +29,21 @@ pub enum ConfigValidationError {
     #[error("source-set must contain at least one supported entry")]
     NoSupportedSourceSet,
 
+    #[error("--snapshot-only requires a named infobase; an ad hoc connection is unsupported")]
+    SnapshotPullAdHoc,
+
+    #[error("--snapshot-only requires a named file or cluster infobase; '{name}' has target kind '{kind}'")]
+    SnapshotPullTarget { name: String, kind: &'static str },
+
+    #[error("--snapshot-only requires one unambiguous {kind} address without extra native switches for '{name}'; for a file target, set user and password as infobase fields")]
+    SnapshotPullAddress { name: String, kind: &'static str },
+
+    #[error("a merge baseline requires a named file infobase; '{name}' has target kind '{kind}'")]
+    MergeBaselineTarget { name: String, kind: &'static str },
+
+    #[error("--snapshot-only requires DESIGNER format")]
+    SnapshotPullFormat,
+
     #[error("EXTENSION source-set requires at least one CONFIGURATION source-set")]
     ExtensionRequiresConfiguration,
 
@@ -39,6 +55,9 @@ pub enum ConfigValidationError {
 
     #[error("source-set name must be unique, duplicate: {0}")]
     DuplicateSourceSetName(String),
+
+    #[error("{0}")]
+    InvalidSourceSetDependencies(String),
 
     #[error("source-set name contains unsafe path or filename characters: {0}")]
     InvalidSourceSetName(String),
@@ -64,6 +83,11 @@ pub enum ConfigValidationError {
     StandaloneConnectionIsNotADirectGate,
 
     #[error(
+        "infobase.connection contains the control character U+{code:04X}: a connection string is one line of printable characters"
+    )]
+    ConnectionHasControlCharacter { code: u32 },
+
+    #[error(
         "infobase.connection is neither a file address `File=…` nor a server address `Srvr=<host[:port]>;Ref=<name>` (or `/S server\\ref`): the target kind is declared, not guessed"
     )]
     ConnectionShapeUnsupported,
@@ -71,14 +95,57 @@ pub enum ConfigValidationError {
     #[error("infobase.dbms is not allowed for a standalone server: the server opens its database itself")]
     DbmsNotAllowedForStandalone,
 
+    #[error("infobase.dbms.{field} is not allowed next to infobase.dbms.managed: the runner chooses it itself")]
+    ManagedDbmsWithAccessField { field: &'static str },
+
+    #[error("infobase.dbms.managed stands only next to infobase.cluster.managed or infobase.standalone.managed: the runner cannot answer for the order of a server it did not start")]
+    ManagedDbmsNeedsManagedServer,
+
+    #[error("infobase.connection is not declared next to infobase.cluster.managed: the runner knows the address of its own cluster")]
+    ManagedClusterWithConnection,
+
+    #[error("infobase.standalone.managed names one storage: either db-path or the section infobase.dbms")]
+    ManagedStandaloneStorage,
+
+    #[error("the {what} of this infobase is not running: run `{start}`")]
+    ManagedServerNotRunning {
+        what: &'static str,
+        start: &'static str,
+    },
+
+    #[error("the PostgreSQL of this infobase is not running under its cluster: run `dbms start`")]
+    ManagedDbmsNotRunning,
+
+    #[error(
+        "the infobase is not created in the cluster of this infobase yet: run `infobase create`"
+    )]
+    ManagedBaseNotCreated,
+
+    #[error("infobase.cluster.managed is not declared for this infobase: the cluster commands start only a cluster the runner owns")]
+    ClusterNotManaged,
+
+    #[error("the standalone server of this infobase is running: an infobase is not created under its server; run `standalone stop` first")]
+    ManagedServerIsRunning,
+
+    #[error("infobase.standalone.managed is not declared for this infobase: the standalone commands start only a server the runner owns")]
+    StandaloneNotManaged,
+
+    #[error("infobase.dbms.managed is not declared for this infobase: the dbms commands start only a PostgreSQL the runner owns")]
+    DbmsNotManaged,
+
     #[error("infobase.standalone.gate: {0}")]
     StandaloneGateInvalid(String),
+
+    #[error(
+        "infobase.standalone names a standalone server with no way to it: declare infobase.connection as its direct gate `Srvr=<host>:<port>;Ref=<name>` for the Designer, infobase.standalone.gate for the agent, or both"
+    )]
+    StandaloneDeclaresNoWay,
 
     #[error("{key} must be an SSH key fingerprint like `SHA256:<base64>`: {value}")]
     InvalidHostFingerprint { key: &'static str, value: String },
 
     #[error(
-        "files travel between the runner and a standalone server only through a declared channel: set infobase.standalone.exchange to `sftp` (through the gate) or to `{{ dir: … }}` — the gate user's directory (`<users-data>/<user>` of ibsrv) as the runner sees it"
+        "files travel between the runner and a standalone server through its SSH gate only by a declared channel: set infobase.standalone.exchange to `sftp` (through the gate) or to `{{ dir: … }}` — the gate user's directory (`<users-data>/<user>` of ibsrv) as the runner sees it; or declare infobase.connection as the direct gate, and the Designer keeps the files on the runner's side"
     )]
     StandaloneExchangeMissing,
 
@@ -88,7 +155,33 @@ pub enum ConfigValidationError {
     WorkPathOverlapsTargetSideDir { work_path: String, dir: String },
 
     #[error(
-        "tools.designer_agent.{keys} do not apply to a standalone server: it is reached through infobase.standalone.gate and is never started by the runner"
+        "localPath '{local_path}' holds the project directory '{project}': the personal state of the checkout lies beside its sources, not around them"
+    )]
+    LocalPathHoldsTheProject { local_path: String, project: String },
+
+    #[error(
+        "localPath '{local_path}' holds the root of source-set '{source_set}': the personal state of the checkout is never a source"
+    )]
+    LocalPathHoldsASourceSet {
+        local_path: String,
+        source_set: String,
+    },
+
+    #[error(
+        "localPath '{local_path}' overlaps workPath '{work_path}': workPath is rebuilt and may be deleted, the personal state of the checkout must outlive it"
+    )]
+    LocalPathOverlapsWorkPath {
+        local_path: String,
+        work_path: String,
+    },
+
+    #[error(
+        "localPath stays on the runner's side: '{local_path}' overlaps the target-side directory infobase.standalone.exchange.dir '{dir}'"
+    )]
+    LocalPathOverlapsTargetSideDir { local_path: String, dir: String },
+
+    #[error(
+        "tools.designer_agent.{keys} do not apply to a standalone server: it is reached through its gates and is never started by the runner"
     )]
     DesignerAgentDoesNotApplyToStandalone { keys: String },
 
@@ -123,14 +216,30 @@ pub enum ConfigValidationError {
     ClusterNotAllowedForStandalone,
 
     #[error(
-        "{key} must be a host with an optional port 1–65535 — `host`, `host:port` or `[v6]:port`: '{value}'"
+        "{key} must be a host with an optional port 1–65535 — `host` or `host:port`, the host a name or IPv4: '{value}'"
     )]
     ClusterAddressInvalid { key: &'static str, value: String },
+
+    #[error(
+        "{key} '{value}' is an IPv6 address: rac and ras accept only a name or IPv4 — `host` or `host:port`"
+    )]
+    ClusterAddressIsIpv6 { key: &'static str, value: String },
 
     #[error(
         "infobase.connection 'ws=…' is a web-client address, not an administrative channel: put it into infobase.web.url and declare the target with File=… or Srvr=…;Ref=…"
     )]
     WebConnectionIsNotAnAdministrativeChannel,
+
+    #[error("infobase.web.managed requires a local file infobase or infobase.cluster.managed")]
+    ManagedWebNeedsFileOrCluster,
+
+    #[error(
+        "infobase.web.managed computes server, dir, conf and url and does not support os-auth"
+    )]
+    ManagedWebConflictingOptions,
+
+    #[error("infobase.web.wsdir must be a single ASCII segment of letters, digits, underscores, or hyphens")]
+    ManagedWebAliasInvalid,
 
     #[error("infobase.web.{field} is required to publish on {server}")]
     WebPublicationFieldMissing {
@@ -150,21 +259,39 @@ pub enum ConfigValidationError {
     BuilderKeyRemoved,
 
     #[error(
-        "providers.{operation} is not allowed: on a {target} infobase this operation has exactly one executor and nothing to choose from"
+        "providers.{operation} is not allowed: this operation has exactly one executor{scope} and nothing to choose from"
     )]
     ProviderKeyWithoutChoice {
         operation: &'static str,
-        target: &'static str,
+        scope: ProviderScope,
     },
 
     #[error(
-        "providers.{operation}: '{provider}' does not implement this operation on a {target} infobase; implemented: {implemented}"
+        "providers.{operation}: '{provider}' does not implement this operation{scope}; implemented: {implemented}"
     )]
     ProviderDoesNotImplement {
         operation: &'static str,
         provider: &'static str,
-        target: &'static str,
+        scope: ProviderScope,
         implemented: String,
+    },
+
+    #[error("providers.{operation}: {}, or remove the key", .way.undeclared(*.provider))]
+    ProviderWithoutAWay {
+        operation: &'static str,
+        provider: crate::domain::capability::Provider,
+        way: crate::config::model::StandaloneWay,
+    },
+
+    #[error(
+        "providers.{operation}: '{provider}' is no longer accepted: {reason}; remove the key to use the default chain ({implemented}), or run `{way_out}`"
+    )]
+    ProviderRemoved {
+        operation: &'static str,
+        provider: &'static str,
+        reason: &'static str,
+        implemented: String,
+        way_out: &'static str,
     },
 
     #[error(
@@ -182,6 +309,11 @@ pub enum ConfigValidationError {
 
     #[error("tools.designer_agent.startup_timeout_ms must be greater than 0")]
     InvalidDesignerAgentStartupTimeoutMs,
+
+    #[error(
+        "tools.designer_agent.live-max must be at least 1; to keep no live agent set live: false"
+    )]
+    InvalidDesignerAgentLiveMax,
 
     #[error("format EDT requires at least one source-set with a valid EDT project path")]
     EdtNoProjects,
@@ -201,11 +333,15 @@ pub enum ConfigValidationError {
         generated_path: String,
     },
 
-    #[error("platform version must use format major.minor, major.minor.patch or major.minor.patch.build: {0}")]
-    InvalidPlatformVersion(String),
+    #[error(
+        "tools.platform.version: sources chooses the platform release by the sources format of the main Configuration set, {0}: set tools.platform.version to a mask"
+    )]
+    PlatformVersionSourcesNotApplicable(SourcesNotApplicable),
 
-    #[error("push.partialLoadThreshold must be greater than or equal to 1")]
-    InvalidPartialLoadThreshold,
+    #[error(
+        "{section}.partialLoadThreshold is not supported: there is no partial-load threshold any more — delete the line; a full load on demand is `push <SET> --full`"
+    )]
+    PartialLoadThresholdKeyRemoved { section: &'static str },
 
     #[error("mcp.execution.admission_timeout_ms must be between 1 and 86400000 milliseconds")]
     InvalidMcpAdmissionTimeout,
@@ -302,6 +438,14 @@ pub enum ConfigValidationError {
     InfobasesBelongToTheLocalLayer,
 
     #[error(
+        "`working-copy` is declared only in v8project.local.yaml: which working copy a generated projection acts as is known to this machine, not to the project"
+    )]
+    WorkingCopyBelongsToTheLocalLayer,
+
+    #[error("declare the infobase debugger in v8project.local.yaml under infobases.<name>.debug")]
+    InfobaseDebugBelongsToTheLocalLayer,
+
+    #[error(
         "{file} declares both `infobase` and `infobases`: `infobase` is the one-cycle synonym for `infobases.origin`, keep one of them"
     )]
     InfobaseKeysMixed { file: String },
@@ -331,14 +475,16 @@ pub enum ConfigValidationError {
     InfobaseNotDeclared { name: String, declared: String },
 
     #[error(
-        "no infobase is selected: `origin` is not declared in v8project.local.yaml (declared: {declared}); pass --infobase <name|connection string> or declare infobases.origin.connection there (a new project starts with `init`)"
+        "no infobase is selected: `origin` is not declared in v8project.local.yaml (declared: {declared}); pass --infobase <name|connection string> or declare infobases.origin.connection there (a new project starts with `init`). Ways out for a working copy without an infobase of its own: {ways}",
+        ways = crate::domain::next_step::ways_to_an_own_infobase("<infobase>")
     )]
     OriginNotDeclared { declared: String },
 
+    /// `found` называет ключ, но не значение: значение и есть секрет.
     #[error(
-        "--infobase connection string must not carry credentials (`Usr=`/`Pwd=` or `/N`/`/P`): declare the base under infobases.<name> with user and password"
+        "--infobase connection string must not carry credentials or any other key the output masks, and it carries {found}: an ad hoc base carries none — declare it in the local layer under infobases.<name> of v8project.local.yaml, where user and password belong, and pass its name"
     )]
-    AdHocConnectionCarriesCredentials,
+    AdHocConnectionCarriesCredentials { found: String },
 
     #[error("infobases.{name}: {source}")]
     InfobaseSectionInvalid {
@@ -346,6 +492,210 @@ pub enum ConfigValidationError {
         #[source]
         source: Box<ConfigValidationError>,
     },
+}
+
+/// Где исполнитель не реализует операцию или где у неё один исполнитель: на базе этого вида
+/// или, у операции, которой база проекта не нужна (`make`, `convert`), вообще.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderScope {
+    Target(&'static str),
+    AnyTarget,
+}
+
+impl std::fmt::Display for ProviderScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Target(target) => write!(f, " on a {target} infobase"),
+            Self::AnyTarget => Ok(()),
+        }
+    }
+}
+
+impl ConfigValidationError {
+    /// Шаг выхода из отказа: у снятого исполнителя — команда, которая делает то, ради чего
+    /// его назначали.
+    pub fn next(&self) -> Option<crate::domain::next_step::NextStep> {
+        match self {
+            Self::ProviderRemoved { way_out, .. } => {
+                Some(crate::domain::next_step::NextStep::command(*way_out))
+            }
+            Self::ManagedServerNotRunning { start, .. } => {
+                Some(crate::domain::next_step::NextStep::command(*start))
+            }
+            Self::ManagedDbmsNotRunning => {
+                Some(crate::domain::next_step::NextStep::command("dbms start"))
+            }
+            Self::ManagedBaseNotCreated => Some(crate::domain::next_step::NextStep::command(
+                "infobase create",
+            )),
+            Self::ManagedServerIsRunning => Some(crate::domain::next_step::NextStep::command(
+                "standalone stop",
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Сервер, который поднимает раннер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedServer {
+    Cluster,
+    Standalone,
+}
+
+impl ManagedServer {
+    /// Объявленный у базы сервер раннера, если он есть.
+    fn of(infobase: &crate::config::model::InfobaseConfig) -> Option<Self> {
+        if infobase
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| cluster.managed.is_some())
+        {
+            Some(Self::Cluster)
+        } else if infobase
+            .standalone
+            .as_ref()
+            .is_some_and(|standalone| standalone.managed.is_some())
+        {
+            Some(Self::Standalone)
+        } else {
+            None
+        }
+    }
+
+    /// Отказ рабочей команды, чей сервер раннера не поднят: называет команду, которая его поднимает.
+    pub fn not_running(self) -> ConfigValidationError {
+        match self {
+            Self::Cluster => ConfigValidationError::ManagedServerNotRunning {
+                what: "cluster",
+                start: "cluster start",
+            },
+            Self::Standalone => ConfigValidationError::ManagedServerNotRunning {
+                what: "standalone server",
+                start: "standalone start",
+            },
+        }
+    }
+}
+
+/// Объявления управляемого стенда, общие для всех команд. Проверка реквизитов идёт раньше проверки
+/// соседа: отказ называет ключ, который надо убрать.
+fn validate_managed_declarations(
+    infobase: &crate::config::model::InfobaseConfig,
+) -> Result<(), ConfigValidationError> {
+    if let Some(dbms) = infobase.dbms.as_ref().filter(|dbms| dbms.managed.is_some()) {
+        let declared = [
+            ("kind", dbms.kind.is_some()),
+            ("server", dbms.server.is_some()),
+            ("user", dbms.user.is_some()),
+            ("password", dbms.password.is_some()),
+        ];
+        if let Some((field, _)) = declared.into_iter().find(|(_, present)| *present) {
+            return Err(ConfigValidationError::ManagedDbmsWithAccessField { field });
+        }
+        if ManagedServer::of(infobase).is_none() {
+            return Err(ConfigValidationError::ManagedDbmsNeedsManagedServer);
+        }
+    }
+    let cluster_managed = infobase
+        .cluster
+        .as_ref()
+        .is_some_and(|cluster| cluster.managed.is_some());
+    if let Some(web) = infobase.web.as_ref().filter(|web| web.managed) {
+        let file = infobase.standalone.is_none()
+            && V8Connection::from_connection_string(&infobase.connection)
+                .file_path()
+                .is_some();
+        if !cluster_managed && !file {
+            return Err(ConfigValidationError::ManagedWebNeedsFileOrCluster);
+        }
+        if web.server.is_some()
+            || web.dir.is_some()
+            || web.conf.is_some()
+            || web.url.is_some()
+            || web.os_auth
+        {
+            return Err(ConfigValidationError::ManagedWebConflictingOptions);
+        }
+        if !web.wsdir.as_deref().is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
+            return Err(ConfigValidationError::ManagedWebAliasInvalid);
+        }
+    }
+    if cluster_managed && !infobase.connection_projected && !infobase.connection.trim().is_empty() {
+        return Err(ConfigValidationError::ManagedClusterWithConnection);
+    }
+    if let Some(managed) = infobase
+        .standalone
+        .as_ref()
+        .and_then(|standalone| standalone.managed.as_ref())
+    {
+        if managed.db_path.is_some() == infobase.dbms.is_some() {
+            return Err(ConfigValidationError::ManagedStandaloneStorage);
+        }
+    }
+    Ok(())
+}
+
+/// Проверка для команд `dbms`: база объявляет `dbms.managed`. Проект и наборы им не нужны.
+pub fn validate_managed_dbms(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    validate_planned_work_path(config)?;
+    validate_managed_declarations(&config.infobase)?;
+    if config
+        .infobase
+        .dbms
+        .as_ref()
+        .is_none_or(|dbms| dbms.managed.is_none())
+    {
+        return Err(ConfigValidationError::DbmsNotManaged);
+    }
+    Ok(())
+}
+
+/// Проверка для команд `cluster`: база объявляет `cluster.managed`.
+pub fn validate_managed_cluster(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    validate_planned_work_path(config)?;
+    validate_managed_declarations(&config.infobase)?;
+    validate_platform_version(config)?;
+    if ManagedServer::of(&config.infobase) != Some(ManagedServer::Cluster) {
+        return Err(ConfigValidationError::ClusterNotManaged);
+    }
+    Ok(())
+}
+
+/// Проверка для `web`: сохраняет правила кластера, файловая база объявляет свой Apache.
+pub fn validate_managed_web(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    if ManagedServer::of(&config.infobase) == Some(ManagedServer::Cluster) {
+        return validate_managed_cluster(config);
+    }
+    validate_base_path(&config.base_path)?;
+    validate_planned_work_path(config)?;
+    validate_infobase_form(&config.infobase)?;
+    validate_platform_version(config)?;
+    if !config.infobase.web.as_ref().is_some_and(|web| web.managed)
+        || config.target_kind() != crate::domain::capability::TargetKind::File
+    {
+        return Err(ConfigValidationError::ManagedWebNeedsFileOrCluster);
+    }
+    Ok(())
+}
+
+/// Проверка для команд `standalone`: база объявляет `standalone.managed`.
+pub fn validate_managed_standalone(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    validate_planned_work_path(config)?;
+    validate_managed_declarations(&config.infobase)?;
+    validate_platform_version(config)?;
+    if ManagedServer::of(&config.infobase) != Some(ManagedServer::Standalone) {
+        return Err(ConfigValidationError::StandaloneNotManaged);
+    }
+    Ok(())
 }
 
 /// Validate high-level application configuration consistency and filesystem references.
@@ -363,12 +713,77 @@ pub fn validate_read_only(config: &AppConfig) -> Result<(), ConfigValidationErro
     validate_project_checks(config)
 }
 
+/// Called after infobase selection and before provider or source-set validation.
+pub(crate) fn admit_snapshot_pull(
+    config: &AppConfig,
+    merge_baseline: bool,
+) -> Result<(), ConfigValidationError> {
+    let name = config
+        .infobase_name
+        .as_deref()
+        .ok_or(ConfigValidationError::SnapshotPullAdHoc)?;
+    let kind = config.target_kind();
+    if merge_baseline && kind != TargetKind::File {
+        return Err(ConfigValidationError::MergeBaselineTarget {
+            name: name.to_owned(),
+            kind: kind.as_str(),
+        });
+    }
+    if !matches!(kind, TargetKind::File | TargetKind::Cluster) {
+        return Err(ConfigValidationError::SnapshotPullTarget {
+            name: name.to_owned(),
+            kind: kind.as_str(),
+        });
+    }
+    if !config
+        .v8_connection()
+        .admits_snapshot_address(kind == TargetKind::File)
+    {
+        return Err(ConfigValidationError::SnapshotPullAddress {
+            name: name.to_owned(),
+            kind: kind.as_str(),
+        });
+    }
+    if config.format != SourceFormat::Designer {
+        return Err(ConfigValidationError::SnapshotPullFormat);
+    }
+    Ok(())
+}
+
 /// Та же проверка проекта для каталога, которого ещё нет на диске: его пишет сама команда.
 /// От [`validate_read_only`] отличается одним — существования каталога проекта не требует,
 /// потому что проверяемые настройки в него ещё не записаны.
 pub fn validate_planned(config: &AppConfig) -> Result<(), ConfigValidationError> {
     validate_planned_work_path(config)?;
     validate_project_checks(config)
+}
+
+/// Проект, каким он станет, когда команда допишет в него наборы `declared`, — теми же
+/// смысловыми проверками, что загруженный проект.
+///
+/// Каталога объявляемого набора может ещё не быть: его создаст выгрузка. Поэтому у этих
+/// наборов не требуются ни существование каталога, ни его раскладка; имя, путь, его
+/// совпадение с путями других наборов и с рабочими каталогами, расширение-инструмент и всё
+/// прочее проверяются как у объявленных.
+pub fn validate_with_declared_source_sets(
+    config: &AppConfig,
+    declared: &[SourceSetConfig],
+) -> Result<(), ConfigValidationError> {
+    let mut planned = config.clone();
+    planned.source_sets.extend_from_slice(declared);
+    validate_project_checks_with(&planned, Pending(declared))
+}
+
+/// Наборы, которые команда объявляет и ещё не выгрузила.
+#[derive(Clone, Copy)]
+struct Pending<'a>(&'a [SourceSetConfig]);
+
+impl Pending<'_> {
+    const NONE: Pending<'static> = Pending(&[]);
+
+    fn contains(self, source_set: &SourceSetConfig) -> bool {
+        self.0.iter().any(|pending| pending.name == source_set.name)
+    }
 }
 
 /// Рабочий каталог глазами того, кто его не создаёт.
@@ -406,12 +821,18 @@ fn validate_planned_work_path(config: &AppConfig) -> Result<(), ConfigValidation
 }
 
 fn validate_project_checks(config: &AppConfig) -> Result<(), ConfigValidationError> {
-    validate_providers(config)?;
-    validate_source_sets(config)?;
+    validate_project_checks_with(config, Pending::NONE)
+}
+
+fn validate_project_checks_with(
+    config: &AppConfig,
+    pending: Pending<'_>,
+) -> Result<(), ConfigValidationError> {
+    validate_providers(config, &Operation::ALL)?;
+    validate_source_sets(config, pending)?;
     validate_connection_contract(config)?;
     validate_web_publication(config)?;
     validate_platform_version(config)?;
-    validate_build_config(config)?;
     validate_mcp_admission_timeout(config)?;
     validate_test_config(config)?;
     validate_mcp_config(config)?;
@@ -423,35 +844,31 @@ fn validate_project_checks(config: &AppConfig) -> Result<(), ConfigValidationErr
 
 /// Validate only the configuration parts required to bootstrap downloaded tools.
 ///
-/// `tools download` may be invoked specifically to create Vanessa Automation and
-/// client MCP paths, so those tool-dependent checks must not block the command.
+/// This mode keeps the selected infobase available for choosing an extension installer.
 pub fn validate_tools_download_bootstrap(config: &AppConfig) -> Result<(), ConfigValidationError> {
     validate_base_path(&config.base_path)?;
     validate_work_path(&config.work_path)?;
-    validate_providers(config)?;
+    validate_providers(config, &Operation::ALL)?;
     validate_connection_contract(config)?;
+    validate_tools_download_settings(config)
+}
+
+/// Vanessa needs neither a running infobase nor a provider to publish its EPF.
+pub fn validate_vanessa_download(
+    config: &AppConfig,
+    selected: Option<&InfobaseConfig>,
+) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    validate_work_path(&config.work_path)?;
+    validate_connection_forms(config, selected)?;
+    validate_tools_download_settings(config)
+}
+
+fn validate_tools_download_settings(config: &AppConfig) -> Result<(), ConfigValidationError> {
     validate_platform_version(config)?;
-    validate_build_config(config)?;
     validate_mcp_admission_timeout(config)?;
     validate_mcp_config(config)?;
     validate_edt_cli_config(config)?;
-    Ok(())
-}
-
-/// Check only Vanessa settings after a download prepares its local overlay.
-pub(crate) fn validate_vanessa_download_settings(
-    config: &AppConfig,
-) -> Result<(), ConfigValidationError> {
-    if !(1..=86_400).contains(&config.tests.execution_timeout_seconds) {
-        return Err(ConfigValidationError::InvalidTestExecutionTimeout);
-    }
-    validate_timeout_block(
-        &config.tests.va.timeouts,
-        ConfigValidationError::InvalidVanessaTimeout,
-    )?;
-    if config.tests.va.is_configured() {
-        validate_vanessa_config(config)?;
-    }
     Ok(())
 }
 
@@ -469,17 +886,67 @@ pub fn validate_prepared_test(config: &AppConfig) -> Result<(), ConfigValidation
     Ok(())
 }
 
+/// Launch consumes an existing infobase and client settings, never project sources.
+/// Validate the workspace path without creating it; execution owns its lifecycle.
+pub fn validate_launch(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_infobase_runtime(config)?;
+    validate_mcp_admission_timeout(config)?;
+    validate_client_mcp_launch_config(config)
+}
+
+pub(crate) fn validate_infobase_runtime(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    validate_planned_work_path(config)?;
+    validate_connection_contract(config)?;
+    validate_platform_version(config)
+}
+
+/// Публикация использует базу, платформу и параметры веб-сервера, без исходников.
+pub(crate) fn validate_publish(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_infobase_runtime(config)?;
+    validate_providers(config, &[Operation::Publish])?;
+    validate_web_publication(config)
+}
+
 /// Validate configuration for operations that read only the configured infobase.
 ///
 /// Source trees, build settings, test runners, EDT and client MCP tooling are not inputs to
-/// CF/CFE/DT export and must not block an infobase-only workspace.
-pub fn validate_infobase_export(config: &AppConfig) -> Result<(), ConfigValidationError> {
+/// CF/CFE/DT export and must not block an infobase-only workspace. Of `providers.*` only the
+/// key of `operation`, the one the command performs, is checked: a key of another operation
+/// (say, `push` or `infobase.dump` for `download`) is not an input here either, even when the
+/// selected infobase leaves that operation no choice.
+pub fn validate_infobase_export(
+    config: &AppConfig,
+    operation: Operation,
+) -> Result<(), ConfigValidationError> {
     validate_base_path(&config.base_path)?;
     // Export provider selection is intentionally side-effect free. workPath is
     // created only when the selected command acquires its workspace lock.
+    validate_providers(config, &[operation])?;
     validate_connection_contract(config)?;
     validate_platform_version(config)?;
     validate_mcp_admission_timeout(config)?;
+    Ok(())
+}
+
+/// `make` и `convert`: работа с исходниками во временной базе раннера. База проекта им не
+/// вход, поэтому ни адрес базы, ни что-то, что от него зависит, здесь не проверяется; из
+/// `providers.*` читается только ключ `operation`. Превью рабочего каталога не создаёт.
+pub fn validate_without_infobase(
+    config: &AppConfig,
+    operation: Operation,
+    preview: bool,
+) -> Result<(), ConfigValidationError> {
+    validate_base_path(&config.base_path)?;
+    if preview {
+        validate_planned_work_path(config)?;
+    } else {
+        validate_work_path(&config.work_path)?;
+    }
+    validate_providers(config, &[operation])?;
+    validate_source_sets(config, Pending::NONE)?;
+    validate_platform_version(config)?;
+    validate_edt_cli_config(config)?;
     Ok(())
 }
 
@@ -492,16 +959,21 @@ fn validate_base_path(path: &Path) -> Result<(), ConfigValidationError> {
     Ok(())
 }
 
+/// Проверка заводит `workPath`, если его нет, — как первый писатель, со своим `.gitignore`
+/// (`INV.USE-CASES.THE-WORK-PATH-IGNORES-ITSELF`).
 fn validate_work_path(path: &Path) -> Result<(), ConfigValidationError> {
     if !path.exists() {
-        std::fs::create_dir_all(path).map_err(|e| {
+        crate::support::local_dir::prepare_work_dir(path).map_err(|e| {
             ConfigValidationError::WorkPathInvalid(format!("{}: {e}", path.display()))
         })?;
     }
     Ok(())
 }
 
-fn validate_source_sets(config: &AppConfig) -> Result<(), ConfigValidationError> {
+fn validate_source_sets(
+    config: &AppConfig,
+    pending: Pending<'_>,
+) -> Result<(), ConfigValidationError> {
     if config.format == SourceFormat::Edt && config.source_sets.is_empty() {
         return Err(ConfigValidationError::EdtNoProjects);
     }
@@ -542,13 +1014,13 @@ fn validate_source_sets(config: &AppConfig) -> Result<(), ConfigValidationError>
             ));
         }
 
-        let full_path = if ss.path.is_absolute() {
-            ss.path.clone()
-        } else {
-            config.base_path.join(&ss.path)
-        };
+        let full_path = ss.root_in(&config.base_path);
 
-        let path_must_exist = config.format == SourceFormat::Edt || ss.purpose.is_external();
+        // Каталог объявляемого набора создаст его выгрузка: ни существования, ни раскладки
+        // у него пока не спросить.
+        let pending = pending.contains(ss);
+        let path_must_exist =
+            !pending && (config.format == SourceFormat::Edt || ss.purpose.is_external());
         if path_must_exist && !full_path.exists() {
             return Err(ConfigValidationError::SourceSetPathInvalid {
                 name: ss.name.clone(),
@@ -562,9 +1034,14 @@ fn validate_source_sets(config: &AppConfig) -> Result<(), ConfigValidationError>
             ));
         }
 
-        validate_source_set_layout(config.format, ss, &full_path)?;
+        if !pending {
+            validate_source_set_layout(config.format, ss, &full_path)?;
+        }
 
-        let normalized = std::fs::canonicalize(&full_path).unwrap_or(full_path.clone());
+        // Каталога может ещё не быть: канонический путь ближайшего существующего предка с
+        // хвостом, так `src/ext/X` и `./src/../src/ext/X` — один каталог и до выгрузки.
+        let normalized = crate::support::path::nearest_existing_canonical_path(&full_path)
+            .unwrap_or(full_path.clone());
         let normalized_key = normalized.display().to_string();
         if !resolved_paths.insert(normalized_key.clone()) {
             return Err(ConfigValidationError::DuplicateSourceSetPath(
@@ -581,6 +1058,8 @@ fn validate_source_sets(config: &AppConfig) -> Result<(), ConfigValidationError>
         validate_edt_runtime_paths(config, &edt_source_paths)?;
     }
 
+    super::source_dependencies::dependency_order(config.source_sets.iter().collect(), None)
+        .map_err(ConfigValidationError::InvalidSourceSetDependencies)?;
     Ok(())
 }
 
@@ -620,7 +1099,7 @@ fn validate_ordinary_edt_source_set_layout(
             &source_set.name,
             format!(
                 "EDT project nature resolves to external objects but source-set declares {}: {}",
-                source_set_type_label(source_set.purpose),
+                source_set.purpose.as_str(),
                 path.display()
             ),
         ));
@@ -640,8 +1119,8 @@ fn validate_ordinary_edt_source_set_layout(
             &source_set.name,
             format!(
                 "EDT project nature resolves to {} but source-set declares {}: {}",
-                source_set_type_label(detected),
-                source_set_type_label(source_set.purpose),
+                detected.as_str(),
+                source_set.purpose.as_str(),
                 path.display()
             ),
         ));
@@ -705,8 +1184,8 @@ fn validate_edt_external_source_set_layout(
                     format!(
                         "EDT external child project '{}' resolves to {} but source-set declares {}",
                         child.display(),
-                        source_set_type_label(detected),
-                        source_set_type_label(source_set.purpose)
+                        detected.as_str(),
+                        source_set.purpose.as_str()
                     ),
                 ));
             }
@@ -716,7 +1195,7 @@ fn validate_edt_external_source_set_layout(
                     format!(
                         "EDT external child project '{}' must contain descriptors for {}",
                         child.display(),
-                        source_set_type_label(source_set.purpose)
+                        source_set.purpose.as_str()
                     ),
                 ));
             }
@@ -738,7 +1217,7 @@ fn validate_designer_external_source_set_layout(
             &source_set.name,
             format!(
                 "Designer external source-set must contain top-level XML descriptors for {}: {}",
-                source_set_type_label(source_set.purpose),
+                source_set.purpose.as_str(),
                 path.display()
             ),
         ));
@@ -764,8 +1243,8 @@ fn validate_designer_external_source_set_layout(
                 format!(
                     "top-level XML descriptor '{}' resolves to {} but source-set declares {}",
                     descriptor.display(),
-                    source_set_type_label(detected),
-                    source_set_type_label(source_set.purpose)
+                    detected.as_str(),
+                    source_set.purpose.as_str()
                 ),
             ));
         }
@@ -825,15 +1304,6 @@ fn source_set_layout_error(name: &str, details: impl Into<String>) -> ConfigVali
     }
 }
 
-fn source_set_type_label(purpose: SourceSetPurpose) -> &'static str {
-    match purpose {
-        SourceSetPurpose::Configuration => "CONFIGURATION",
-        SourceSetPurpose::Extension => "EXTENSION",
-        SourceSetPurpose::ExternalDataProcessors => "EXTERNAL_DATA_PROCESSORS",
-        SourceSetPurpose::ExternalReports => "EXTERNAL_REPORTS",
-    }
-}
-
 fn validate_source_set_name(name: &str) -> Result<(), ConfigValidationError> {
     if !is_safe_path_segment(name) {
         return Err(ConfigValidationError::InvalidSourceSetName(name.to_owned()));
@@ -850,6 +1320,21 @@ fn validate_source_set_name(name: &str) -> Result<(), ConfigValidationError> {
 /// мешает работать с `origin`. Ошибка невыбранной секции называет её имя; выбранная
 /// отвечает так же, как отвечала единственная.
 fn validate_connection_contract(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    validate_connection_forms(config, Some(&config.infobase))?;
+    match ManagedServer::of(&config.infobase) {
+        // Адрес работающего сервера подставил загрузчик; строки нет — сервера нет.
+        Some(server) if config.infobase.connection.trim().is_empty() => {
+            return Err(server.not_running());
+        }
+        _ => {}
+    }
+    validate_selected_infobase_environment(config)
+}
+
+fn validate_connection_forms(
+    config: &AppConfig,
+    selected: Option<&InfobaseConfig>,
+) -> Result<(), ConfigValidationError> {
     for (name, infobase) in &config.infobases {
         if config.infobase_name.as_deref() == Some(name) {
             continue;
@@ -861,17 +1346,28 @@ fn validate_connection_contract(config: &AppConfig) -> Result<(), ConfigValidati
             }
         })?;
     }
-    validate_infobase_form(&config.infobase)?;
-    validate_selected_infobase_environment(config)
+    if let Some(infobase) = selected {
+        validate_infobase_form(infobase)?;
+    }
+    Ok(())
 }
 
 /// Вид цели отвечает на три вопроса по порядку: есть секция `standalone` — автономный
 /// сервер; иначе в строке есть `File=` — файловая база; иначе — кластер, и третий ответ
 /// получает только строка серверной формы, которую платформа примет
 /// (`DEC.2026-09-21.TARGET-KIND-IS-ANSWERED-BY-THREE-QUESTIONS`).
-fn validate_infobase_form(
-    infobase: &crate::config::model::InfobaseConfig,
-) -> Result<(), ConfigValidationError> {
+fn validate_infobase_form(infobase: &InfobaseConfig) -> Result<(), ConfigValidationError> {
+    // Значение в отказ не идёт: в строке бывают реквизиты, а управляющий символ назван кодом.
+    if let Some(character) = crate::platform::connection::control_character(&infobase.connection) {
+        return Err(ConfigValidationError::ConnectionHasControlCharacter {
+            code: u32::from(character),
+        });
+    }
+    validate_managed_declarations(infobase)?;
+    // Строки у такой цели нет: её адрес знает раннер. Рядом с обычной базой она никому не мешает.
+    if ManagedServer::of(infobase).is_some() {
+        return Ok(());
+    }
     let connection = infobase.connection.trim();
     // Вид цели объявляется, а не угадывается: за `ws=` может стоять файловая база,
     // кластер или автономный сервер, и чем базу администрировать, из адреса не следует.
@@ -898,6 +1394,9 @@ fn validate_infobase_form(
         }
         return Ok(());
     }
+    // Адрес, который раннер выводит из `Srvr=` без `cluster.ras`, здесь не проверяется:
+    // его выводит и отвергает IPv6 `InfobaseConfig::cluster_administration`, а вызовет её
+    // операция, которой адрес нужен (#212, #213) — решение владельца от 06.10.2026.
     if let Some(cluster) = infobase.cluster.as_ref() {
         validate_cluster_section(cluster)?;
     }
@@ -907,8 +1406,9 @@ fn validate_infobase_form(
 
 /// Секция `cluster` держит то, что есть только у кластера
 /// (`DEC.2026-09-21.THE-CLUSTER-SECTION-HOLDS-RAS-AND-TWO-ADMIN-LEVELS`): адреса —
-/// `host[:port]`, как их примут `rac` и `ras`; учётные данные здесь не проверяются —
-/// какого уровня не хватает, скажет операция, которой он нужен.
+/// `host[:port]` с именем или IPv4, как их примут `rac` и `ras`
+/// (`INV.CONFIG.A-CLUSTER-ADDRESS-IS-A-NAME-OR-IPV4`); учётные данные здесь не
+/// проверяются — какого уровня не хватает, скажет операция, которой он нужен.
 fn validate_cluster_section(
     cluster: &crate::config::model::InfobaseClusterConfig,
 ) -> Result<(), ConfigValidationError> {
@@ -929,11 +1429,67 @@ fn validate_cluster_address(
     let Some(value) = value else {
         return Ok(());
     };
+    // Общий разборщик адресов IPv6 принимает — шлюзу автономного сервера и агенту
+    // Конфигуратора он нужен. `rac` же скобки не разбирает, а `ras` слушает только IPv4,
+    // поэтому отказ здесь, а не в разборщике.
+    if names_an_ipv6_host(value) {
+        return Err(ConfigValidationError::ClusterAddressIsIpv6 {
+            key,
+            value: value.to_owned(),
+        });
+    }
     // Проверяется ровно та запись, что уйдёт утилите: пробелы по краям — не адрес.
     if host_and_port_of_authority(value).is_none() {
         return Err(ConfigValidationError::ClusterAddressInvalid {
             key,
             value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// `localPath` держит личное состояние копии: он не держит ни проекта, ни набора исходников,
+/// не пересекается с пересобираемым `workPath` и лежит на стороне раннера
+/// (`INV.CONFIG.LOCAL-PATH-HOLDS-THE-PERSONAL-STATE`). Проверка только сравнивает пути и
+/// ничего не создаёт, превью тоже.
+pub(crate) fn validate_local_path(
+    config: &AppConfig,
+    config_dir: &Path,
+) -> Result<(), ConfigValidationError> {
+    use crate::support::path::compared_path;
+    let local = compared_path(&config.local_path);
+    let shown = || config.local_path.display().to_string();
+    if compared_path(config_dir).starts_with(&local) {
+        return Err(ConfigValidationError::LocalPathHoldsTheProject {
+            local_path: shown(),
+            project: config_dir.display().to_string(),
+        });
+    }
+    if let Some(set) = config
+        .source_sets
+        .iter()
+        .find(|set| compared_path(&set.root_in(&config.base_path)).starts_with(&local))
+    {
+        return Err(ConfigValidationError::LocalPathHoldsASourceSet {
+            local_path: shown(),
+            source_set: set.name.clone(),
+        });
+    }
+    if paths_overlap(&local, &compared_path(&config.work_path)) {
+        return Err(ConfigValidationError::LocalPathOverlapsWorkPath {
+            local_path: shown(),
+            work_path: config.work_path.display().to_string(),
+        });
+    }
+    if let Some(dir) = std::iter::once(&config.infobase)
+        .chain(config.infobases.values())
+        .filter_map(|infobase| infobase.standalone.as_ref())
+        .filter_map(|standalone| standalone.exchange_dir())
+        .find(|dir| paths_overlap(&local, &compared_path(dir)))
+    {
+        return Err(ConfigValidationError::LocalPathOverlapsTargetSideDir {
+            local_path: shown(),
+            dir: dir.display().to_string(),
         });
     }
     Ok(())
@@ -975,13 +1531,18 @@ fn validate_host_fingerprint(
 }
 
 /// Автономный сервер: секция первична, строка рядом с ней — адрес прямого шлюза
-/// (серверной формы) или пусто, файлового адреса у сервера нет; шлюз назван, канал
-/// обмена объявлен.
+/// (серверной формы) или пусто, файлового адреса у сервера нет. Путь к серверу объявлен
+/// хотя бы один: строка прямого шлюза для Конфигуратора или SSH-шлюз для агента. Канал
+/// обмена нужен SSH-шлюзу, когда строки нет: Конфигуратор по прямому шлюзу держит файлы у
+/// раннера, а агенту без канала исполнять нечего.
 fn validate_standalone_target_form(
     infobase: &crate::config::model::InfobaseConfig,
     standalone: &crate::config::model::StandaloneConfig,
 ) -> Result<(), ConfigValidationError> {
     let connection = infobase.connection.trim();
+    if connection.is_empty() && standalone.gate.is_none() {
+        return Err(ConfigValidationError::StandaloneDeclaresNoWay);
+    }
     if !connection.is_empty() {
         let parsed = V8Connection::from_connection_string(connection);
         if parsed.file_path().is_some() || !parsed.has_supported_shape() {
@@ -994,14 +1555,16 @@ fn validate_standalone_target_form(
     if infobase.cluster.is_some() {
         return Err(ConfigValidationError::ClusterNotAllowedForStandalone);
     }
-    standalone
-        .gate_endpoint()
-        .map_err(ConfigValidationError::StandaloneGateInvalid)?;
+    if standalone.gate.is_some() {
+        standalone
+            .gate_endpoint()
+            .map_err(ConfigValidationError::StandaloneGateInvalid)?;
+    }
     validate_host_fingerprint(
         "infobase.standalone.host-fingerprint",
         standalone.host_fingerprint.as_deref(),
     )?;
-    if standalone.exchange.is_none() {
+    if standalone.gate.is_some() && connection.is_empty() && standalone.exchange.is_none() {
         return Err(ConfigValidationError::StandaloneExchangeMissing);
     }
     Ok(())
@@ -1021,18 +1584,33 @@ fn validate_edt_runtime_paths(
         ))
     })?;
 
+    // Снимок Конфигуратора набора лежит под памятью выбранной базы или, без неё, в
+    // `workPath/designer/<набор>` — оба пути называет `designer_copy_dir`. База на этапе
+    // проверки может быть ещё не выбрана, а база, выбранная позже, положит снимок под своим
+    // ключом, поэтому исходники не пересекаются со всем корнем памяти `workPath/infobases`.
+    let overlap =
+        |source_set: &str, source_path: &Path, generated_for: &str, generated_path: &Path| {
+            paths_overlap(source_path, generated_path).then(|| {
+                ConfigValidationError::EdtSourceSetPathOverlapsGeneratedTarget {
+                    source_set: source_set.to_owned(),
+                    source_path: source_path.display().to_string(),
+                    generated_for: generated_for.to_owned(),
+                    generated_path: generated_path.display().to_string(),
+                }
+            })
+        };
+    let memory_root = crate::domain::source_set::infobases_dir(&canonical_work_path);
+    for (source_set, source_path) in edt_source_paths {
+        if let Some(error) = overlap(source_set, source_path, "workPath/infobases", &memory_root) {
+            return Err(error);
+        }
+    }
     for (generated_for, _) in edt_source_paths {
-        let generated_path = canonical_work_path.join("designer").join(generated_for);
+        let generated_path =
+            crate::domain::source_set::designer_copy_dir(&canonical_work_path, None, generated_for);
         for (source_set, source_path) in edt_source_paths {
-            if paths_overlap(source_path, &generated_path) {
-                return Err(
-                    ConfigValidationError::EdtSourceSetPathOverlapsGeneratedTarget {
-                        source_set: source_set.clone(),
-                        source_path: source_path.display().to_string(),
-                        generated_for: generated_for.clone(),
-                        generated_path: generated_path.display().to_string(),
-                    },
-                );
+            if let Some(error) = overlap(source_set, source_path, generated_for, &generated_path) {
+                return Err(error);
             }
         }
     }
@@ -1102,15 +1680,32 @@ fn validate_web_publication(config: &AppConfig) -> Result<(), ConfigValidationEr
 /// Переопределение провайдера принимается только там, где есть развилка, и только
 /// для исполнителя, который операцию реализует. Ключ для операции с одним исполнителем —
 /// ошибка, а не подтверждение очевидного.
-fn validate_providers(config: &AppConfig) -> Result<(), ConfigValidationError> {
-    use crate::domain::capability::{capabilities, capability_of, has_a_choice};
+///
+/// Ключи `providers.*` названных операций против матрицы цели выбранной базы. Ключи
+/// других операций команда не читает и здесь не проверяет.
+pub(crate) fn validate_providers(
+    config: &AppConfig,
+    operations: &[Operation],
+) -> Result<(), ConfigValidationError> {
+    use crate::domain::capability::{
+        capabilities, capability_of, has_a_choice, needs_no_target, removed_provider,
+    };
 
     let target = config.target_kind();
-    for (operation, provider) in &config.providers {
+    let checked = config
+        .providers
+        .iter()
+        .filter(|(operation, _)| operations.contains(operation));
+    for (operation, provider) in checked {
+        let scope = if needs_no_target(*operation) {
+            ProviderScope::AnyTarget
+        } else {
+            ProviderScope::Target(target.as_str())
+        };
         if !has_a_choice(*operation, target) {
             return Err(ConfigValidationError::ProviderKeyWithoutChoice {
                 operation: operation.as_str(),
-                target: target.as_str(),
+                scope,
             });
         }
         if capability_of(*operation, target, *provider).is_none() {
@@ -1119,34 +1714,75 @@ fn validate_providers(config: &AppConfig) -> Result<(), ConfigValidationError> {
                 .map(|capability| capability.provider.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
+            if let Some(removed) = removed_provider(*operation, *provider) {
+                return Err(ConfigValidationError::ProviderRemoved {
+                    operation: operation.as_str(),
+                    provider: provider.as_str(),
+                    reason: removed.reason,
+                    implemented,
+                    way_out: removed.way_out,
+                });
+            }
             return Err(ConfigValidationError::ProviderDoesNotImplement {
                 operation: operation.as_str(),
                 provider: provider.as_str(),
-                target: target.as_str(),
+                scope,
                 implemented,
+            });
+        }
+        if let Some(way) = config.missing_way(*operation, *provider) {
+            return Err(ConfigValidationError::ProviderWithoutAWay {
+                operation: operation.as_str(),
+                provider: *provider,
+                way,
             });
         }
     }
     Ok(())
 }
 
-fn validate_platform_version(config: &AppConfig) -> Result<(), ConfigValidationError> {
-    if let Some(version) = config.tools.platform.version.as_deref() {
-        if PlatformVersionRequirement::parse(version).is_none() {
-            return Err(ConfigValidationError::InvalidPlatformVersion(
-                version.to_owned(),
-            ));
-        }
-    }
-
-    Ok(())
+/// Почему `tools.platform.version: sources` к проекту не применим.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourcesNotApplicable {
+    /// Формат проекта EDT: у его исходников нет версии формата выпуска.
+    EdtFormat,
+    /// Основного набора нет: формат читать не из чего.
+    NoMainSet,
 }
 
-fn validate_build_config(config: &AppConfig) -> Result<(), ConfigValidationError> {
-    if config.build.partial_load_threshold == 0 {
-        return Err(ConfigValidationError::InvalidPartialLoadThreshold);
+impl std::fmt::Display for SourcesNotApplicable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EdtFormat => {
+                "and the project format is EDT: its sources carry no format version of a release"
+            }
+            Self::NoMainSet => "and the project declares no main Configuration set",
+        })
     }
+}
 
+/// `tools.platform.version: sources` применим только к проекту Конфигуратора с основным
+/// набором. Само значение разобрано при загрузке; проверка идёт во всех путях проверки
+/// настроек, где команда может искать платформу
+/// (`INV.PLATFORM.A-MISSING-RELEASE-OF-THE-SOURCES-FORMAT-IS-REFUSED`).
+fn validate_platform_version(config: &AppConfig) -> Result<(), ConfigValidationError> {
+    if config.tools.platform.version != Some(PlatformVersionSetting::Sources) {
+        return Ok(());
+    }
+    if config.format == SourceFormat::Edt {
+        return Err(ConfigValidationError::PlatformVersionSourcesNotApplicable(
+            SourcesNotApplicable::EdtFormat,
+        ));
+    }
+    if !config
+        .source_sets
+        .iter()
+        .any(|set| set.purpose == SourceSetPurpose::Configuration)
+    {
+        return Err(ConfigValidationError::PlatformVersionSourcesNotApplicable(
+            SourcesNotApplicable::NoMainSet,
+        ));
+    }
     Ok(())
 }
 
@@ -1172,15 +1808,20 @@ fn validate_test_config(config: &AppConfig) -> Result<(), ConfigValidationError>
         ConfigValidationError::InvalidVanessaTimeout,
     )?;
 
-    validate_vanessa_config(config)
-}
-
-fn validate_vanessa_config(config: &AppConfig) -> Result<(), ConfigValidationError> {
     let va = &config.tests.va;
     if !va.is_configured() {
         return Ok(());
     }
 
+    validate_vanessa_launch_config(config)
+}
+
+/// Inputs consumed by both a Vanessa test and a client MCP Vanessa launch.
+/// Unrelated test engines and their execution timeouts are not launch inputs.
+pub(crate) fn validate_vanessa_launch_config(
+    config: &AppConfig,
+) -> Result<(), ConfigValidationError> {
+    let va = &config.tests.va;
     let epf_path = config
         .tools
         .va
@@ -1306,6 +1947,10 @@ fn validate_mcp_config(config: &AppConfig) -> Result<(), ConfigValidationError> 
         return Err(ConfigValidationError::InvalidMcpShutdownGracePeriodSecs);
     }
 
+    validate_client_mcp_launch_config(config)
+}
+
+fn validate_client_mcp_launch_config(config: &AppConfig) -> Result<(), ConfigValidationError> {
     if config.tools.client_mcp.port == Some(0) {
         return Err(ConfigValidationError::InvalidMcpClientPort);
     }
@@ -1355,6 +2000,9 @@ fn validate_designer_agent_config(config: &AppConfig) -> Result<(), ConfigValida
     }
     if agent.startup_timeout_ms == 0 {
         return Err(ConfigValidationError::InvalidDesignerAgentStartupTimeoutMs);
+    }
+    if agent.live_max == Some(0) {
+        return Err(ConfigValidationError::InvalidDesignerAgentLiveMax);
     }
     validate_host_fingerprint(
         "tools.designer_agent.host-fingerprint",
@@ -1478,6 +2126,7 @@ fn validate_tool_extension_source(
         SourceFormat::Edt => {
             validate_tool_extension_edt_runtime_path(config, extension, source)?;
             let source_set = SourceSetConfig {
+                depends_on: Vec::new(),
                 name: extension.name.clone(),
                 purpose: SourceSetPurpose::Extension,
                 path: source.path.clone(),
@@ -1502,10 +2151,8 @@ fn validate_tool_extension_edt_runtime_path(
                 config.work_path.display()
             ))
         })?;
-    let generated_path = work_path
-        .join("designer")
-        .join("tool-extensions")
-        .join(&extension.name);
+    let generated_path =
+        crate::support::temp::tool_extension_export_dir(&work_path, &extension.name);
     if paths_overlap(&source_path, &generated_path) {
         return Err(ConfigValidationError::ToolExtensionSourceLayoutInvalid(
             format!(
@@ -1520,12 +2167,15 @@ fn validate_tool_extension_edt_runtime_path(
 
 #[cfg(test)]
 mod tests {
-    use super::{validate, ConfigValidationError};
-    use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
-        SourceSetPurpose, TestsConfig, ToolExtensionArtifactConfig, ToolExtensionConfig,
-        ToolExtensionInput, ToolExtensionSourceConfig, ToolsConfig, VanessaProfileConfig,
+    use super::{
+        validate, validate_launch, ConfigValidationError, ProviderScope, SourcesNotApplicable,
     };
+    use crate::config::model::{
+        AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+        TestsConfig, ToolExtensionArtifactConfig, ToolExtensionConfig, ToolExtensionInput,
+        ToolExtensionSourceConfig, ToolsConfig, VanessaProfileConfig,
+    };
+    use crate::platform::locator::PlatformVersionSetting;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
@@ -1548,6 +2198,7 @@ mod tests {
         path: &Path,
     ) -> AppConfig {
         AppConfig {
+            local_path: base.join(".local"),
             base_path: base.to_path_buf(),
             work_path: work.to_path_buf(),
             format,
@@ -1556,12 +2207,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: name.to_owned(),
                 purpose,
                 path: relative_path(base, path),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -1653,6 +2306,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1661,7 +2315,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1669,12 +2326,11 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: None,
                     strict: false,
-                    version: Some("8.3.25".to_owned()),
+                    version: PlatformVersionSetting::parse("8.3.25"),
                 },
                 ..ToolsConfig::default()
             },
@@ -1693,6 +2349,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1701,7 +2358,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1709,12 +2369,11 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: None,
                     strict: false,
-                    version: Some("8.3".to_owned()),
+                    version: PlatformVersionSetting::parse("8.3"),
                 },
                 ..ToolsConfig::default()
             },
@@ -1725,14 +2384,16 @@ mod tests {
         validate(&config).expect("expected valid minor version prefix");
     }
 
+    /// `tools.platform.version: sources` принят у проекта Конфигуратора с основным набором и
+    /// отвергнут до команды у формата EDT и у проекта без основного набора.
     #[test]
-    fn rejects_platform_versions_with_too_few_parts() {
+    fn the_sources_platform_version_needs_a_designer_main_set() {
         let base = tempdir().expect("base");
         let work = tempdir().expect("work");
         let source_dir = base.path().join("src");
         std::fs::create_dir_all(&source_dir).expect("source dir");
-
-        let config = AppConfig {
+        let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1741,32 +2402,54 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
-                path: source_dir
-                    .strip_prefix(base.path())
-                    .expect("relative")
-                    .to_path_buf(),
+                path: "src".into(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig {
                     path: None,
                     strict: false,
-                    version: Some("8".to_owned()),
+                    version: Some(PlatformVersionSetting::Sources),
                 },
                 ..ToolsConfig::default()
             },
             mcp: Default::default(),
             tests: TestsConfig::default(),
         };
+        validate(&config).expect("sources is accepted");
 
-        let err = validate(&config).expect_err("expected invalid version");
-        assert!(matches!(
-            err,
-            ConfigValidationError::InvalidPlatformVersion(_)
-        ));
+        config.format = SourceFormat::Edt;
+        let error = validate_launch(&config).expect_err("EDT has no release by format");
+        assert!(
+            matches!(
+                error,
+                ConfigValidationError::PlatformVersionSourcesNotApplicable(
+                    SourcesNotApplicable::EdtFormat
+                )
+            ),
+            "{error}"
+        );
+
+        config.format = SourceFormat::Designer;
+        config.source_sets[0].purpose = SourceSetPurpose::Extension;
+        let error = validate_launch(&config).expect_err("no main set");
+        assert!(
+            matches!(
+                error,
+                ConfigValidationError::PlatformVersionSourcesNotApplicable(
+                    SourcesNotApplicable::NoMainSet
+                )
+            ),
+            "{error}"
+        );
+
+        config.tools.platform.version = PlatformVersionSetting::parse("8.3.27");
+        validate_launch(&config).expect("a mask needs no main set");
     }
 
     #[test]
@@ -1777,6 +2460,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1785,7 +2469,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "../outside".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1793,7 +2480,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -1814,6 +2500,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1822,7 +2509,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "bad/name".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1830,7 +2520,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -1851,6 +2540,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1859,7 +2549,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main-config_01".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1867,52 +2560,12 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
         };
 
         validate(&config).expect("safe source-set name should pass");
-    }
-
-    #[test]
-    fn rejects_zero_partial_load_threshold() {
-        let base = tempdir().expect("base");
-        let work = tempdir().expect("work");
-        let source_dir = base.path().join("src");
-        std::fs::create_dir_all(&source_dir).expect("source dir");
-
-        let config = AppConfig {
-            base_path: base.path().to_path_buf(),
-            work_path: work.path().to_path_buf(),
-            format: SourceFormat::Designer,
-            providers: Default::default(),
-            provider_origins: Default::default(),
-            infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
-            infobases: Default::default(),
-            infobase_name: None,
-            source_sets: vec![SourceSetConfig {
-                name: "main".to_owned(),
-                purpose: SourceSetPurpose::Configuration,
-                path: source_dir
-                    .strip_prefix(base.path())
-                    .expect("relative")
-                    .to_path_buf(),
-            }],
-            build: BuildConfig {
-                partial_load_threshold: 0,
-            },
-            tools: ToolsConfig::default(),
-            mcp: Default::default(),
-            tests: TestsConfig::default(),
-        };
-
-        let err = validate(&config).expect_err("expected invalid partial load threshold");
-        assert!(matches!(
-            err,
-            ConfigValidationError::InvalidPartialLoadThreshold
-        ));
     }
 
     #[test]
@@ -1923,6 +2576,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1931,7 +2585,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1939,7 +2596,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -1961,6 +2617,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -1969,7 +2626,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -1977,7 +2637,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2108,6 +2767,114 @@ mod tests {
         ));
     }
 
+    fn extension(name: &str, path: &str) -> SourceSetConfig {
+        SourceSetConfig {
+            depends_on: Vec::new(),
+            name: name.to_owned(),
+            purpose: SourceSetPurpose::Extension,
+            path: path.into(),
+        }
+    }
+
+    /// Объявляемый набор проверяется тем же валидатором, что объявленный, а каталога у него
+    /// может ещё не быть: EDT-проект с ним валиден, пока имя и путь ничему не мешают.
+    #[test]
+    fn a_declared_set_without_its_directory_yet_passes_the_project_checks() {
+        let base = tempdir().expect("base");
+        let work = tempdir().expect("work");
+        let source_dir = base.path().join("edt-main");
+        write_native_edt_project(
+            &source_dir,
+            "BaseProject",
+            crate::support::edt_project::V8_CONFIGURATION_NATURE,
+            None,
+        );
+        let config = single_source_set_config(
+            base.path(),
+            work.path(),
+            SourceFormat::Edt,
+            Default::default(),
+            SourceSetPurpose::Configuration,
+            "main",
+            &source_dir,
+        );
+
+        super::validate_with_declared_source_sets(&config, &[extension("Sales", "src/ext/Sales")])
+            .expect("a set to be pulled needs no directory yet");
+        assert!(!base.path().join("src/ext/Sales").exists());
+    }
+
+    /// Объявление, которое сломало бы следующий запуск, видно до выгрузки: имя, занятое
+    /// расширением-инструментом, имя, которое EDT держит за собой, и каталог другого
+    /// набора, записанный иначе, но тот же — пусть его ещё и нет на диске.
+    #[test]
+    fn a_declared_set_that_would_break_the_project_is_refused() {
+        let base = tempdir().expect("base");
+        let work = tempdir().expect("work");
+        let source_dir = base.path().join("edt-main");
+        write_native_edt_project(
+            &source_dir,
+            "BaseProject",
+            crate::support::edt_project::V8_CONFIGURATION_NATURE,
+            None,
+        );
+        let mut config = single_source_set_config(
+            base.path(),
+            work.path(),
+            SourceFormat::Edt,
+            Default::default(),
+            SourceSetPurpose::Configuration,
+            "main",
+            &source_dir,
+        );
+        let reserved = super::validate_with_declared_source_sets(
+            &config,
+            &[extension("Logs", "src/ext/Logs")],
+        )
+        .expect_err("reserved EDT name");
+        assert!(
+            matches!(reserved, ConfigValidationError::ReservedSourceSetName(ref name) if name == "Logs"),
+            "{reserved}"
+        );
+
+        config.format = SourceFormat::Designer;
+        config
+            .source_sets
+            .push(extension("Sales", "./src/../src/ext/Sales"));
+        let same_directory = super::validate_with_declared_source_sets(
+            &config,
+            &[extension("Other", "src/ext/Sales")],
+        )
+        .expect_err("one directory under two spellings");
+        assert!(
+            matches!(
+                same_directory,
+                ConfigValidationError::DuplicateSourceSetPath(_)
+            ),
+            "{same_directory}"
+        );
+
+        config.source_sets.pop();
+        config.tools.client_mcp.extension = Some(ToolExtensionConfig {
+            name: "client_mcp".to_owned(),
+            input: ToolExtensionInput::Artifact(ToolExtensionArtifactConfig {
+                path: base.path().join("client-mcp.cfe"),
+            }),
+        });
+        let tool = super::validate_with_declared_source_sets(
+            &config,
+            &[extension("client_mcp", "src/ext/client_mcp")],
+        )
+        .expect_err("the tool extension name");
+        assert!(
+            matches!(
+                tool,
+                ConfigValidationError::ToolExtensionNameDuplicatesSourceSet(_)
+            ),
+            "{tool}"
+        );
+    }
+
     #[test]
     fn edt_format_accepts_native_configuration_project_layout() {
         let base = tempdir().expect("base");
@@ -2214,6 +2981,7 @@ mod tests {
         );
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2222,8 +2990,11 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "main".to_owned(),
                     purpose: SourceSetPurpose::Configuration,
                     path: config_dir
@@ -2232,6 +3003,7 @@ mod tests {
                         .to_path_buf(),
                 },
                 SourceSetConfig {
+                    depends_on: Vec::new(),
                     name: "ext".to_owned(),
                     purpose: SourceSetPurpose::Extension,
                     path: extension_dir
@@ -2240,7 +3012,6 @@ mod tests {
                         .to_path_buf(),
                 },
             ],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2484,6 +3255,7 @@ mod tests {
         );
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2492,7 +3264,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -2500,7 +3275,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2516,6 +3290,7 @@ mod tests {
         let missing = base.path().join("missing-src");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -2524,7 +3299,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: missing
@@ -2532,7 +3310,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2549,6 +3326,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -2557,7 +3335,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("/F /tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -2565,7 +3346,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2581,6 +3361,7 @@ mod tests {
         let missing = base.path().join("missing-project");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2589,7 +3370,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: missing
@@ -2597,7 +3381,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2617,6 +3400,7 @@ mod tests {
         let work = tempdir().expect("work");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2625,8 +3409,9 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2638,8 +3423,10 @@ mod tests {
 
     #[test]
     fn rejects_edt_source_set_path_overlapping_generated_work_target() {
+        // Снимок Конфигуратора набора EDT лежит под памятью базы: исходники внутри
+        // `workPath/infobases/<база>/designer/<набор>` пересекаются с ним.
         let shared = tempdir().expect("shared");
-        let source_dir = shared.path().join("designer").join("main");
+        let source_dir = shared.path().join("infobases/main/designer/main");
         write_native_edt_project(
             &source_dir,
             "BaseProject",
@@ -2648,6 +3435,7 @@ mod tests {
         );
 
         let config = AppConfig {
+            local_path: shared.path().join(".local"),
             base_path: shared.path().to_path_buf(),
             work_path: shared.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2656,26 +3444,34 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
-                path: std::path::PathBuf::from("designer/main"),
+                path: std::path::PathBuf::from("infobases/main/designer/main"),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
         };
 
         let err = validate(&config).expect_err("expected EDT overlap validation error");
-        assert!(matches!(
-            err,
-            ConfigValidationError::EdtSourceSetPathOverlapsGeneratedTarget {
-                source_set,
-                generated_for,
-                ..
-            } if source_set == "main" && generated_for == "main"
-        ));
+        assert!(
+            matches!(
+                err,
+                ConfigValidationError::EdtSourceSetPathOverlapsGeneratedTarget {
+                    ref source_set,
+                    ref generated_for,
+                    ref generated_path,
+                    ..
+                } if source_set == "main"
+                    && generated_for == "workPath/infobases"
+                    && std::path::Path::new(generated_path).ends_with("infobases")
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2686,6 +3482,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -2694,7 +3491,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "hash-storages".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -2702,7 +3502,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2731,23 +3530,32 @@ mod tests {
         );
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
-            providers: crate::domain::capability::ibcmd_for_every_choice(),
+            providers: crate::domain::capability::ibcmd_for_every_choice_on(
+                crate::domain::capability::TargetKind::Cluster,
+            ),
             provider_origins: Default::default(),
             infobase: crate::config::model::InfobaseConfig {
+                managed_memory: None,
+                connection_projected: false,
                 connection: "Srvr=localhost;Ref=ib".to_owned(),
                 user: None,
                 password: None,
                 dbms: None,
                 web: None,
+                debug: None,
                 standalone: None,
                 cluster: None,
             },
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -2755,7 +3563,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2779,6 +3586,7 @@ mod tests {
         )
         .expect("marker");
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -2787,12 +3595,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: PathBuf::from("src"),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -2822,8 +3632,191 @@ mod tests {
         ));
     }
 
+    /// `providers.make` принимает только исполнителей сборки во временной базе: снятый агент
+    /// отказывает с выходом `download`, `ibcmd-rs` до замера #413 — как исполнитель без строки,
+    /// и ни тот ни другой отказ не говорит о виде базы — `make` её не выбирает. Отказывает и
+    /// сборка без базы проекта: `make` проверяет только свой ключ.
+    #[test]
+    fn make_accepts_only_the_executors_of_its_throwaway_base() {
+        use crate::domain::capability::{Operation, Provider};
+
+        let base = tempdir().expect("base");
+        let work = tempdir().expect("work");
+        std::fs::create_dir_all(base.path().join("src")).expect("src");
+        std::fs::write(
+            base.path().join("src/Configuration.xml"),
+            "<MetaDataObject/>",
+        )
+        .expect("marker");
+        let mut config = AppConfig {
+            local_path: base.path().join(".local"),
+            base_path: base.path().to_path_buf(),
+            work_path: work.path().to_path_buf(),
+            format: SourceFormat::Designer,
+            providers: Default::default(),
+            provider_origins: Default::default(),
+            // `make` базу не выбирает: загрузчик кладёт пустую секцию.
+            infobase: serde_yaml::from_str("{}").expect("empty infobase"),
+            infobases: Default::default(),
+            infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
+            source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
+                name: "main".to_owned(),
+                purpose: SourceSetPurpose::Configuration,
+                path: PathBuf::from("src"),
+            }],
+            tools: ToolsConfig::default(),
+            mcp: Default::default(),
+            tests: TestsConfig::default(),
+        };
+
+        super::validate_without_infobase(&config, Operation::Make, true)
+            .expect("make needs no infobase");
+        for provider in [Provider::Ibcmd, Provider::Designer] {
+            config.providers = [(Operation::Make, provider)].into();
+            super::validate_without_infobase(&config, Operation::Make, true)
+                .expect("a make executor");
+        }
+
+        config.providers = [(Operation::Make, Provider::Agent)].into();
+        let error = super::validate_without_infobase(&config, Operation::Make, true)
+            .expect_err("the agent is removed");
+        assert!(
+            matches!(
+                error,
+                ConfigValidationError::ProviderRemoved {
+                    operation: "make",
+                    provider: "agent",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            error.next(),
+            Some(crate::domain::next_step::NextStep::command("download"))
+        );
+
+        config.providers = [(Operation::Make, Provider::IbcmdRs)].into();
+        let error = super::validate_without_infobase(&config, Operation::Make, true)
+            .expect_err("ibcmd-rs is not measured");
+        assert!(
+            matches!(
+                error,
+                ConfigValidationError::ProviderDoesNotImplement {
+                    provider: "ibcmd-rs",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("infobase"), "{error}");
+        assert_eq!(error.next(), None);
+    }
+
+    /// У `convert` строка из одного `ibcmd`, пока `ibcmd-rs` не замерен (#413): ключ
+    /// `providers.convert` выбирать не из чего, и отказ о виде базы не говорит — `convert` её
+    /// не выбирает. Ключ другой операции `convert` не читает.
+    #[test]
+    fn convert_has_no_executor_choice_until_ibcmd_rs_is_measured() {
+        use crate::domain::capability::{Operation, Provider};
+
+        let base = tempdir().expect("base");
+        let work = tempdir().expect("work");
+        std::fs::create_dir_all(base.path().join("src")).expect("src");
+        std::fs::write(
+            base.path().join("src/Configuration.xml"),
+            "<MetaDataObject/>",
+        )
+        .expect("marker");
+        let mut config = AppConfig {
+            local_path: base.path().join(".local"),
+            base_path: base.path().to_path_buf(),
+            work_path: work.path().to_path_buf(),
+            format: SourceFormat::Designer,
+            providers: Default::default(),
+            provider_origins: Default::default(),
+            infobase: serde_yaml::from_str("{}").expect("empty infobase"),
+            infobases: Default::default(),
+            infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
+            source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
+                name: "main".to_owned(),
+                purpose: SourceSetPurpose::Configuration,
+                path: PathBuf::from("src"),
+            }],
+            tools: ToolsConfig::default(),
+            mcp: Default::default(),
+            tests: TestsConfig::default(),
+        };
+        config.providers = [(Operation::Make, Provider::Designer)].into();
+        super::validate_without_infobase(&config, Operation::Convert, true)
+            .expect("convert reads only its own key");
+
+        for provider in [Provider::Ibcmd, Provider::IbcmdRs] {
+            config.providers = [(Operation::Convert, provider)].into();
+            let error = super::validate_without_infobase(&config, Operation::Convert, true)
+                .expect_err("convert has one executor");
+            assert!(
+                matches!(
+                    error,
+                    ConfigValidationError::ProviderKeyWithoutChoice {
+                        operation: "convert",
+                        scope: ProviderScope::AnyTarget,
+                    }
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("infobase"), "{error}");
+        }
+    }
+
     fn infobase(yaml: &str) -> crate::config::model::InfobaseConfig {
         serde_yaml::from_str(yaml).expect("infobase section")
+    }
+
+    /// Всякая цель, которую принимает проверка формы, помнится: адрес памяти у неё есть.
+    /// Страж против «нераспознанного адреса»: форма, которую проверка пропустила бы без
+    /// адреса памяти, оставила бы базу без памяти навсегда, и отказ `untracked_base` повторялся бы.
+    #[test]
+    fn every_accepted_target_has_a_memory_address() {
+        let base = std::path::Path::new("/srv/project");
+        let mut accepted = 0;
+        for yaml in [
+            "connection: 'File=/srv/ib'",
+            "connection: 'File=ib'",
+            "connection: 'File=\"C:\\bases\\ib\"'",
+            "connection: '/F /srv/ib'",
+            "connection: 'Srvr=srv:1541;Ref=demo'",
+            "connection: 'Srvr=\"srv\";Ref=\"demo\"'",
+            "connection: '/S srv\\demo'",
+            "connection: '/S srv'",
+            "connection: 'Srvr=srv'",
+            "connection: 'Ref=demo'",
+            "connection: 'ws=http://srv/demo'",
+            "connection: 'Usr=admin'",
+            "connection: ''",
+            "standalone:\n  gate: srv:1543\n  exchange: sftp\n",
+            "standalone:\n  gate: 'srv'\n  exchange: sftp\n",
+            "connection: 'Srvr=srv;Ref=demo'\nstandalone:\n  gate: srv:1543\n  exchange: sftp\n",
+            "connection: 'Srvr=srv:1541;Ref=demo'\nstandalone: {}\n",
+            "connection: '/S srv:1541\\demo'\nstandalone: {}\n",
+            "standalone: {}\n",
+        ] {
+            let section = infobase(yaml);
+            if super::validate_infobase_form(&section).is_ok() {
+                accepted += 1;
+                assert!(
+                    section.memory_address(base).is_some(),
+                    "an accepted target has no memory address: {yaml}"
+                );
+            }
+        }
+        assert!(accepted >= 6, "the sample lost its accepted targets");
     }
 
     /// Секция `cluster` держит то, что есть только у кластера: у файловой базы и у
@@ -2852,24 +3845,26 @@ mod tests {
             .expect("a cluster base carries its cluster section");
     }
 
-    /// Адреса секции — `host[:port]`, как их примут `rac` и `ras`: IPv6 в скобках, порт
-    /// не обязателен и не равен нулю, пробелы по краям — не адрес; отказ называет ключ.
+    /// Адреса секции — `host[:port]`, как их примут `rac` и `ras`: хост — имя или IPv4,
+    /// порт не обязателен и не равен нулю, пробелы по краям — не адрес; отказ называет ключ.
     #[test]
     fn a_cluster_address_is_a_host_with_an_optional_port() {
-        for address in ["srv", "srv:1545", "10.0.0.5:1540", "[::1]:1545"] {
+        for address in ["srv", "srv:1545", "10.0.0.5:1540"] {
             let section = infobase(&format!(
                 "connection: 'Srvr=srv:1541;Ref=demo'\ncluster:\n  ras: '{address}'\n  agent:\n    address: '{address}'\n"
             ));
             assert!(super::validate_infobase_form(&section).is_ok(), "{address}");
         }
+        // `tcp://srv:1545` и `srv::1545` — опечатки, а не IPv6: отказ о форме, не о протоколе.
         for address in [
             "",
             ":1545",
             "srv:0",
             "srv:x",
-            "::1",
             " srv:1545",
             "srv:1545 ",
+            "tcp://srv:1545",
+            "srv::1545",
         ] {
             let section = infobase(&format!(
                 "connection: 'Srvr=srv:1541;Ref=demo'\ncluster:\n  ras: '{address}'\n"
@@ -2901,6 +3896,85 @@ mod tests {
                 "{address}: {error}"
             );
         }
+    }
+
+    /// IPv6 — в скобках или без — `rac` не разбирает, а `ras` не слушает: отказ называет
+    /// ключ и причину (`INV.CONFIG.A-CLUSTER-ADDRESS-IS-A-NAME-OR-IPV4`).
+    #[test]
+    fn an_ipv6_cluster_address_is_refused_naming_the_key_and_the_reason() {
+        for address in [
+            "[::1]:1545",
+            "[::1]",
+            "::1",
+            "fe80::1",
+            "[0:0:0:0:0:0:0:1]:1545",
+            "[::ffff:10.0.0.5]:1545",
+        ] {
+            for (key, cluster) in [
+                ("infobase.cluster.ras", format!("  ras: '{address}'\n")),
+                (
+                    "infobase.cluster.agent.address",
+                    format!("  ras: srv:1545\n  agent:\n    address: '{address}'\n"),
+                ),
+            ] {
+                let section = infobase(&format!(
+                    "connection: 'Srvr=srv:1541;Ref=demo'\ncluster:\n{cluster}"
+                ));
+                let error = super::validate_infobase_form(&section).expect_err(address);
+                assert!(
+                    matches!(
+                        &error,
+                        ConfigValidationError::ClusterAddressIsIpv6 { key: named, .. }
+                            if *named == key
+                    ),
+                    "{key} = {address}: {error}"
+                );
+                let message = error.to_string();
+                assert!(message.contains(key), "{message}");
+                assert!(
+                    message.contains("rac and ras accept only a name or IPv4"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    /// Автономной цели достаточно любого из двух путей: строки прямого шлюза или
+    /// SSH-шлюза. Канал обмена обязателен только SSH-шлюзу без строки: Конфигуратору по
+    /// прямому шлюзу он не нужен. Секция без обоих путей — отказ, называющий оба ключа.
+    #[test]
+    fn a_standalone_target_takes_either_way_and_refuses_neither() {
+        for yaml in [
+            "connection: 'Srvr=srv:1541;Ref=demo'\nstandalone: {}\n",
+            "standalone:\n  gate: srv:1543\n  exchange: sftp\n",
+            "connection: 'Srvr=srv:1541;Ref=demo'\nstandalone:\n  gate: srv:1543\n",
+            "connection: 'Srvr=srv:1541;Ref=demo'\nstandalone:\n  gate: srv:1543\n  exchange: sftp\n",
+        ] {
+            assert!(
+                super::validate_infobase_form(&infobase(yaml)).is_ok(),
+                "{yaml}"
+            );
+        }
+        for yaml in [
+            "standalone: {}\n",
+            "connection: ''\nstandalone:\n  exchange: sftp\n",
+        ] {
+            let error = super::validate_infobase_form(&infobase(yaml)).expect_err(yaml);
+            assert!(
+                matches!(error, ConfigValidationError::StandaloneDeclaresNoWay),
+                "{yaml}: {error}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("infobase.connection")
+                    && message.contains("infobase.standalone.gate"),
+                "{message}"
+            );
+        }
+        assert!(matches!(
+            super::validate_infobase_form(&infobase("standalone:\n  gate: srv:1543\n")),
+            Err(ConfigValidationError::StandaloneExchangeMissing)
+        ));
     }
 
     /// Три вопроса по порядку: секция первична, строка рядом с ней — серверный адрес.
@@ -2956,6 +4030,34 @@ mod tests {
         }
     }
 
+    /// Управляющий символ в строке соединения — отказ до запуска платформы, и у файловой, и у
+    /// серверной формы, и на краю строки, который разбор отрезал бы; отказ называет ключ и
+    /// код символа, но не значение (#638).
+    #[test]
+    fn a_connection_with_a_control_character_is_refused_without_its_value() {
+        for (connection, code) in [
+            ("File=/srv/secret-ib\nUsr=admin", 0x0A),
+            ("File=/srv/secret-ib\0", 0x00),
+            ("File=/srv/secret-ib\r", 0x0D),
+            ("Srvr=srv;Ref=secret-ib\u{1b}", 0x1B),
+        ] {
+            let section = crate::config::model::InfobaseConfig::file(connection.to_owned());
+            let error = super::validate_infobase_form(&section).expect_err(connection);
+            assert!(
+                matches!(
+                    error,
+                    ConfigValidationError::ConnectionHasControlCharacter { code: found } if found == code
+                ),
+                "{connection:?}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("infobase.connection"), "{message}");
+            assert!(message.contains(&format!("U+{code:04X}")), "{message}");
+            assert!(!message.contains("secret-ib"), "{message}");
+        }
+        assert!(crate::platform::connection::control_character("File=/srv/ib").is_none());
+    }
+
     /// Третий ответ — кластер — получает только строка серверной формы; канонические
     /// формы платформы (завершающая `;`, кавычки) проходят.
     #[test]
@@ -2984,6 +4086,129 @@ mod tests {
         }
     }
 
+    fn managed_infobase(
+        yaml_dbms: crate::config::model::InfobaseDbmsConfig,
+    ) -> crate::config::model::InfobaseConfig {
+        let mut infobase = crate::config::model::InfobaseConfig::file(String::new());
+        infobase.cluster = Some(crate::config::model::InfobaseClusterConfig {
+            managed: Some(crate::config::model::ManagedServerConfig::default()),
+            ..Default::default()
+        });
+        infobase.dbms = Some(yaml_dbms);
+        infobase
+    }
+
+    fn managed_dbms() -> crate::config::model::InfobaseDbmsConfig {
+        crate::config::model::InfobaseDbmsConfig {
+            managed: Some(crate::config::model::ManagedDbmsConfig::default()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_managed_dbms_refuses_every_access_field_by_its_name() {
+        for (field, dbms) in [
+            (
+                "kind",
+                crate::config::model::InfobaseDbmsConfig {
+                    kind: Some("PostgreSQL".into()),
+                    ..managed_dbms()
+                },
+            ),
+            (
+                "server",
+                crate::config::model::InfobaseDbmsConfig {
+                    server: Some("h".into()),
+                    ..managed_dbms()
+                },
+            ),
+            (
+                "user",
+                crate::config::model::InfobaseDbmsConfig {
+                    user: Some("u".into()),
+                    ..managed_dbms()
+                },
+            ),
+            (
+                "password",
+                crate::config::model::InfobaseDbmsConfig {
+                    password: Some("p".into()),
+                    ..managed_dbms()
+                },
+            ),
+        ] {
+            let error = super::validate_managed_declarations(&managed_infobase(dbms)).unwrap_err();
+            assert!(
+                matches!(error, ConfigValidationError::ManagedDbmsWithAccessField { field: f } if f == field),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_dbms_needs_a_managed_server_beside_it() {
+        let mut infobase = crate::config::model::InfobaseConfig::file(String::new());
+        infobase.connection = "Srvr=srv;Ref=demo".to_owned();
+        infobase.dbms = Some(managed_dbms());
+        assert!(matches!(
+            super::validate_managed_declarations(&infobase),
+            Err(ConfigValidationError::ManagedDbmsNeedsManagedServer)
+        ));
+        assert!(super::validate_managed_declarations(&managed_infobase(managed_dbms())).is_ok());
+    }
+
+    #[test]
+    fn a_managed_cluster_declares_no_connection() {
+        let mut infobase = managed_infobase(managed_dbms());
+        infobase.connection = "Srvr=srv;Ref=demo".to_owned();
+        assert!(matches!(
+            super::validate_managed_declarations(&infobase),
+            Err(ConfigValidationError::ManagedClusterWithConnection)
+        ));
+    }
+
+    #[test]
+    fn a_projected_connection_of_the_managed_cluster_is_not_a_declared_one() {
+        let mut infobase = managed_infobase(managed_dbms());
+        infobase.connection = "Srvr=127.0.0.1:24001;Ref=demo".to_owned();
+        infobase.connection_projected = true;
+        assert!(super::validate_managed_declarations(&infobase).is_ok());
+    }
+
+    #[test]
+    fn a_managed_standalone_names_exactly_one_storage() {
+        let standalone = |db_path: Option<&str>, dbms| {
+            let mut infobase = crate::config::model::InfobaseConfig::file(String::new());
+            infobase.standalone = Some(crate::config::model::StandaloneConfig {
+                managed: Some(crate::config::model::ManagedServerConfig {
+                    name: Some("demo".to_owned()),
+                    db_path: db_path.map(std::path::PathBuf::from),
+                }),
+                gate: None,
+                host_fingerprint: None,
+                exchange: None,
+            });
+            infobase.dbms = dbms;
+            super::validate_managed_declarations(&infobase)
+        };
+        assert!(standalone(Some("ib"), None).is_ok());
+        assert!(standalone(None, Some(managed_dbms())).is_ok());
+        for refused in [
+            standalone(None, None),
+            standalone(Some("ib"), Some(managed_dbms())),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(ConfigValidationError::ManagedStandaloneStorage)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_managed_server_is_a_valid_neighbour_of_the_selected_base() {
+        assert!(super::validate_infobase_form(&managed_infobase(managed_dbms())).is_ok());
+    }
+
     #[test]
     fn file_connection_rejects_dbms_contract() {
         let base = tempdir().expect("base");
@@ -2992,6 +4217,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3003,7 +4229,10 @@ mod tests {
             ),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3011,7 +4240,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3032,6 +4260,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -3040,7 +4269,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "Logs".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3048,7 +4280,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3067,6 +4298,7 @@ mod tests {
         let work = tempdir().expect("work");
 
         let config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Edt,
@@ -3075,12 +4307,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: std::path::PathBuf::from("missing-path"),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3101,6 +4335,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3109,7 +4344,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3117,7 +4355,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3139,6 +4376,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = |allowed: &str| AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3147,7 +4385,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3155,7 +4396,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: crate::config::model::McpConfig {
                 http: crate::config::model::McpHttpConfig {
@@ -3189,6 +4429,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let config = |fingerprint: &str| AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3197,7 +4438,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3205,7 +4449,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 designer_agent: crate::config::model::DesignerAgentConfig {
                     attach: Some("127.0.0.1:1543".to_owned()),
@@ -3245,6 +4488,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3253,7 +4497,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3261,7 +4508,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3433,11 +4679,7 @@ mod tests {
         let base = tempdir().expect("base");
         let work = tempdir().expect("work");
         let source_dir = base.path().join("src");
-        let tool_source = work
-            .path()
-            .join("designer")
-            .join("tool-extensions")
-            .join("client_mcp");
+        let tool_source = work.path().join("tool-extensions").join("client_mcp");
         write_native_edt_project(
             &source_dir,
             "main",
@@ -3568,6 +4810,7 @@ mod tests {
         std::fs::create_dir_all(&source_dir).expect("source dir");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3576,7 +4819,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3584,7 +4830,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3618,6 +4863,7 @@ mod tests {
         std::fs::write(&params, "{}").expect("params");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3626,7 +4872,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3634,7 +4883,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3664,6 +4912,7 @@ mod tests {
         std::fs::write(&params, "{}").expect("params");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3672,7 +4921,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3680,7 +4932,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),
@@ -3717,6 +4968,7 @@ mod tests {
         std::fs::write(&params, "{}").expect("params");
 
         let mut config = AppConfig {
+            local_path: base.path().join(".local"),
             base_path: base.path().to_path_buf(),
             work_path: work.path().to_path_buf(),
             format: SourceFormat::Designer,
@@ -3725,7 +4977,10 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: source_dir
@@ -3733,7 +4988,6 @@ mod tests {
                     .expect("relative")
                     .to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: Default::default(),
             tests: TestsConfig::default(),

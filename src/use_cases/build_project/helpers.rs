@@ -7,17 +7,16 @@ use crate::change_detection::hash_storage::HashStorage;
 use crate::change_detection::partial_load::{self, LoadDecision};
 use crate::config::model::{AppConfig, SourceSetConfig, SourceSetPurpose};
 use crate::domain::build::{BuildMode, BuildResult, BuildStep};
+use crate::domain::progress::ProgressPhase;
 use crate::domain::source_set::SourceSetContext;
 use crate::platform::designer::DesignerDsl;
-use crate::platform::ibcmd::{IbcmdConnection, IbcmdDsl, IbcmdError};
+use crate::platform::ibcmd::IbcmdError;
 use crate::platform::process::ProcessRunner;
 use crate::platform::result::PlatformCommandResult;
 use crate::support::error::AppError;
-use crate::support::temp::platform_logs_dir;
 use crate::use_cases::build_progress::log_build_step_timeline;
 use crate::use_cases::build_progress::{log_timeline_stage, TimelineStageStatus};
-use crate::use_cases::context::{ExecutionContext, InterruptionSafetyClass};
-use crate::use_cases::ibcmd_diagnostics::format_ibcmd_failure_details;
+use crate::use_cases::context::{shell_word, ExecutionContext, InterruptionSafetyClass};
 use crate::use_cases::interruption;
 use tracing::debug;
 
@@ -27,6 +26,37 @@ pub(super) type AnalysisByName =
 pub(super) enum StepCommit {
     Prepared(PreparedStateUpdate),
     RescanFull { recover_storage: bool },
+}
+
+/// Чем кончилось применение после удачной загрузки набора.
+pub(super) enum AfterLoad {
+    Applied,
+    /// `push --no-apply`: загружено, применение отложено до `apply`.
+    Deferred,
+    /// Загрузка удалась, применение нет: загруженное запоминается как непринятое
+    /// (`INV.USE-CASES.A-PUSH-WHOSE-APPLY-FAILED-KEEPS-THE-LOAD`).
+    Failed(AppError),
+}
+
+impl AfterLoad {
+    pub(super) const fn applied(&self) -> bool {
+        matches!(self, Self::Applied)
+    }
+
+    /// Признак записи поколения после этой загрузки.
+    pub(super) const fn mark(&self) -> crate::use_cases::agent_session::ApplyMark {
+        if self.applied() {
+            crate::use_cases::agent_session::ApplyMark::Applied
+        } else {
+            crate::use_cases::agent_session::ApplyMark::Unapplied
+        }
+    }
+}
+
+/// Удачная загрузка набора: предупреждения шага и исход применения после неё.
+pub(super) struct Loaded {
+    pub(super) warnings: Vec<String>,
+    pub(super) apply: AfterLoad,
 }
 
 pub(super) enum StepPlan {
@@ -42,12 +72,44 @@ pub(super) enum StepPlan {
     },
 }
 
+/// Text of a change-detection failure for the response, with the ways out it has.
+///
+/// Foreign memory is left by a full pull or a full push of the same source set against the
+/// same base; the commands carry the global keys of this run, so the advice run as written
+/// does not dump or load another base or another project.
+pub(super) fn change_detection_failure(
+    error: &analyzer::ChangeDetectionError,
+    context: &ExecutionContext,
+) -> Result<String, AppError> {
+    Ok(match error {
+        analyzer::ChangeDetectionError::Interrupted => {
+            return Err(
+                interruption::pending_interruption_error(context, "during source analysis")
+                    .unwrap_or_else(|| {
+                        AppError::Runtime(
+                            "source analysis interrupted without a command cancellation".to_owned(),
+                        )
+                    }),
+            )
+        }
+        analyzer::ChangeDetectionError::ForeignMemory { source_set, .. } => {
+            format!(
+                "{error}. If the infobase holds the right state, run a full pull {}, which replaces the directory of source-set '{source_set}' and discards its uncommitted changes, to record it; if the source directory does, run {}, which loads it whole and replaces the configuration in the infobase",
+                context.advised_pull_force(source_set),
+                context.advised_command(&format!("push {} --force", shell_word(source_set))),
+            )
+        }
+        analyzer::ChangeDetectionError::StorageHard { .. }
+        | analyzer::ChangeDetectionError::ConcurrentStateModified { .. }
+        | analyzer::ChangeDetectionError::HiddenByGit { .. } => error.to_string(),
+    })
+}
+
 pub(super) fn plan_configurator_load_step(
     source_set: &SourceSetConfig,
     source_context: &SourceSetContext,
     full_rebuild: bool,
     analysis_by_name: Option<&AnalysisByName>,
-    partial_load_threshold: usize,
 ) -> Result<StepPlan, analyzer::ChangeDetectionError> {
     if full_rebuild {
         return Ok(StepPlan::Execute {
@@ -66,9 +128,8 @@ pub(super) fn plan_configurator_load_step(
         .expect("every source-set must have an analysis result")?;
     Ok(plan_configurator_load_from_analysis(
         source_set,
-        source_context.path(),
+        source_context,
         outcome,
-        partial_load_threshold,
     ))
 }
 
@@ -80,7 +141,7 @@ pub(super) fn plan_edt_export_step(
     if full_rebuild {
         return Ok(StepPlan::Execute {
             mode: BuildMode::EdtExport,
-            message: "forced EDT export (--full-rebuild)".to_owned(),
+            message: "forced EDT export (--full)".to_owned(),
             partial_paths: None,
             commit: StepCommit::RescanFull {
                 recover_storage: true,
@@ -111,7 +172,7 @@ pub(super) fn plan_edt_export_step(
             );
             log_timeline_stage(
                 &source_set.name,
-                "changes",
+                ProgressPhase::Inspect,
                 "fallback to full export/load after recoverable issue",
                 TimelineStageStatus::Succeeded,
             );
@@ -142,8 +203,8 @@ pub(super) fn plan_generated_designer_load_step(
     designer_context: &SourceSetContext,
     full_rebuild: bool,
     edt_stage_skipped: bool,
-    partial_load_threshold: usize,
     work_path: &Path,
+    interrupted: &mut dyn FnMut() -> bool,
 ) -> Result<StepPlan, analyzer::ChangeDetectionError> {
     if edt_stage_skipped && !designer_context.path().exists() {
         return Ok(StepPlan::Skip {
@@ -155,7 +216,7 @@ pub(super) fn plan_generated_designer_load_step(
     if full_rebuild {
         return Ok(StepPlan::Execute {
             mode: BuildMode::Full,
-            message: "full load from EDT export (--full-rebuild)".to_owned(),
+            message: "full load from EDT export (--full)".to_owned(),
             partial_paths: None,
             commit: StepCommit::RescanFull {
                 recover_storage: true,
@@ -163,20 +224,18 @@ pub(super) fn plan_generated_designer_load_step(
         });
     }
 
-    let outcome = analyzer::analyze_context(designer_context, work_path).outcome?;
+    let outcome = analyzer::analyze_context(designer_context, work_path, interrupted).outcome?;
     Ok(plan_generated_designer_load_from_analysis(
         source_set,
-        designer_context.path(),
+        designer_context,
         outcome,
-        partial_load_threshold,
     ))
 }
 
 fn plan_configurator_load_from_analysis(
     source_set: &SourceSetConfig,
-    context_path: &Path,
+    source_context: &SourceSetContext,
     outcome: AnalysisOutcome,
-    partial_load_threshold: usize,
 ) -> StepPlan {
     match outcome {
         AnalysisOutcome::NoChanges => {
@@ -197,7 +256,7 @@ fn plan_configurator_load_from_analysis(
             );
             log_timeline_stage(
                 &source_set.name,
-                "changes",
+                ProgressPhase::Inspect,
                 "fallback to full load after recoverable issue",
                 TimelineStageStatus::Succeeded,
             );
@@ -215,10 +274,9 @@ fn plan_configurator_load_from_analysis(
             log_change_analysis(source_set.name.as_str(), &changes);
             plan_partial_or_full_load(
                 source_set,
-                context_path,
+                source_context,
                 changes,
                 prepared,
-                partial_load_threshold,
                 LoadPlanSource::Configurator,
             )
         }
@@ -227,9 +285,8 @@ fn plan_configurator_load_from_analysis(
 
 fn plan_generated_designer_load_from_analysis(
     source_set: &SourceSetConfig,
-    context_path: &Path,
+    source_context: &SourceSetContext,
     outcome: AnalysisOutcome,
-    partial_load_threshold: usize,
 ) -> StepPlan {
     match outcome {
         AnalysisOutcome::NoChanges => {
@@ -250,7 +307,7 @@ fn plan_generated_designer_load_from_analysis(
             );
             log_timeline_stage(
                 &source_set.name,
-                "changes",
+                ProgressPhase::Inspect,
                 "fallback to full load after recoverable issue",
                 TimelineStageStatus::Succeeded,
             );
@@ -268,10 +325,9 @@ fn plan_generated_designer_load_from_analysis(
             log_change_analysis(source_set.name.as_str(), &changes);
             plan_partial_or_full_load(
                 source_set,
-                context_path,
+                source_context,
                 changes,
                 prepared,
-                partial_load_threshold,
                 LoadPlanSource::GeneratedDesigner,
             )
         }
@@ -306,22 +362,17 @@ impl LoadPlanSource {
 
 fn plan_partial_or_full_load(
     source_set: &SourceSetConfig,
-    context_path: &Path,
+    source_context: &SourceSetContext,
     changes: Vec<analyzer::FileChange>,
     prepared: PreparedStateUpdate,
-    partial_load_threshold: usize,
     source: LoadPlanSource,
 ) -> StepPlan {
-    let decision = if source.forces_full_for_extension()
-        && source_set.purpose == SourceSetPurpose::Extension
-    {
-        debug!(
-            source_set = source_set.name.as_str(),
-            "generated designer change analysis decision: forcing full load for EDT extension source-set"
-        );
+    let edt_extension =
+        source.forces_full_for_extension() && source_set.purpose == SourceSetPurpose::Extension;
+    let decision = if edt_extension || nothing_to_compare(&changes, &prepared) {
         LoadDecision::Full
     } else {
-        partial_load::decide(&changes, context_path, partial_load_threshold)
+        partial_load::decide_for_source_set(&changes, source_context)
     };
 
     match decision {
@@ -329,7 +380,6 @@ fn plan_partial_or_full_load(
             debug!(
                 source_set = source_set.name.as_str(),
                 partial_file_count = paths.len(),
-                threshold = partial_load_threshold,
                 "{}",
                 source.partial_log_message()
             );
@@ -345,23 +395,42 @@ fn plan_partial_or_full_load(
         LoadDecision::Full => {
             debug!(
                 source_set = source_set.name.as_str(),
-                threshold = partial_load_threshold,
                 "{}",
                 source.full_log_message()
             );
             StepPlan::Execute {
                 mode: BuildMode::Full,
-                message: if source.forces_full_for_extension()
-                    && source_set.purpose == SourceSetPurpose::Extension
-                {
-                    "full load required for EDT extension source-set".to_owned()
+                message: if edt_extension {
+                    "full load required for EDT extension source-set"
                 } else {
-                    "full load selected by partial-load rules".to_owned()
-                },
+                    "full load selected by partial-load rules"
+                }
+                .to_owned(),
                 partial_paths: None,
                 commit: StepCommit::Prepared(prepared),
             }
         }
+    }
+}
+
+/// When the prior snapshot has no entries, every current file is new.
+/// A warm snapshot with one added file can still be loaded partially.
+fn nothing_to_compare(changes: &[analyzer::FileChange], prepared: &PreparedStateUpdate) -> bool {
+    changes.len() == prepared.scanned_files
+        && changes
+            .iter()
+            .all(|change| change.kind == analyzer::ChangeKind::Added)
+}
+
+/// Загрузит ли набор целиком по разбору его изменений, ещё до правил частичной загрузки:
+/// разбор без памяти о каталоге (`Fallback`) или снимок, с которым нечего сравнить. По этому
+/// признаку отправка выбирает исполнителя (#559); план шага строит
+/// [`plan_configurator_load_step`] по тому же разбору.
+pub(super) fn loads_whole(outcome: &AnalysisOutcome) -> bool {
+    match outcome {
+        AnalysisOutcome::Fallback => true,
+        AnalysisOutcome::Changes { changes, prepared } => nothing_to_compare(changes, prepared),
+        AnalysisOutcome::NoChanges => false,
     }
 }
 
@@ -380,7 +449,7 @@ pub(super) fn log_change_analysis(source_set_name: &str, changes: &[analyzer::Fi
 
     log_timeline_stage(
         source_set_name,
-        "changes",
+        ProgressPhase::Inspect,
         &format!(
             "Изменения: найдено {} (новых {added}, изменено {modified}, удалено {deleted})",
             changes.len()
@@ -401,6 +470,29 @@ pub(super) fn push_build_step(
         source_set: source_set_name.to_owned(),
         mode,
         ok,
+        applied: false,
+        message: Some(message),
+        duration_ms,
+    };
+    log_build_step_timeline(&step);
+    steps.push(step);
+}
+
+/// Удачный шаг, который загрузил набор или применил его непринятое: `applied` — дошло ли
+/// до конфигурации базы данных.
+pub(super) fn push_loaded_step(
+    steps: &mut Vec<BuildStep>,
+    source_set_name: &str,
+    mode: BuildMode,
+    applied: bool,
+    message: String,
+    duration_ms: u64,
+) {
+    let step = BuildStep {
+        source_set: source_set_name.to_owned(),
+        mode,
+        ok: true,
+        applied,
         message: Some(message),
         duration_ms,
     };
@@ -413,17 +505,19 @@ pub(super) fn commit_full_rescan(
     work_path: &Path,
     recover_storage: bool,
 ) -> Result<(), AppError> {
-    match analyzer::rescan_and_commit_full(context, work_path) {
+    match crate::use_cases::source_changes::rescan_and_commit_full(context, work_path) {
         Ok(()) => Ok(()),
         Err(_error) if recover_storage && storage_needs_recovery(context, work_path) => {
-            let storage_path = context.storage_path(work_path);
+            let Some(storage_path) = context.storage_path(work_path) else {
+                return Ok(());
+            };
             remove_storage_path(&storage_path).map_err(|remove_error| {
                 AppError::Runtime(format!(
                     "failed to remove corrupt storage '{}': {remove_error}",
                     storage_path.display()
                 ))
             })?;
-            analyzer::rescan_and_commit_full(context, work_path)
+            crate::use_cases::source_changes::rescan_and_commit_full(context, work_path)
                 .map_err(|retry_error| AppError::Runtime(retry_error.to_string()))
         }
         Err(error) => Err(AppError::Runtime(error.to_string())),
@@ -456,7 +550,9 @@ pub(super) fn commit_step_state(
 }
 
 fn storage_needs_recovery(context: &SourceSetContext, work_path: &Path) -> bool {
-    HashStorage::new(context.storage_path(work_path)).needs_recovery()
+    context
+        .storage_path(work_path)
+        .is_some_and(|path| HashStorage::new(path).needs_recovery())
 }
 
 pub(super) fn remove_storage_path(path: &Path) -> std::io::Result<()> {
@@ -482,12 +578,7 @@ pub(super) fn build_designer_dsl<'a>(
     action: &str,
     safety: InterruptionSafetyClass,
 ) -> Result<DesignerDsl<'a>, AppError> {
-    let log_dir = platform_logs_dir(&config.work_path).map_err(|error| {
-        AppError::Runtime(format!("failed to create platform logs dir: {error}"))
-    })?;
-    let log_file = log_dir.join(format!(
-        "build-{step_index:02}-{source_set_name}-{action}.log"
-    ));
+    let log_file = designer_log_file(config, source_set_name, step_index, action)?;
 
     Ok(DesignerDsl::new(
         binary.to_path_buf(),
@@ -498,21 +589,17 @@ pub(super) fn build_designer_dsl<'a>(
     ))
 }
 
-pub(super) fn build_ibcmd_dsl<'a>(
-    context: &ExecutionContext,
+/// Журнал Конфигуратора у шага набора: `build-<номер>-<набор>-<действие>.log`.
+pub(super) fn designer_log_file(
     config: &AppConfig,
-    binary: &Path,
-    runner: &'a dyn ProcessRunner,
-    safety: InterruptionSafetyClass,
-) -> Result<IbcmdDsl<'a>, AppError> {
-    let connection = IbcmdConnection::from_infobase(&config.infobase).map_err(map_ibcmd_error)?;
-
-    Ok(IbcmdDsl::new(
-        binary.to_path_buf(),
-        connection,
-        runner,
-        context.process_policy(safety, None),
-    ))
+    source_set_name: &str,
+    step_index: usize,
+    action: &str,
+) -> Result<PathBuf, AppError> {
+    crate::use_cases::generation_reader::designer_log_file(
+        config,
+        &format!("build-{step_index:02}-{source_set_name}-{action}"),
+    )
 }
 
 pub(super) fn map_ibcmd_error(error: IbcmdError) -> AppError {
@@ -526,21 +613,15 @@ pub(super) fn interruption_before_safe_point(
     interruption::interruption_before_safe_point(context, safe_point)
 }
 
-pub(super) fn deferred_interruption_warning(
-    action: &str,
-    result: &PlatformCommandResult,
-) -> Option<String> {
-    interruption::deferred_process_interruption_warning(
-        &format!("{action} completed successfully"),
-        result,
-    )
-}
-
-pub(super) fn merge_step_message(message: String, warnings: &[String]) -> String {
-    if warnings.is_empty() {
-        message
-    } else {
-        format!("{message}; {}", warnings.join("; "))
+/// Предмет применения для набора.
+pub(super) fn apply_subject(
+    source_set: &SourceSetConfig,
+) -> crate::use_cases::apply::act::Subject<'_> {
+    crate::use_cases::apply::act::Subject {
+        kind: crate::use_cases::apply::act::SubjectKind::SourceSet,
+        name: &source_set.name,
+        extension: extension_name(source_set),
+        timeline: &source_set.name,
     }
 }
 
@@ -557,20 +638,12 @@ pub(crate) fn ensure_platform_success(
     source_set: &SourceSetConfig,
     result: &PlatformCommandResult,
 ) -> Result<(), AppError> {
-    if result.process.exit_code == 0 {
-        return Ok(());
-    }
-
-    Err(AppError::Platform(format_ibcmd_failure_details(
+    crate::use_cases::ibcmd_diagnostics::ensure_succeeded(
         action,
         "source-set",
         &source_set.name,
-        result.process.exit_code,
-        &result.process.stdout,
-        &result.process.stderr,
-        result.platform_log.as_deref(),
-        result.platform_log_path.as_deref(),
-    )))
+        result,
+    )
 }
 
 pub(super) fn fail_with_remaining_steps(
@@ -602,11 +675,13 @@ pub(super) fn fail_with_remaining_steps(
     }
 
     BuildResult {
+        detection: Default::default(),
         provider: None,
         provider_dispatched: false,
         ok: false,
         steps: completed_steps,
         duration_ms: started.elapsed().as_millis() as u64,
+        sessions: None,
     }
 }
 
@@ -630,5 +705,52 @@ pub(super) fn fail_from_source_set_index(
         failed_source_set,
         failed_mode,
         message,
+    )
+}
+
+/// Поколение базы для набора, прочитанное Конфигуратором (`/GetConfigGenerationID`).
+/// После отмены новый процесс не запускается: ответа нет.
+pub(super) fn read_designer_generation(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    binary: &Path,
+    runner: &dyn ProcessRunner,
+    source_set: &SourceSetConfig,
+    step_index: usize,
+) -> Result<Option<String>, AppError> {
+    use crate::use_cases::generation_reader::{
+        designer_log_file, read_generation, GenerationProcess,
+    };
+    read_generation(
+        context,
+        config,
+        || {
+            Ok(GenerationProcess::Designer {
+                binary,
+                runner,
+                log_file: designer_log_file(
+                    config,
+                    &format!("build-{step_index:02}-{}-generation", source_set.name),
+                )?,
+            })
+        },
+        extension_name(source_set),
+    )
+}
+
+/// Поколение базы для набора, прочитанное `ibcmd config generation-id`.
+pub(super) fn read_ibcmd_generation(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    binary: &Path,
+    runner: &dyn ProcessRunner,
+    source_set: &SourceSetConfig,
+) -> Result<Option<String>, AppError> {
+    use crate::use_cases::generation_reader::{read_generation, GenerationProcess};
+    read_generation(
+        context,
+        config,
+        || Ok(GenerationProcess::Ibcmd { binary, runner }),
+        extension_name(source_set),
     )
 }

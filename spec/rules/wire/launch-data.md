@@ -1,11 +1,23 @@
 ---
 id: CTR.WIRE.LAUNCH-DATA
-version: 4
+version: 9
 artifact: docs/schemas/command-data/launch.schema.json
 check:
+  - src/use_cases/launch_app.rs::direct_managed_cluster_debug_reports_the_registered_ref
   - src/command_data.rs::generated_command_data_schemas_are_current
+  - tests/cli_launch_debug.rs::a_debug_launch_preview_attaches_the_client_to_the_debug_server
+  - tests/cli_launch_debug.rs::a_web_debug_preview_preserves_the_publication_url_and_replaces_old_debug_keys
   - tests/contract_command_data.rs::every_previewable_command_answers_in_the_form_declared_for_it
   - tests/cli_launch.rs::an_epf_wait_interrupted_after_the_client_started_answers_in_its_form
+  - tests/cli_launch.rs::thin_application_parameter_wait_preserves_values_without_execute
+  - tests/cli_launch.rs::an_application_parameter_wait_interrupted_after_start_answers_in_its_form
+  - tests/cli_launch.rs::thin_application_parameter_wait_timeout_terminates_client_group
+  - src/domain/launch.rs::legacy_epf_wait_requires_its_string_identity_and_keeps_flat_shape
+  - src/use_cases/client_mcp_readiness.rs::retains_last_tools_observation_after_reinitialize_failure_until_timeout
+  - src/use_cases/client_mcp_readiness.rs::initialize_failure_before_any_tools_observation_reports_endpoint_error
+  - src/use_cases/client_mcp_readiness.rs::newer_incomplete_tools_observation_replaces_the_previous_one
+  - src/use_cases/client_mcp_readiness.rs::fresh_complete_tools_after_reinitialize_establish_readiness
+  - src/use_cases/client_mcp_readiness.rs::cancellation_after_reinitialize_failure_keeps_observation_and_cancel_message
 ---
 
 # `data` команды `launch`
@@ -28,6 +40,38 @@ check:
 `web` — клиентским. Поле есть у каждого режима, а не только у тонкого клиента, где есть
 выбор: иначе его отсутствие пришлось бы толковать. `url` заполнен там, где адрес
 клиентский, и пароль из userinfo в нём замаскирован.
+
+Ожидание тонкого клиента с явным `--c=<value>` допускается без `--execute`.
+В этом случае результат содержит `client_wait`: PID, код выхода, признак таймаута
+и пути журналов; `execute_path` отсутствует. Пустая строка — явный параметр,
+NUL отклоняется до запуска. Сочетание `--c` и `--execute <file.epf>` сохраняет
+старое `external_epf_wait` с обязательным строковым `execute_path`. Два поля
+ожидания одновременно не публикуются; preview и запуск без ожидания не содержат
+ни одного. Оба варианта проходят один жизненный цикл ожидания, отмены и завершения
+группы процессов. Прерванное после старта ожидание содержит выбранный вариант
+с `exit_code: null`, `timed_out: false`, `provider_dispatched: true`.
+
+**Что изменила версия 5.** Появилось `client_wait` — ожидание тонкого клиента
+с `--c` без `--execute`.
+
+**Что изменила версия 6.** Схема запрещает `external_epf_wait` и `client_wait`
+в одном ответе (`not: {required: [...]}`): обещание выше теперь проверяет и форма.
+
+**Что изменила версия 7.** Появилось `debug` — `{url}` сервера отладки, к которому клиент
+подключён ключом `launch --debug <url>` (`INV.CLI.A-DEBUG-LAUNCH-ATTACHES-THE-ENTERPRISE-CLIENT`).
+Без ключа поля нет.
+
+**Что изменила версия 8.** `launch web --web-debug <URL>` отдаёт в `url` адрес веб-клиента
+с параметрами отладки, а в `debug.url` — адрес сервера отладки для веб-клиента. У запуска
+`provider_dispatched` означает передачу адреса системному обработчику. Регистрацию `WEBClient`
+и срабатывание точки останова подтверждает подключённый отладчик.
+
+## Наблюдение MCP
+
+При ожидании MCP готовность подтверждает только свежий успешный `tools/list` с нужными инструментами. После неудачного ожидания `tools` и `missing_tools` описывают последний успешный ответ в этом ожидании: ошибки повторного `initialize` или `tools/list` сохраняют это диагностическое наблюдение и сообщение о недостающих инструментах. Новый успешный список заменяет предыдущий. Сохранённый список не доказывает текущую доступность endpoint и не даёт `ok: true`; отмена сохраняет собственный исход и сообщение. Если успешного списка ещё не было, сообщается ошибка доступности endpoint.
+
+При прямом запуске клиента с `--debug` на управляемый кластер `debug.infobase_alias`
+равен зарегистрированному имени базы из `Ref`.
 
 ## Пример
 

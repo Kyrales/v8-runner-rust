@@ -1,14 +1,25 @@
 ---
 id: INV.PLATFORM.EXIT-CODES-ARE-READ-IN-THE-PLATFORM-LAYER
-check: []
-gap: https://github.com/IngvarConsulting/v8-runner-rust/issues/285
+check:
+  - tests/architecture_guardrails.rs::scenarios_receive_an_outcome_not_an_exit_code
+  - tests/architecture_guardrails.rs::the_exit_code_finder_sees_every_reading_in_a_scenario
 ---
 
 # Код выхода утилиты читает слой платформы
 
 Что значит код выхода утилиты платформы, решает слой `platform`: это знание об инструменте —
 у `/CompareCfg` ноль значит «сравнение состоялось», — и живёт оно рядом с адаптером.
-Сценарий получает исход, а не код.
+Сценарий получает исход, а не код: `ProcessResult::outcome` отдаёт удачу или отказ с его
+кодом, а вердикт проверки Конфигуратора отдаёт `designer::syntax_check_status`. Сценарий
+может назвать код в тексте ответа, но не выводит из него вердикт. Обратное отображение для
+однозначных кодов держит `designer::syntax_check_outcome`; общая сессия EDT берёт оттуда
+код для своего ответа.
 
-Сегодня сценарии сравнивают код выхода с нулём сами: `configure_extensions.rs`,
-`extension_inventory.rs`, `convert_sources.rs` и `artifacts.rs` в `src/use_cases/`.
+Страж ищет прямые сравнения кода выхода, в том числе с именованной константой, и прямые
+числовые шаблоны в `match` и `if let`. Он замечает вызовы `.success()` и `NonZero*::new`,
+а также методы сравнения и знака, вызванные на самом коде. В макросах он проверяет списки
+выражений, а в `matches!` — проверяемое выражение и условие после `if`. Страж узнаёт код по
+имени `exit_code` или вызову `.code()`, не разрешает типы и имена констант в шаблонах, не
+отслеживает переименования переменных и не раскрывает макросы. Вложенные числовые
+шаблоны вроде `if let Some(0) = status.code()` и другие грамматики аргументов макросов
+вроде `vec![exit_code == 0; 1]` лежат вне его проверки.

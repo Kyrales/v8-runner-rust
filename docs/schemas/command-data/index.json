@@ -1,17 +1,69 @@
 {
   "_comment": "Порождается UPDATE_COMMAND_DATA_SCHEMAS=1 cargo test generated_command_data_schemas_are_current; руками не правится.",
   "forms": {
+    "agent hold": [
+      "agent-hold"
+    ],
+    "agent release": [
+      "agent-release"
+    ],
+    "agent status": [
+      "agent-status"
+    ],
+    "agent stop": [
+      "agent-stop"
+    ],
+    "apply": [
+      "apply"
+    ],
     "check": [
       "check"
     ],
     "clone": [
       "clone"
     ],
+    "cluster restart": [
+      "cluster-restart"
+    ],
+    "cluster start": [
+      "cluster-start"
+    ],
+    "cluster status": [
+      "cluster-status"
+    ],
+    "cluster stop": [
+      "cluster-stop"
+    ],
     "convert": [
       "convert"
     ],
+    "dbms restart": [
+      "dbms-restart"
+    ],
+    "dbms start": [
+      "dbms-start"
+    ],
+    "dbms status": [
+      "dbms-status"
+    ],
+    "dbms stop": [
+      "dbms-stop"
+    ],
+    "debug-server start": [
+      "debug-server-start"
+    ],
+    "debug-server status": [
+      "debug-server-status"
+    ],
+    "debug-server stop": [
+      "debug-server-stop"
+    ],
+    "diff": [
+      "diff"
+    ],
     "download": [
-      "download"
+      "download",
+      "download-all"
     ],
     "extensions": [
       "extensions",
@@ -19,6 +71,9 @@
     ],
     "infobase create": [
       "infobase-create"
+    ],
+    "infobase.check": [
+      "infobase-check"
     ],
     "infobase.dump": [
       "infobase-dump"
@@ -33,28 +88,77 @@
       "launch"
     ],
     "make": [
-      "make"
+      "make",
+      "make-all"
+    ],
+    "platforms": [
+      "platforms"
     ],
     "publish": [
       "publish"
     ],
     "pull": [
-      "pull"
+      "pull",
+      "pull-all",
+      "pull-merge-baseline"
     ],
     "push": [
       "push"
+    ],
+    "reset": [
+      "reset"
+    ],
+    "sessions allow": [
+      "sessions-allow"
+    ],
+    "sessions deny": [
+      "sessions-deny"
+    ],
+    "sessions list": [
+      "sessions-list"
+    ],
+    "sessions terminate": [
+      "sessions-terminate"
+    ],
+    "standalone restart": [
+      "standalone-restart"
+    ],
+    "standalone start": [
+      "standalone-start"
+    ],
+    "standalone status": [
+      "standalone-status"
+    ],
+    "standalone stop": [
+      "standalone-stop"
+    ],
+    "status": [
+      "status"
     ],
     "test": [
       "test"
     ],
     "tools download": [
-      "tools-download"
+      "tools-download",
+      "tools-download-cache-only"
     ],
     "upload": [
       "upload"
     ],
     "version": [
       "version"
+    ],
+    "web restart": [
+      "web-restart"
+    ],
+    "web start": [
+      "web-start"
+    ],
+    "web status": [
+      "web-status"
+    ],
+    "web stop": [
+      "web-stop"
     ]
   },
   "shared": [

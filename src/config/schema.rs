@@ -27,6 +27,16 @@ pub fn local_config_schema_url() -> String {
 pub fn main_config_schema_json() -> Value {
     let mut schema = serde_json::to_value(schema_for!(MainConfigSchema)).expect("schema json");
     set_schema_id(&mut schema, &main_config_schema_url());
+    // The deprecated project infobase shares the local syntax except for this machine-local choice.
+    if let Some(properties) = schema_object_mut(&mut schema, &["InfobaseSchema"])
+        .and_then(|definition| definition.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        properties.remove("debug");
+    }
+    if let Some(definitions) = schema.get_mut("$defs").and_then(Value::as_object_mut) {
+        definitions.remove("InfobaseDebugConfig");
+    }
     add_tool_extension_schema_constraints(&mut schema);
     add_numeric_runtime_bounds(&mut schema);
     schema
@@ -217,13 +227,6 @@ fn add_numeric_runtime_bounds(schema: &mut Value) {
     );
     set_numeric_bounds(
         schema,
-        &["BuildSchema"],
-        "partialLoadThreshold",
-        Some(1),
-        None,
-    );
-    set_numeric_bounds(
-        schema,
         &["EdtCliSchema"],
         "startup_timeout_ms",
         Some(1),
@@ -333,8 +336,27 @@ where
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MainConfigSchema {
-    /// Working directory for generated state, logs, temporary files, and hash storages.
-    work_path: PathBuf,
+    /// Working directory for what the runner can compute again: logs, temporary files, the
+    /// dump stage, caches. Relative to the directory of v8project.yaml; `.build/v8-runner` by
+    /// default. The memory of the infobase lives under localPath, not here.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PathBuf")]
+    work_path: Option<PathBuf>,
+    /// Directory of the personal state of this checkout: data of managed stands and the
+    /// default file infobase. Deleting workPath leaves it intact. Relative to the directory of
+    /// v8project.yaml; `.local` by default. It must not hold that directory or a source set,
+    /// and must not overlap workPath or infobase.standalone.exchange.dir.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PathBuf")]
+    local_path: Option<PathBuf>,
     /// Source format used by project source sets when a nested source does not override it.
     #[serde(
         default,
@@ -367,10 +389,21 @@ struct MainConfigSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     infobases: Option<BTreeMap<String, InfobaseSchema>>,
+    /// `working-copy` живёт в местном слое: в опубликованную схему проектного файла он не
+    /// входит, поле есть только ради проверки слитого корня.
+    #[serde(
+        rename = "working-copy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(skip)]
+    working_copy: Option<PathBuf>,
     /// Project source sets to build, test, dump, or materialize.
     #[serde(rename = "source-set", default)]
     source_sets: Vec<SourceSetSchema>,
-    /// Settings of `push`: how sources reach the infobase.
+    /// Settings of `push`: how sources reach the infobase. The section takes no keys today:
+    /// `partialLoadThreshold` is refused by name — delete the line; a full load on demand
+    /// is `push --full`.
     #[serde(
         default,
         deserialize_with = "deserialize_non_null_optional",
@@ -425,6 +458,16 @@ struct LocalOverlayConfigSchema {
     )]
     #[schemars(with = "PathBuf")]
     work_path: Option<PathBuf>,
+    /// Machine-local directory of the personal state of this checkout: data of managed stands
+    /// and the default file infobase. Relative to the directory of v8project.yaml.
+    #[serde(
+        rename = "localPath",
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PathBuf")]
+    local_path: Option<PathBuf>,
     /// Infobases of this checkout by name, like remotes of a repository; commands work
     /// with `origin` unless `--infobase` names another one. A name is a plain identifier:
     /// it becomes a directory under workPath.
@@ -438,6 +481,17 @@ struct LocalOverlayConfigSchema {
         extend("propertyNames" = json!({ "pattern": INFOBASE_NAME_PATTERN }))
     )]
     infobases: Option<BTreeMap<String, InfobaseSchema>>,
+    /// The working copy this checkout acts as for the owner marker of a file infobase: a
+    /// generated projection names the checkout it was made from, which must declare the
+    /// same infobase. A relative path is resolved against this file's directory.
+    #[serde(
+        rename = "working-copy",
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PathBuf")]
+    working_copy: Option<PathBuf>,
     /// One-cycle synonym for `infobases.origin`.
     #[deprecated = "declare the infobase as infobases.origin"]
     #[serde(
@@ -521,6 +575,16 @@ struct ProvidersSchema {
     #[deprecated = "name the executor by its command: providers.push"]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build: Option<ProviderSchema>,
+    /// Executor for `apply`: the same row as `push`, set apart for when the apply should go
+    /// another way than the load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apply: Option<ProviderSchema>,
+    /// Executor for `reset`: the Designer `/RollbackCfg` or `ibcmd config reset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset: Option<ProviderSchema>,
+    /// Executor for `diff` on a file infobase. Comparison reports require Designer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diff: Option<ProviderSchema>,
     /// Executor for `upload`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upload: Option<ProviderSchema>,
@@ -563,15 +627,13 @@ struct ProvidersSchema {
         skip_serializing_if = "Option::is_none"
     )]
     infobase_restore: Option<ProviderSchema>,
-    /// Executor for `syntax`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    syntax: Option<ProviderSchema>,
     /// Executor for `make`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     make: Option<ProviderSchema>,
-    /// Executor for `publish`. Accepted by the schema so validation can say the operation has no choice.
+    /// Executor for the package directions of `convert`. Accepted by the schema so validation
+    /// can say the operation has no choice while `ibcmd` is its only executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    publish: Option<ProviderSchema>,
+    convert: Option<ProviderSchema>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -594,7 +656,12 @@ struct InfobaseSchema {
     /// Client address and web-server publication settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web: Option<InfobaseWebSchema>,
-    /// Standalone server reached through its SSH gate; declares the target kind.
+    /// Native debugger endpoint chosen in the local profile for this infobase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debug: Option<crate::config::model::InfobaseDebugConfig>,
+    /// Standalone server (`ibsrv`); declares the target kind. The Designer reaches it by
+    /// `connection` — the direct gate `Srvr=<host>:<port>;Ref=<name>`; the agent by its SSH
+    /// `gate`. At least one of the two is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     standalone: Option<InfobaseStandaloneSchema>,
     /// The cluster around a server infobase: the administration server (`ras`) address and
@@ -609,9 +676,19 @@ struct InfobaseSchema {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct InfobaseStandaloneSchema {
+    /// The runner starts this server itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<ManagedServerSchema>,
     /// `host:port` or `[v6]:port` of the server's SSH gate (`ibsrv --enable-ssh-gate`); the
-    /// port is required — `ibsrv` listens on 1543 unless told otherwise.
-    gate: String,
+    /// port is required — `ibsrv` listens on 1543 unless told otherwise. Optional when
+    /// `connection` declares the direct gate: the agent then is not offered.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    gate: Option<String>,
     /// SHA256 fingerprint the gate must present, as `SHA256:<base64>`.
     #[serde(
         default,
@@ -621,7 +698,9 @@ struct InfobaseStandaloneSchema {
     #[schemars(with = "String")]
     host_fingerprint: Option<String>,
     /// How files travel between the runner and the gate user's directory: `sftp` through
-    /// the gate, or `{ dir: … }` — that directory as the runner sees it.
+    /// the gate, or `{ dir: … }` — that directory as the runner sees it. Required when
+    /// `gate` is declared without `connection`; the Designer by the direct gate reads and
+    /// writes files on the runner's side and needs no channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exchange: Option<InfobaseStandaloneExchangeSchema>,
 }
@@ -660,6 +739,9 @@ enum WebServerKindSchema {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InfobaseWebSchema {
+    /// Publish to a private Apache for a local file infobase or a managed cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<bool>,
     /// Web server to publish on with `v8-runner publish`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<WebServerKindSchema>,
@@ -678,6 +760,13 @@ struct InfobaseWebSchema {
     /// Address a client or a browser opens the infobase at; `launch web` uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    /// Direct HTTP debugger address used by the publication and web client.
+    #[serde(
+        default,
+        rename = "debugger-url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    debugger_url: Option<crate::domain::launch::DebuggerUrl>,
 }
 
 /// The cluster section of a server infobase: three credential levels lie side by side in
@@ -685,8 +774,14 @@ struct InfobaseWebSchema {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InfobaseClusterSchema {
-    /// Administration server (`ras`) address as `host[:port]` — an IPv6 address in
-    /// brackets. It goes to `rac` as is, so the port default (1545) stays with the platform.
+    /// The runner starts this cluster itself; `connection` is not declared next to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<ManagedServerSchema>,
+    /// Administration server (`ras`) address as `host[:port]`, the host a name or an IPv4
+    /// address: `rac` and `ras` accept nothing else, so an IPv6 address is refused. It goes
+    /// to `rac` as is, so the port default (1545) stays with the platform. Left empty, the
+    /// runner is to start its own `ras` against `agent.address` or the host of `Srvr=` and
+    /// refuse an IPv6 host there (#213); validation does not check `Srvr=` for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ras: Option<String>,
     /// Cluster administrator name; `sessions` (#212) and `infobase create` in a cluster (#204)
@@ -706,7 +801,8 @@ struct InfobaseClusterSchema {
 #[serde(deny_unknown_fields)]
 struct InfobaseClusterAgentSchema {
     /// Agent address as `host[:port]` when it differs from the host of `Srvr=` with the
-    /// platform default port (1540); the runner's own `ras` connects to it.
+    /// platform default port (1540); the runner's own `ras` connects to it. The host is a
+    /// name or an IPv4 address: an IPv6 address is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
     /// Central server administrator name; no runner operation asks for it by itself.
@@ -717,9 +813,30 @@ struct InfobaseClusterAgentSchema {
     password: Option<String>,
 }
 
+/// A server the runner starts itself.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct ManagedServerSchema {
+    /// Name of the infobase on the server, `Ref=`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// File infobase of a standalone server; not for `cluster.managed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    db_path: Option<String>,
+}
+
+/// `dbms.managed`: an empty map; the runner starts this PostgreSQL itself.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ManagedDbmsSchema {}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InfobaseDbmsSchema {
+    /// The runner starts this PostgreSQL itself; `kind`, `server`, `user` and `password` are
+    /// refused next to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<ManagedDbmsSchema>,
     /// DBMS kind passed to `ibcmd --dbms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -735,6 +852,11 @@ struct InfobaseDbmsSchema {
     /// Optional DBMS password passed to `ibcmd --database-password`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<String>,
+    /// National settings of a new infobase in a cluster, `Locale=` of `CREATEINFOBASE`
+    /// (measurement #181 passed with `ru`; the value must suit the database). `infobase create` in a cluster requires it: without it the platform
+    /// leaves an abandoned database in the DBMS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -747,6 +869,9 @@ struct SourceSetSchema {
     purpose: SourceSetPurposeSchema,
     /// Source path relative to the primary config directory or an EDT project path.
     path: PathBuf,
+    /// Names of the configuration and extensions required before this extension.
+    #[serde(rename = "dependsOn", default, skip_serializing_if = "Vec::is_empty")]
+    depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -759,17 +884,8 @@ enum SourceSetPurposeSchema {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BuildSchema {
-    /// Maximum changed-file count for partial Designer load before falling back to full load.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_non_null_optional",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schemars(with = "usize")]
-    partial_load_threshold: Option<usize>,
-}
+#[serde(deny_unknown_fields)]
+struct BuildSchema {}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -824,6 +940,16 @@ struct ToolsSchema {
     )]
     #[schemars(with = "VanessaToolSchema")]
     va: Option<VanessaToolSchema>,
+    /// PostgreSQL build for 1C.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PostgresToolSchema")]
+    postgres: Option<PostgresToolSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apache: Option<ApacheToolSchema>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -879,6 +1005,16 @@ struct PartialToolsSchema {
     )]
     #[schemars(with = "VanessaToolSchema")]
     va: Option<VanessaToolSchema>,
+    /// PostgreSQL build for 1C.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PostgresToolSchema")]
+    postgres: Option<PostgresToolSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apache: Option<ApacheToolSchema>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -890,7 +1026,7 @@ struct PlatformToolSchema {
     /// Enforce `version` for a configured `path`. Without `path`, `version` is applied to normal default-root and PATH discovery.
     #[serde(default)]
     strict: bool,
-    /// Platform version requirement. Without `path`, it filters normal discovery; with `path`, it is ignored unless `strict` is true.
+    /// Platform version requirement. Without `path`, it filters normal discovery; with `path`, it is ignored unless `strict` is true. `sources` selects the release that writes the sources format of the main Configuration set (DESIGNER format only) and refuses with `platform_release_missing` when it is not installed, inside `path` too, where `strict: true` keeps its boundary guarantees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version: Option<String>,
 }
@@ -963,7 +1099,7 @@ struct DesignerAgentSchema {
     /// `AgentBaseDir` of the attached agent: where its commands read and write files. Needs `attach`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_dir: Option<PathBuf>,
-    /// Port the runner-launched agent listens on (managed mode). Default 1543.
+    /// Port the runner-launched agent listens on (managed mode). Absent: a free loopback port for each launch.
     #[serde(
         default,
         deserialize_with = "deserialize_non_null_optional",
@@ -971,7 +1107,7 @@ struct DesignerAgentSchema {
     )]
     #[schemars(with = "u16")]
     port: Option<u16>,
-    /// Private host key file for the runner-launched agent. Absent: the platform generates one (`/AgentSSHHostKeyAuto`).
+    /// Private host key file for the runner-launched agent. Absent: a one-time ED25519 key generated by the runner for each launch and pinned for the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_key: Option<PathBuf>,
     /// SHA256 fingerprint the attached agent must present, as `SHA256:<base64>`. Attached mode only.
@@ -991,6 +1127,22 @@ struct DesignerAgentSchema {
     )]
     #[schemars(with = "u64")]
     startup_timeout_ms: Option<u64>,
+    /// Whether the runner-launched agent outlives the command and serves the next one (managed mode). Absent: it does; `false`: every command removes its own agent.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    live: Option<bool>,
+    /// How many live agents one OS account keeps at most (managed mode), from 1. Absent: 2.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "u8", range(min = 1))]
+    live_max: Option<u8>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -1107,6 +1259,22 @@ struct PartialToolExtensionSourceSchema {
 struct ToolExtensionArtifactSchema {
     /// Path to a `.cfe` extension artifact.
     path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+struct ApacheToolSchema {
+    /// Apache 2.4 executable, installation root or bin directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+struct PostgresToolSchema {
+    /// Directory of the build, or its `bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -1359,7 +1527,7 @@ struct ExecutionTimeoutsSchema {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::loader::load_config;
+    use crate::config::loader::{load_config, ConfigLoadError};
     use crate::config::model::InfobaseSelector;
     use crate::support::path::normalize_windows_verbatim_path;
 
@@ -1389,12 +1557,78 @@ mod tests {
     }
 
     #[test]
+    fn provider_keys_match_the_command_vocabulary() {
+        use std::collections::BTreeSet;
+
+        let expected = BTreeSet::from([
+            "apply",
+            "convert",
+            "diff",
+            "download",
+            "extensions",
+            "infobase.create",
+            "infobase.dump",
+            "infobase.restore",
+            "make",
+            "pull",
+            "push",
+            "reset",
+            "upload",
+        ]);
+        let synonyms = BTreeSet::from([
+            "build",
+            "dump",
+            "infobase.configuration.export",
+            "init",
+            "load",
+        ]);
+
+        for schema in [main_config_schema_json(), local_config_schema_json()] {
+            let properties = schema["$defs"]["ProvidersSchema"]["properties"]
+                .as_object()
+                .expect("provider key properties");
+            let (deprecated, active): (BTreeSet<_>, BTreeSet<_>) = properties
+                .keys()
+                .map(String::as_str)
+                .partition(|&name| properties[name]["deprecated"].as_bool() == Some(true));
+
+            assert_eq!(active, expected);
+            assert_eq!(deprecated, synonyms);
+        }
+    }
+
+    #[test]
+    fn provider_keys_without_a_config_entry_are_refused_at_load() {
+        for key in ["syntax", "publish", "check", "sessions"] {
+            let overlay = format!("providers:\n  {key}: designer\n");
+            let config = format!("{}{overlay}", minimal_project_config_without_base_path());
+
+            let expected = format!("unknown field `{key}`");
+
+            assert_config_loader_error(&config, &expected);
+            let error = assert_overlay_loader_error(&overlay);
+            assert!(
+                matches!(&error, ConfigLoadError::LocalOverlayUnsupportedShape(message) if message.contains(&expected)),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn generated_schemas_omit_removed_alias_properties() {
         for schema in [main_config_schema_json(), local_config_schema_json()] {
             for alias in REMOVED_SCHEMA_ALIAS_PROPERTIES {
                 assert_no_object_key(&schema, alias);
             }
         }
+    }
+
+    #[test]
+    fn native_debugger_endpoint_is_only_in_the_local_schema() {
+        let main = main_config_schema_json();
+        let local = local_config_schema_json();
+        assert!(main["$defs"]["InfobaseSchema"]["properties"]["debug"].is_null());
+        assert!(local["$defs"]["InfobaseSchema"]["properties"]["debug"].is_object());
     }
 
     /// Синоним помечен в обеих схемах, а карта принимает только имена-идентификаторы
@@ -1410,9 +1644,7 @@ mod tests {
         assert!(
             !main_schema["required"]
                 .as_array()
-                .expect("required")
-                .iter()
-                .any(|key| key == "infobase"),
+                .is_some_and(|required| required.iter().any(|key| key == "infobase")),
             "the project file no longer requires a base section"
         );
         assert!(
@@ -1438,6 +1670,35 @@ mod tests {
         assert!(
             section.get("standalone").is_some(),
             "the local layer declares whole sections, a standalone server included"
+        );
+    }
+
+    /// Корневые синонимы сворачивает загрузчик, а не `serde`, и обход модели в
+    /// `tests/config_schema_synonyms.rs` их не видит: каждый из списка загрузчика есть в
+    /// схеме проектного файла с `deprecated: true`, а в схеме слоя — если она его называет
+    /// (`INV.CONFIG.A-KEY-SYNONYM-IS-MARKED-DEPRECATED-IN-THE-SCHEMA`).
+    #[test]
+    fn every_root_synonym_the_loader_folds_is_deprecated_in_the_schema() {
+        let main_schema = main_config_schema_json();
+        let local_schema = local_config_schema_json();
+        for (previous, current) in crate::config::loader::ROOT_SECTION_SYNONYMS {
+            assert_eq!(
+                main_schema["properties"][previous]["deprecated"],
+                serde_json::Value::Bool(true),
+                "`{previous}` (now `{current}`) in the project schema"
+            );
+            if let Some(entry) = local_schema["properties"].get(previous) {
+                assert_eq!(
+                    entry["deprecated"],
+                    serde_json::Value::Bool(true),
+                    "`{previous}` (now `{current}`) in the local schema"
+                );
+            }
+        }
+        assert_eq!(
+            main_schema["properties"]["build"]["deprecated"],
+            serde_json::Value::Bool(true),
+            "the previous name of the push section"
         );
     }
 
@@ -1570,14 +1831,9 @@ mod tests {
         let expected = schema_json_pretty(generated);
         let actual = std::fs::read_to_string(path).expect("schema artifact");
         assert_eq!(
-            normalize_newlines(&actual),
-            expected,
+            actual, expected,
             "{path} is stale; rerun UPDATE_CONFIG_SCHEMAS=1 cargo test generated_schema_artifacts_are_current"
         );
-    }
-
-    fn normalize_newlines(text: &str) -> String {
-        text.replace("\r\n", "\n")
     }
 
     fn write_schema_file(path: &str, generated: &serde_json::Value) {
@@ -1604,7 +1860,7 @@ mod tests {
         assert_eq!(
             config.base_path,
             normalize_windows_verbatim_path(
-                &std::fs::canonicalize(dir.path()).expect("canonical config dir")
+                &dir.path().canonicalize().expect("canonical config dir")
             )
         );
     }
@@ -1645,6 +1901,15 @@ mod tests {
         assert_schema_invalid(&local_config_schema_json(), agent_stranger);
         assert_overlay_loader_error(agent_stranger);
     }
+
+    /// Проектный файл без секции базы: базы объявляет местный слой.
+    const PROJECT_WITHOUT_AN_INFOBASE: &str = r"workPath: build
+format: DESIGNER
+source-set:
+  - name: main
+    type: CONFIGURATION
+    path: .
+";
 
     #[test]
     fn local_schema_and_loader_reject_project_identity_and_unknown_keys() {
@@ -1737,7 +2002,7 @@ mod tests {
             config.tools.platform.path.as_deref(),
             Some(
                 normalize_windows_verbatim_path(
-                    &std::fs::canonicalize(dir.path()).expect("canonical config dir")
+                    &dir.path().canonicalize().expect("canonical config dir")
                 )
                 .join("platform/bin")
                 .as_path()
@@ -1769,7 +2034,7 @@ mod tests {
             config.tools.platform.path.as_deref(),
             Some(
                 normalize_windows_verbatim_path(
-                    &std::fs::canonicalize(dir.path()).expect("canonical config dir")
+                    &dir.path().canonicalize().expect("canonical config dir")
                 )
                 .join("platform/bin")
                 .as_path()
@@ -1897,7 +2162,11 @@ mod tests {
                 minimal_project_config_without_base_path()
             ),
             format!(
-                "{}build:\n  partialLoadThreshold: 0\n",
+                "{}push:\n  partialLoadThreshold: 20\n",
+                minimal_project_config_without_base_path()
+            ),
+            format!(
+                "{}build:\n  partialLoadThreshold: 20\n",
                 minimal_project_config_without_base_path()
             ),
             format!(
@@ -1973,7 +2242,7 @@ mod tests {
     #[test]
     fn schemas_and_loader_accept_supported_runtime_sections() {
         let config = format!(
-            "{}build:\n  partialLoadThreshold: 20\ntools:\n  client_mcp:\n    port: 9874\n    wait_ready_timeout_ms: 300000\n  edt_cli:\n    startup_timeout_ms: 300000\n    command_timeout_ms: 300000\nmcp:\n  http:\n    bind_address: '127.0.0.1:3000'\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: 64\n    idle_ttl_secs: 900\n    allowed_hosts:\n      - runner\n  execution:\n    max_concurrent_calls: 1\n    shutdown_grace_period_secs: 30\ntests:\n  execution_timeout_seconds: 300\n  yaxunit:\n    timeouts:\n      startup_ms: 300000\n      run_ms: 300000\n      total_ms: 300000\n  va:\n    fail_fast: false\n    timeouts:\n      startup_ms: 300000\n      run_ms: 300000\n      total_ms: 300000\n",
+            "{}push: {{}}\ntools:\n  client_mcp:\n    port: 9874\n    wait_ready_timeout_ms: 300000\n  edt_cli:\n    startup_timeout_ms: 300000\n    command_timeout_ms: 300000\nmcp:\n  http:\n    bind_address: '127.0.0.1:3000'\n    path: /mcp\n    stateful_sessions: true\n    max_sessions: 64\n    idle_ttl_secs: 900\n    allowed_hosts:\n      - runner\n  execution:\n    max_concurrent_calls: 1\n    shutdown_grace_period_secs: 30\ntests:\n  execution_timeout_seconds: 300\n  yaxunit:\n    timeouts:\n      startup_ms: 300000\n      run_ms: 300000\n      total_ms: 300000\n  va:\n    fail_fast: false\n    timeouts:\n      startup_ms: 300000\n      run_ms: 300000\n      total_ms: 300000\n",
             minimal_project_config_without_base_path()
         );
         assert_schema_valid(&main_config_schema_json(), &config);
@@ -1988,10 +2257,6 @@ mod tests {
     fn schemas_and_loader_reject_null_for_defaulted_non_optional_fields() {
         for config in [
             minimal_project_config_with_format_null(),
-            format!(
-                "{}build:\n  partialLoadThreshold: null\n",
-                minimal_project_config_without_base_path()
-            ),
             format!(
                 "{}tools: null\n",
                 minimal_project_config_without_base_path()
@@ -2076,7 +2341,7 @@ mod tests {
         serde_json::to_value(value).expect("json")
     }
 
-    fn assert_overlay_loader_error(overlay: &str) {
+    fn assert_overlay_loader_error(overlay: &str) -> ConfigLoadError {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").expect("xml");
         let config_path = dir.path().join("v8project.yaml");
@@ -2085,7 +2350,7 @@ mod tests {
 
         load_config(config_path.to_str(), None, &InfobaseSelector::Default)
             .map(|loaded| loaded.config)
-            .expect_err("overlay must be rejected");
+            .expect_err("overlay must be rejected")
     }
 
     fn assert_overlay_loader_ok(overlay: &str) {

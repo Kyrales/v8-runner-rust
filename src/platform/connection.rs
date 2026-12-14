@@ -1,19 +1,63 @@
+use std::borrow::Cow;
+
 /// Parsed V8 connection and optional authentication parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct V8Connection {
     raw: String,
     connection_args: Vec<String>,
+    declared_file_path: Option<String>,
+    maintenance_code: Option<String>,
+    /// The server address denotes a standalone server's direct gate.
+    pub(crate) direct_gate: bool,
     /// Optional username added as `/N <value>`.
     pub user: Option<String>,
     /// Optional password added as `/P <value>`.
     pub password: Option<String>,
 }
 
+impl std::fmt::Debug for V8Connection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("V8Connection")
+            .field("direct_gate", &self.direct_gate)
+            .finish_non_exhaustive()
+    }
+}
+
 impl V8Connection {
+    /// Use a single `/F` argument when the path could be parsed as a connection string.
+    pub(crate) fn for_file(path: &std::path::Path) -> Self {
+        let path = path.display().to_string();
+        if !path.contains([';', '"', '\'']) && path.trim_end() == path {
+            return Self::from_connection_string(&format!("File={path}"));
+        }
+        Self {
+            raw: format!("/F {path}"),
+            connection_args: file_args(path),
+            declared_file_path: None,
+            maintenance_code: None,
+            direct_gate: false,
+            user: None,
+            password: None,
+        }
+    }
+
     /// Build a reusable connection model from a raw connection string.
     pub fn from_connection_string(raw: &str) -> Self {
         let trimmed = raw.trim();
-        let connection_args = if trimmed.starts_with('/') || trimmed.starts_with('-') {
+        let raw_arguments = trimmed.starts_with(['/', '-']);
+        let parts = if raw_arguments {
+            None
+        } else {
+            declared_parts(trimmed)
+        };
+        let file = parts.as_ref().and_then(|parts| {
+            parts.iter().copied().enumerate().find_map(|(index, part)| {
+                let (key, value) = declared_parameter(part)?;
+                (key == "file").then_some((index, value))
+            })
+        });
+        let connection_args = if raw_arguments {
             split_arg_string(trimmed)
         } else if let Some(address) =
             declared_server_address(trimmed).and_then(|address| address.sole_s_argument())
@@ -23,29 +67,161 @@ impl V8Connection {
             // (Windows, 8.3.27.1936, #55), рядом с `/S` — принимает.
             vec!["/S".to_owned(), address]
         } else {
-            vec!["/IBConnectionString".to_owned(), trimmed.to_owned()]
+            let address = match (parts, file) {
+                (Some(mut parts), Some((index, value)))
+                    if cfg!(windows)
+                        && value.chars().any(char::is_whitespace)
+                        && !value.starts_with(['"', '\'']) =>
+                {
+                    // Windows 1C requires the File value itself to be quoted.
+                    // The process layer encodes the outer argument separately.
+                    let segment = format!("File={}", quote_1c_argument(value));
+                    parts[index] = &segment;
+                    parts.join(";")
+                }
+                _ => trimmed.to_owned(),
+            };
+            vec!["/IBConnectionString".to_owned(), address]
         };
+
+        let declared_file_path = file.map(|(_, value)| declared_file_value(value).into_owned());
 
         Self {
             raw: trimmed.to_owned(),
             connection_args,
+            declared_file_path,
+            maintenance_code: None,
+            direct_gate: false,
             user: None,
             password: None,
         }
     }
 
+    /// Pass the path of a plain `File=` address separately to the Configurator.
+    /// Extra connection options and raw arguments keep their original form.
+    pub(crate) fn use_file_arg_for_spaced_path(&mut self) {
+        let Some(parameters) = declared_parameters(&self.raw) else {
+            return;
+        };
+        let [(name, value)] = parameters.as_slice() else {
+            return;
+        };
+        let path = declared_file_value(value);
+        if name == "file" && path.chars().any(char::is_whitespace) {
+            self.connection_args = file_args(path.into_owned());
+        }
+    }
+
+    /// A file target whose path can be replaced without changing the operation or its log.
+    #[cfg(windows)]
+    pub(crate) fn dt_restore_address(&self) -> Option<DtRestoreAddress<'_>> {
+        if self.direct_gate {
+            return None;
+        }
+        if self.raw.starts_with(['/', '-']) {
+            return DtRestoreAddress::raw(self);
+        }
+        let mut file = false;
+        let mut options = Vec::new();
+        let mut sensitive_values = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for part in declared_parts(&self.raw)?
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let (key, value) = declared_parameter(part)?;
+            if !is_unambiguous_dt_value(value, key.as_str()) || !seen.insert(key.clone()) {
+                return None;
+            }
+            match key.as_str() {
+                "file" if !unquote_connection_value(value).trim().is_empty() => {
+                    file = true;
+                    continue;
+                }
+                "usr" | "pwd" => sensitive_values.push(unquote_connection_value(value)),
+                "locale" | "dbformat" | "dbpagesize" | "disstt" | "licdstr" | "prmod" => {}
+                _ if key.strip_prefix('z').is_some_and(|index| {
+                    !index.is_empty() && index.bytes().all(|digit| digit.is_ascii_digit())
+                }) => {}
+                _ => return None,
+            }
+            options.push(part);
+        }
+        file.then_some(DtRestoreAddress {
+            form: DtRestoreAddressForm::Declared(options),
+            sensitive_values,
+        })
+    }
+
+    /// The client and the preparation step must address the same infobase.
+    pub(crate) fn has_single_file_launch_target(&self) -> bool {
+        if self.file_path().is_none_or(|path| path.trim().is_empty()) {
+            return false;
+        }
+        if self.raw.starts_with(['/', '-']) {
+            let mut args = self.connection_args.iter();
+            let mut target_seen = false;
+            while let Some(arg) = args.next() {
+                match arg.to_ascii_lowercase().as_str() {
+                    "/f" | "-f" if !target_seen => {
+                        target_seen = true;
+                        if args.next().is_none() {
+                            return false;
+                        }
+                    }
+                    "/n" | "-n" | "/p" | "-p" => {
+                        if args
+                            .next()
+                            .is_none_or(|value| value.starts_with(['/', '-']))
+                        {
+                            return false;
+                        }
+                    }
+                    "/wa-" | "-wa-" | "/wa+" | "-wa+" => {}
+                    _ => return false,
+                }
+            }
+            return target_seen;
+        }
+
+        let Some(parts) = declared_parameters(&self.raw) else {
+            return false;
+        };
+        let mut target_parts = parts
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .filter(|key| matches!(*key, "file" | "srvr" | "ref" | "ws"));
+        target_parts.next() == Some("file") && target_parts.next().is_none()
+    }
+
     /// Build CLI arguments for a V8 utility launch.
     pub fn args(&self) -> Vec<String> {
         let mut args = self.connection_args.clone();
+        if let Some(code) = self.maintenance_code() {
+            args.extend(["/UC".to_owned(), code.to_owned()]);
+        }
         args.extend(self.credential_args());
         args
     }
 
+    pub(crate) fn add_designer_maintenance_code(&mut self, code: String) -> bool {
+        if !matches!(self.connection_args.as_slice(), [flag, _] if flag.eq_ignore_ascii_case("/S"))
+            || self.cluster_hosts().len() != 1
+        {
+            return false;
+        }
+        self.maintenance_code = Some(code);
+        true
+    }
+
+    pub(crate) fn maintenance_code(&self) -> Option<&str> {
+        self.maintenance_code.as_deref()
+    }
+
     /// Только реквизиты базы, без адреса: `/N` и `/P`.
     ///
-    /// Отделены от адреса, потому что связка «адрес + реквизиты» верна не всегда.
-    /// У автономной цели `infobase.user` и `infobase.password` — учётные данные
-    /// SSH-шлюза, а не базы, и клиенту их отдавать нельзя.
+    /// Для `infobase.web.url` клиент передаёт эти ключи после `/WS` без строки подключения.
     pub fn credential_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(user) = &self.user {
@@ -67,16 +243,114 @@ impl V8Connection {
         self.connection_args.clone()
     }
 
-    /// Return the file-based infobase path when connection string contains `File=...`.
+    /// Return the file path without connection-string delimiters.
     pub fn file_path(&self) -> Option<&str> {
         if self.raw.starts_with('/') || self.raw.starts_with('-') {
             return file_path_from_args(&self.connection_args);
         }
 
-        declared_parameters(&self.raw)?
-            .into_iter()
-            .find(|(key, _)| key == "file")
-            .map(|(_, value)| value)
+        self.declared_file_path.as_deref()
+    }
+
+    /// Каталог файловой базы: относительный путь — от каталога проекта, путь через
+    /// символическую ссылку — к тому же каталогу, что и прямой. `None` у серверной базы.
+    pub fn file_infobase_dir(&self, base_path: &std::path::Path) -> Option<std::path::PathBuf> {
+        use crate::support::path::{nearest_existing_canonical_path, resolve_from};
+        let path = std::path::Path::new(self.file_path()?);
+        let absolute = resolve_from(base_path, path);
+        Some(nearest_existing_canonical_path(&absolute).unwrap_or(absolute))
+    }
+
+    /// Stable address identity, excluding credentials and the selected executor.
+    pub fn snapshot_identity(&self, base_path: &std::path::Path) -> Option<String> {
+        use crate::support::path::snapshot_path_identity;
+        if let Some(canonical) = self.file_infobase_dir(base_path) {
+            return Some(format!(
+                "file:{} ({})",
+                snapshot_path_identity(&canonical),
+                canonical.display()
+            ));
+        }
+        // Cluster host and infobase names are case-insensitive for the platform.
+        if let Some(address) = declared_server_address(&self.raw) {
+            return Some(format!(
+                "server:{}\\{}",
+                address.server.to_lowercase(),
+                address.reference.to_lowercase()
+            ));
+        }
+        self.server_arg()
+            .map(|server| format!("server:{}", server.to_lowercase()))
+    }
+
+    /// Snapshot operations use one unambiguous target and no extra native switches.
+    pub(crate) fn admits_snapshot_address(&self, file: bool) -> bool {
+        if self.direct_gate {
+            return false;
+        }
+        if self.raw.starts_with(['/', '-']) {
+            let [flag, value] = self.connection_args.as_slice() else {
+                return false;
+            };
+            let expected = if file { "f" } else { "s" };
+            if !flag
+                .get(1..)
+                .is_some_and(|flag| flag.eq_ignore_ascii_case(expected))
+                || value.trim().is_empty()
+            {
+                return false;
+            }
+        } else {
+            let Some(parts) = declared_parameters(&self.raw) else {
+                return false;
+            };
+            let mut seen = std::collections::HashSet::new();
+            if !parts.iter().all(|(key, _)| {
+                seen.insert(key.as_str())
+                    && match key.as_str() {
+                        "file" => file,
+                        "srvr" | "ref" | "usr" | "pwd" | "locale" => !file,
+                        _ => false,
+                    }
+            }) {
+                return false;
+            }
+        }
+        if file {
+            self.file_path()
+                .is_some_and(|value| !value.trim().is_empty())
+        } else {
+            self.cluster_address().is_some() && self.cluster_hosts().len() == 1
+        }
+    }
+
+    /// The value of the `/S` switch in the raw argument form.
+    fn server_arg(&self) -> Option<&str> {
+        self.connection_args
+            .windows(2)
+            .find(|pair| pair[0].eq_ignore_ascii_case("/s") || pair[0].eq_ignore_ascii_case("-s"))
+            .map(|pair| pair[1].as_str())
+    }
+
+    /// The server part of a server connection, as declared: the value of `Srvr=`, or the
+    /// part of `/S <server>\<base>` before the backslash. `None` for any other form.
+    pub fn server_address(&self) -> Option<String> {
+        if let Some(address) = declared_server_address(&self.raw) {
+            return Some(address.server);
+        }
+        self.server_arg()
+            .and_then(|server| server.split_once('\\'))
+            .map(|(server, _)| server.trim().to_owned())
+    }
+
+    /// Серверы кластера из `Srvr=` или из `/S <server>\<base>` — каждый `host[:port]` без
+    /// префикса протокола (`tcp://`), в порядке записи: основной, затем резервные. Пусто
+    /// у файловой базы и у иной формы строки. Список читает `cluster_servers` — тот же
+    /// разбор, по которому `DeclaredServerAddress::sole_s_argument` узнаёт резервные.
+    pub fn cluster_hosts(&self) -> Vec<String> {
+        self.server_address()
+            .map(|server| cluster_servers(&server).map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 
     /// Returns whether the raw value has a supported file or server connection shape.
@@ -108,6 +382,71 @@ impl V8Connection {
             .map(|path| format!("File='{}'", path.replace('\'', "''")))
     }
 
+    /// Строка `CREATEINFOBASE` базы в кластере: адрес из этой строки подключения
+    /// (`Srvr`, `Ref`) и реквизиты СУБД и администратора кластера из `creation`. Порядок
+    /// и состав — как в замере #181 (8.5.4.1878): `Srvr;Ref;DBMS;DBSrvr;DB[;DBUID][;DBPwd];
+    /// CrSQLDB=Y;Locale;SchJobDn=Y[;SUsr][;SPwd]`. `SchJobDn=Y` стоит всегда: созданная раннером
+    /// база в кластере — с запретом регламентных заданий (решение владельца, #204). `None` — строка подключения не называет сервер и
+    /// базу.
+    pub fn create_cluster_infobase_arg(
+        &self,
+        creation: &ClusterInfobaseCreation<'_>,
+    ) -> Option<String> {
+        let (server, reference) = self.cluster_address()?;
+        let database_server = creation.database_server;
+        // CREATEINFOBASE expects single quotes around a PostgreSQL address with a port (#546).
+        // Preserve the previously working manually quoted form.
+        let already_quoted = database_server.starts_with('\'')
+            && database_server.ends_with('\'')
+            && !database_server.contains([';', '"']);
+        let database_server = if database_server.contains(char::is_whitespace) && !already_quoted {
+            format!("DBSrvr='{}'", database_server.replace('\'', "''"))
+        } else {
+            connection_segment("DBSrvr", database_server)
+        };
+        let mut parts = vec![
+            connection_segment("Srvr", &server),
+            connection_segment("Ref", &reference),
+            connection_segment("DBMS", creation.dbms),
+            database_server,
+            connection_segment("DB", creation.database_name),
+        ];
+        let optional = [
+            ("DBUID", creation.database_user),
+            ("DBPwd", creation.database_password),
+        ];
+        parts.extend(
+            optional
+                .into_iter()
+                .filter_map(|(key, value)| Some(connection_segment(key, value?))),
+        );
+        parts.push("CrSQLDB=Y".to_owned());
+        parts.push(connection_segment("Locale", creation.locale));
+        parts.push("SchJobDn=Y".to_owned());
+        let administrator = [
+            ("SUsr", creation.cluster_user),
+            ("SPwd", creation.cluster_password),
+        ];
+        parts.extend(
+            administrator
+                .into_iter()
+                .filter_map(|(key, value)| Some(connection_segment(key, value?))),
+        );
+        Some(parts.join(";"))
+    }
+
+    /// Сервер и имя базы в кластере: `Srvr` и `Ref` объявленной строки или части `/S
+    /// <сервер>\<база>`.
+    pub(crate) fn cluster_address(&self) -> Option<(String, String)> {
+        if let Some(address) = declared_server_address(&self.raw) {
+            return Some((address.server, address.reference));
+        }
+        let (server, reference) = self.server_arg()?.split_once('\\')?;
+        let (server, reference) = (server.trim(), reference.trim());
+        (!server.is_empty() && !reference.is_empty())
+            .then(|| (server.to_owned(), reference.to_owned()))
+    }
+
     /// Базу и учётную запись называет без секретов: сырая строка бывает с `Pwd=`, поэтому
     /// файловая база названа путём, серверная — именем в кластере и сервером, иная форма
     /// строки — общим словом.
@@ -124,6 +463,219 @@ impl V8Connection {
         };
         name_the_account(&target, self.user.as_deref())
     }
+}
+
+/// Validated address and options for one staged Configurator restore.
+#[cfg(windows)]
+pub(crate) struct DtRestoreAddress<'a> {
+    form: DtRestoreAddressForm<'a>,
+    sensitive_values: Vec<&'a str>,
+}
+
+#[cfg(windows)]
+enum DtRestoreAddressForm<'a> {
+    Declared(Vec<&'a str>),
+    Raw {
+        original: &'a V8Connection,
+        file_path_index: usize,
+    },
+}
+
+#[cfg(windows)]
+impl<'a> DtRestoreAddress<'a> {
+    fn raw(connection: &'a V8Connection) -> Option<Self> {
+        let mut args = connection.connection_args.iter().enumerate();
+        let mut file_path_index = None;
+        let mut sensitive_values = Vec::new();
+        while let Some((_, flag)) = args.next() {
+            let name = flag.strip_prefix(['/', '-'])?.to_ascii_lowercase();
+            match name.as_str() {
+                "wa"
+                | "wa+"
+                | "wa-"
+                | "disablestartupdialogs"
+                | "disablestartupmessages"
+                | "useprivilegedmode" => continue,
+                "f" | "l" | "vl" | "o" | "n" | "p" | "uc" => {}
+                _ if is_glued_dt_switch(&name) => continue,
+                _ => return None,
+            }
+            let (index, value) = args.next()?;
+            if value.trim().is_empty() || value.trim_start().starts_with(['/', '-']) {
+                return None;
+            }
+            match name.as_str() {
+                "f" if file_path_index.is_none() => file_path_index = Some(index),
+                "f" => return None,
+                "n" | "p" | "uc" => sensitive_values.push(value.as_str()),
+                _ => {}
+            }
+        }
+        Some(Self {
+            form: DtRestoreAddressForm::Raw {
+                original: connection,
+                file_path_index: file_path_index?,
+            },
+            sensitive_values,
+        })
+    }
+
+    pub(crate) fn at(&self, path: &std::path::Path) -> Option<V8Connection> {
+        let path_text = path.to_str()?;
+        match &self.form {
+            DtRestoreAddressForm::Declared(options) if options.is_empty() => {
+                Some(V8Connection::for_file(path))
+            }
+            DtRestoreAddressForm::Declared(options) => {
+                if path_text.contains('"') {
+                    return None;
+                }
+                let tail = options.join(";");
+                let spaced = path_text.chars().any(char::is_whitespace);
+                let file = if spaced {
+                    format!(r#"File="{path_text}""#)
+                } else {
+                    connection_segment("File", path_text)
+                };
+                let mut connection =
+                    V8Connection::from_connection_string(&format!("{file};{tail}"));
+                if spaced {
+                    // Windows Designer did not reliably read spaced File= by itself (#832).
+                    // The documented later /F overrides File with the very same stage path.
+                    connection
+                        .connection_args
+                        .extend(file_args(path_text.to_owned()));
+                }
+                Some(connection)
+            }
+            DtRestoreAddressForm::Raw {
+                original,
+                file_path_index,
+            } => {
+                let mut connection = (**original).clone();
+                connection.connection_args[*file_path_index] = path_text.to_owned();
+                connection.user = None;
+                connection.password = None;
+                Some(connection)
+            }
+        }
+    }
+
+    pub(crate) fn sensitive_values(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.sensitive_values
+            .iter()
+            .copied()
+            .filter(|value| !value.is_empty())
+    }
+}
+
+// Only admit glued spellings with a recognizable value. An arbitrary prefix match
+// would also take operation switches such as /LoadCfg, /Out or /NoTruncate.
+#[cfg(windows)]
+fn is_glued_dt_switch(name: &str) -> bool {
+    if let Some(language) = name.strip_prefix('l') {
+        return matches!(
+            language,
+            "ar" | "az"
+                | "bg"
+                | "de"
+                | "el"
+                | "en"
+                | "es"
+                | "fr"
+                | "hu"
+                | "hy"
+                | "it"
+                | "ka"
+                | "kk"
+                | "lt"
+                | "lv"
+                | "pl"
+                | "pt_br"
+                | "ro"
+                | "ru"
+                | "tk"
+                | "tr"
+                | "uk"
+                | "vi"
+                | "zh"
+        );
+    }
+    if let Some(locale) = name.strip_prefix("vl") {
+        let letters =
+            |value: &str| value.len() == 2 && value.bytes().all(|ch| ch.is_ascii_alphabetic());
+        let Some((language, region)) = locale.split_once(['_', '-']) else {
+            return letters(locale);
+        };
+        return letters(language)
+            && (letters(region)
+                || (region.len() == 3 && region.bytes().all(|ch| ch.is_ascii_digit())));
+    }
+    matches!(name, "onormal" | "olow")
+}
+
+#[cfg(windows)]
+fn is_unambiguous_dt_value(value: &str, key: &str) -> bool {
+    // Only the path gains the quoted-separator form. The remaining options
+    // keep their admitted spelling for this staged write.
+    if key != "file" && value.contains(';') {
+        return false;
+    }
+    match value.as_bytes().first().copied() {
+        Some(quote @ (b'\'' | b'"')) => {
+            let inner = unquote_connection_value(value);
+            inner.len() < value.len() && !inner.as_bytes().contains(&quote)
+        }
+        _ => !value.contains('"') && (key == "file" || !value.ends_with('\'')),
+    }
+}
+
+/// Реквизиты создания базы в кластере, которых нет в строке подключения: СУБД, её
+/// учётная запись, национальные настройки и администратор кластера.
+/// Без `Debug`: в структуре пароли СУБД и администратора кластера.
+#[derive(Clone, Copy)]
+pub struct ClusterInfobaseCreation<'a> {
+    pub dbms: &'a str,
+    pub database_server: &'a str,
+    pub database_name: &'a str,
+    pub database_user: Option<&'a str>,
+    pub database_password: Option<&'a str>,
+    pub locale: &'a str,
+    pub cluster_user: Option<&'a str>,
+    pub cluster_password: Option<&'a str>,
+}
+
+impl<'a> ClusterInfobaseCreation<'a> {
+    pub(crate) fn passwords(&self) -> Vec<&'a str> {
+        [self.database_password, self.cluster_password]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
+/// Первый управляющий символ строки соединения (ниже U+0020: CR, LF, NUL, табуляция и
+/// прочие), считая и края, которые разбор отрезает. Строка соединения — одна строка печатных
+/// символов: управляющий символ платформа получила бы в аргументе запуска, и отказ ему
+/// даёт проверка формы до запуска (#638). Единственный владелец этого вопроса.
+pub fn control_character(raw: &str) -> Option<char> {
+    raw.chars().find(|character| u32::from(*character) < 0x20)
+}
+
+/// Часть `ключ=значение` строки подключения. Значение с `;`, кавычкой или пробелом по
+/// краям берётся в двойные кавычки, внутренняя кавычка удваивается; остальное идёт как есть.
+pub(crate) fn connection_segment(key: &str, value: &str) -> String {
+    let needs_quotes = value.contains([';', '"']) || value.trim() != value;
+    if needs_quotes {
+        format!("{key}={}", quote_1c_argument(value))
+    } else {
+        format!("{key}={value}")
+    }
+}
+
+/// Encode one quoted value in the 1C grammar, where a literal quote is doubled.
+pub(super) fn quote_1c_argument(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 /// Файловая база по пути — одно имя у всех, кто её называет.
@@ -155,11 +707,21 @@ impl DeclaredServerAddress {
     /// несёт, и терять их нельзя), и хост не перечисляет резервные серверы через запятую
     /// (справка платформы знает у `/S` одну машину, а замера списка нет — #55).
     fn sole_s_argument(&self) -> Option<String> {
-        if self.parts != 2 || self.server.contains(',') {
+        if self.parts != 2 || cluster_servers(&self.server).nth(1).is_some() {
             return None;
         }
         Some(format!("{}\\{}", self.server, self.reference))
     }
+}
+
+/// Записи серверов в значении `Srvr=`: через запятую перечислены основной и резервные,
+/// у каждого бывает префикс протокола (`tcp://srv:1541`). Пустая запись не выбрасывается:
+/// `srv,` — тоже список, а не одна машина.
+fn cluster_servers(server: &str) -> impl Iterator<Item = &str> {
+    server.split(',').map(|entry| {
+        let entry = entry.trim();
+        entry.split_once("://").map_or(entry, |(_, rest)| rest)
+    })
 }
 
 /// Один предикат серверной формы на все вопросы к объявленной строке — валидации и
@@ -196,18 +758,71 @@ fn declared_server_address(raw: &str) -> Option<DeclaredServerAddress> {
 
 /// Параметры объявленной формы строки подключения — `ключ=значение` через `;`: ключ
 /// строчными и без пробелов вокруг, значение без пробелов по краям, пустые части
-/// (завершающая `;`) пропущены. `None` — часть без `=`: такую строку платформа не разберёт.
+/// (завершающая `;`) пропущены. Неполные параметры и незакрытые кавычки дают `None`.
 /// Один разбор на все вопросы к строке, чтобы `File = …` не читался одним местом как
 /// файловый адрес, а другим — как серверный.
 pub fn declared_parameters(raw: &str) -> Option<Vec<(String, &str)>> {
-    raw.split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            part.split_once('=')
-                .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim()))
-        })
+    declared_parts(raw)?
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .map(declared_parameter)
         .collect()
+}
+
+/// Preserve each spelling and split only outside a quoted value.
+pub(crate) fn declared_parts(mut rest: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    loop {
+        let end = declared_part_end(rest)?;
+        parts.push(&rest[..end]);
+        if end == rest.len() {
+            return Some(parts);
+        }
+        rest = &rest[end + 1..];
+    }
+}
+
+fn declared_part_end(raw: &str) -> Option<usize> {
+    let key_end = raw.find(['=', ';']).unwrap_or(raw.len());
+    let (key, rest) = raw.split_at(key_end);
+    let key = key.trim();
+    let Some(value) = rest.strip_prefix('=') else {
+        return key.is_empty().then_some(key_end);
+    };
+    if key.is_empty() || key.contains(['"', '\'']) {
+        return None;
+    }
+    let value = value.trim_start();
+    let Some(quote) = value.get(..1).filter(|first| matches!(*first, "\"" | "'")) else {
+        let end = value.find(';').unwrap_or(value.len());
+        return Some(raw.len() - value.len() + end);
+    };
+    let inner = &value[quote.len()..];
+    let close = closing_quote_start(inner, quote)?;
+    let tail = inner[close + quote.len()..].trim_start();
+    (tail.is_empty() || tail.starts_with(';')).then_some(raw.len() - tail.len())
+}
+
+/// Find the closing delimiter after the opening one. A doubled delimiter is part of the value.
+pub(crate) fn closing_quote_start(rest: &str, quote: &str) -> Option<usize> {
+    let mut cursor = 0;
+    while let Some(found) = rest[cursor..].find(quote) {
+        let at = cursor + found;
+        let after = at + quote.len();
+        if rest[after..].starts_with(quote) {
+            cursor = after + quote.len();
+        } else {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Одна часть объявленной формы: ключ строчными без пробелов, значение без пробелов
+/// по краям. Загрузчик конфигурации разбирает части той же функцией.
+pub fn declared_parameter(part: &str) -> Option<(String, &str)> {
+    part.split_once('=')
+        .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim()))
 }
 
 /// Значение параметра строки подключения без обрамляющих кавычек: платформа принимает
@@ -225,6 +840,24 @@ pub fn unquote_connection_value(value: &str) -> &str {
     inner
 }
 
+/// A declared File value becomes an OS path, with doubled delimiters decoded.
+pub(crate) fn declared_file_value(value: &str) -> Cow<'_, str> {
+    let path = unquote_connection_value(value);
+    if path.len() == value.len() {
+        return Cow::Borrowed(path);
+    }
+    let doubled = if value.starts_with('"') { "\"\"" } else { "''" };
+    if path.contains(doubled) {
+        Cow::Owned(path.replace(doubled, &doubled[..1]))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+fn file_args(path: String) -> Vec<String> {
+    vec!["/F".to_owned(), path]
+}
+
 fn file_path_from_args(args: &[String]) -> Option<&str> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -236,7 +869,11 @@ fn file_path_from_args(args: &[String]) -> Option<&str> {
     None
 }
 
-fn split_arg_string(raw: &str) -> Vec<String> {
+/// Токены сырой формы строки соединения (`/F "C:\my base" /N …`) — ровно те, что
+/// уходят платформе: делит по пробелу вне кавычек и снимает кавычки. Один токенизатор на
+/// все вопросы к сырой форме: и argv, и нормализация пути, и проверка учётных данных
+/// смотрят на одни и те же токены.
+pub(crate) fn split_arg_string(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -260,9 +897,133 @@ fn split_arg_string(raw: &str) -> Vec<String> {
     args
 }
 
+/// Идентичность серверной базы (`server:…`), как её строит `snapshot_identity`: по ней находят
+/// живых агентов баз кластера.
+pub fn is_server_identity(identity: &str) -> bool {
+    identity.starts_with("server:")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::V8Connection;
+    use super::{ClusterInfobaseCreation, V8Connection};
+
+    fn creation<'a>(
+        cluster_user: Option<&'a str>,
+        cluster_password: Option<&'a str>,
+    ) -> ClusterInfobaseCreation<'a> {
+        ClusterInfobaseCreation {
+            dbms: "PostgreSQL",
+            database_server: "db",
+            database_name: "demo_db",
+            database_user: Some("postgres"),
+            database_password: Some("pg;pass\"word"),
+            locale: "ru",
+            cluster_user,
+            cluster_password,
+        }
+    }
+
+    /// Строка `CREATEINFOBASE` кластера — порядок и состав замера #181; значение с `;` или
+    /// кавычкой берётся в кавычки, внутренняя кавычка удваивается.
+    #[test]
+    fn a_cluster_creation_string_follows_the_measured_form() {
+        let connection = V8Connection::from_connection_string("Srvr=srv:1541;Ref=demo;");
+
+        assert_eq!(
+            connection
+                .create_cluster_infobase_arg(&creation(Some("cadm"), Some("c")))
+                .as_deref(),
+            Some("Srvr=srv:1541;Ref=demo;DBMS=PostgreSQL;DBSrvr=db;DB=demo_db;DBUID=postgres;DBPwd=\"pg;pass\"\"word\";CrSQLDB=Y;Locale=ru;SchJobDn=Y;SUsr=cadm;SPwd=c")
+        );
+        assert_eq!(
+            connection
+                .create_cluster_infobase_arg(&creation(None, None))
+                .as_deref(),
+            Some("Srvr=srv:1541;Ref=demo;DBMS=PostgreSQL;DBSrvr=db;DB=demo_db;DBUID=postgres;DBPwd=\"pg;pass\"\"word\";CrSQLDB=Y;Locale=ru;SchJobDn=Y")
+        );
+    }
+
+    #[test]
+    fn cluster_creation_quotes_a_dbms_server_with_a_port() {
+        let connection = V8Connection::from_connection_string("Srvr=srv;Ref=demo");
+        for (server, expected) in [
+            ("db", "DBSrvr=db;"),
+            ("127.0.0.1 port=35432", "DBSrvr='127.0.0.1 port=35432';"),
+            ("'127.0.0.1 port=35432'", "DBSrvr='127.0.0.1 port=35432';"),
+        ] {
+            let mut creation = creation(None, None);
+            creation.database_server = server;
+            let arg = connection
+                .create_cluster_infobase_arg(&creation)
+                .expect("cluster string");
+            assert!(arg.contains(expected), "expected {expected} in {arg}");
+        }
+    }
+
+    /// Адрес берётся и из ключа `/S`, а у файловой базы строки кластера нет.
+    #[test]
+    fn a_cluster_creation_string_reads_the_s_form_and_refuses_a_file_base() {
+        let s_form = V8Connection::from_connection_string("/S srv\\demo");
+        assert!(s_form
+            .create_cluster_infobase_arg(&creation(None, None))
+            .is_some_and(|arg| arg.starts_with("Srvr=srv;Ref=demo;DBMS=")));
+        let file = V8Connection::from_connection_string("File=/tmp/ib");
+        assert_eq!(
+            file.create_cluster_infobase_arg(&creation(None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn snapshot_address_identity_ignores_credentials_and_canonicalizes_file_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("db")).expect("db");
+        let declared = V8Connection::from_connection_string("File='db';Usr=a;Pwd=secret");
+        let absolute = V8Connection::from_connection_string(&format!(
+            "/F \"{}\"",
+            dir.path().join("db").display()
+        ));
+        assert_eq!(
+            declared.snapshot_identity(dir.path()),
+            absolute.snapshot_identity(dir.path())
+        );
+        let server = V8Connection::from_connection_string("Srvr='host';Ref='db';Pwd=secret");
+        let args = V8Connection::from_connection_string(r"/S host\db /N alice /P other");
+        assert_eq!(
+            server.snapshot_identity(dir.path()),
+            args.snapshot_identity(dir.path())
+        );
+        let spelled = V8Connection::from_connection_string("srvr=HOST;ref=DB");
+        let flagged = V8Connection::from_connection_string(r"/S Host\Db");
+        assert_eq!(
+            V8Connection::from_connection_string("Srvr=host;Ref=БАЗА")
+                .snapshot_identity(dir.path()),
+            V8Connection::from_connection_string(r"/S host\база").snapshot_identity(dir.path()),
+            "Cyrillic infobase names are case-insensitive too"
+        );
+        assert_eq!(
+            spelled.snapshot_identity(dir.path()),
+            server.snapshot_identity(dir.path()),
+            "server and infobase names are case-insensitive"
+        );
+        assert_eq!(
+            flagged.snapshot_identity(dir.path()),
+            server.snapshot_identity(dir.path())
+        );
+        for connection in [&declared, &server, &args] {
+            let identity = connection.snapshot_identity(dir.path()).expect("identity");
+            for secret in ["secret", "alice", "other"] {
+                assert!(
+                    !identity.contains(secret),
+                    "credentials must not reach identity: {identity}"
+                );
+            }
+        }
+        assert_eq!(
+            V8Connection::from_connection_string("unknown").snapshot_identity(dir.path()),
+            None
+        );
+    }
 
     #[test]
     fn wraps_plain_connection_string_as_flag_and_value() {
@@ -287,10 +1048,43 @@ mod tests {
     }
 
     #[test]
+    fn a_file_connection_preserves_trailing_space_and_quotes_when_rendered() {
+        let path = std::path::Path::new("a;folder's name ");
+        let connection = V8Connection::for_file(path);
+        assert_eq!(
+            connection.create_infobase_arg().as_deref(),
+            Some("File='a;folder''s name '")
+        );
+
+        let path = std::path::Path::new("base ");
+        let connection = V8Connection::for_file(path);
+        assert_eq!(
+            connection.create_infobase_arg().as_deref(),
+            Some("File='base '")
+        );
+    }
+
+    #[test]
     fn extracts_file_path_from_connection_string() {
         let connection = V8Connection::from_connection_string("Srvr=demo;File=/tmp/ib;Ref=test");
 
         assert_eq!(connection.file_path(), Some("/tmp/ib"));
+    }
+
+    #[test]
+    fn a_quoted_file_parameter_exposes_its_path_without_changing_the_native_address() {
+        for raw in [
+            r#"File="папка;часть\База";Locale=ru;"#,
+            r"Locale=ru;File='папка;часть\База'",
+        ] {
+            let connection = V8Connection::from_connection_string(raw);
+            assert_eq!(connection.file_path(), Some(r"папка;часть\База"));
+            assert_eq!(connection.args(), ["/IBConnectionString", raw]);
+            assert_eq!(
+                connection.create_infobase_arg().as_deref(),
+                Some(r"File='папка;часть\База'")
+            );
+        }
     }
 
     #[test]
@@ -375,6 +1169,36 @@ mod tests {
             assert_eq!(
                 V8Connection::from_connection_string(raw).args(),
                 vec!["/S", expected],
+                "{raw}"
+            );
+        }
+    }
+
+    /// Серверы кластера читаются из `Srvr=` и из `/S`: список через запятую, без префикса
+    /// протокола, в порядке записи; у файловой базы их нет.
+    #[test]
+    fn cluster_hosts_list_the_servers_of_srvr_and_s_in_order() {
+        for (raw, expected) in [
+            ("Srvr=srv:1541;Ref=demo", vec!["srv:1541"]),
+            ("Srvr=\"[::1]\";Ref=\"demo\"", vec!["[::1]"]),
+            (
+                "Srvr='tcp://srv1:1541, srv2';Ref=demo",
+                vec!["srv1:1541", "srv2"],
+            ),
+            ("Srvr=srv;Ref=demo;Locale=ru", vec!["srv"]),
+            ("/S srv:1541\\demo", vec!["srv:1541"]),
+        ] {
+            assert_eq!(
+                V8Connection::from_connection_string(raw).cluster_hosts(),
+                expected,
+                "{raw}"
+            );
+        }
+        for raw in ["File=/tmp/ib", "/F /tmp/ib", "Srvr=host"] {
+            assert!(
+                V8Connection::from_connection_string(raw)
+                    .cluster_hosts()
+                    .is_empty(),
                 "{raw}"
             );
         }

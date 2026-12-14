@@ -31,10 +31,12 @@ use crate::use_cases::context::{CommandName, ExecutionContext, ExecutionTranspor
 use crate::use_cases::request::{
     effective_test_timeouts, BuildRequest, ClientMcpAddonRequest, ClientMcpMode,
     ClientMcpOptionsRequest, DesignerClientScope, DesignerClientScopes, DesignerConfigCheck,
-    DesignerConfigChecks, DesignerConfigSyntaxRequest, DumpModeRequest, DumpRequest, LaunchRequest,
-    SyntaxRequest, SyntaxTargetRequest, TestBuildPolicy, TestRequest, TestScopeRequest,
+    DesignerConfigChecks, DesignerConfigSyntaxRequest, DumpModeRequest, DumpRequest, ForceWayOut,
+    LaunchRequest, PushMode, SyntaxRequest, SyntaxTargetRequest, TestBuildPolicy, TestRequest,
+    TestScopeRequest,
 };
 use crate::use_cases::result::{UseCaseError, UseCaseErrorKind, UseCaseFailure, UseCaseResult};
+use crate::use_cases::transport::BoundaryNote;
 
 type McpCommandEnvelope = Envelope<Value>;
 
@@ -65,22 +67,34 @@ where
         let use_case_request = BuildRequest {
             // The MCP surface exposes no preview input, as for `infobase --dry-run`.
             dry_run: false,
-            full_rebuild: request.full_rebuild.unwrap_or(false),
+            // `push --force` — ключ командной строки: отказы MCP называют его командой, а
+            // `full_rebuild` проходит проверки памяти и поколения, как `push --full`.
+            load: if request.full_rebuild.unwrap_or(false) {
+                PushMode::Full
+            } else {
+                PushMode::Changes
+            },
             source_set: request.source_set.clone(),
+            // `push --no-apply` — ключ только командной строки: `build_project` применяет
+            // всегда (`INV.CLI.APPLY-IS-A-SEPARATE-STEP`).
+            apply: crate::use_cases::request::ApplyPolicy::Apply,
         };
 
-        match self
+        let answer = self
             .port
-            .build_project(&context, self.config, &use_case_request)
-        {
-            Ok(result) => ok_envelope(CommandName::Build, result.duration_ms, result)
-                .map_err(McpServiceError::Internal),
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| err_envelope(CommandName::Build, result.duration_ms, result),
-                |error| fallback_error_envelope(CommandName::Build, "build_project", error),
-            )),
-        }
+            .build_project(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => ok_envelope(CommandName::Build, result.duration_ms, result)
+                    .map_err(McpServiceError::Internal),
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| err_envelope(CommandName::Build, result.duration_ms, result),
+                    |error| fallback_error_envelope(CommandName::Build, "build_project", error),
+                )),
+            },
+        )
     }
 
     /// Executes the `run_all_tests` MCP tool.
@@ -93,19 +107,22 @@ where
             .map_err(McpServiceError::Internal)?;
         let (effective_config, use_case_request) = map_run_all_tests_request(self.config, request)?;
 
-        match self
+        let answer = self
             .port
-            .run_tests(&context, &effective_config, &use_case_request)
-        {
-            Ok(result) => {
-                mcp_value_envelope(test_envelope(&result)).map_err(McpServiceError::Internal)
-            }
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| mcp_value_envelope(test_envelope(&result)),
-                |error| fallback_error_envelope(CommandName::Test, "run_all_tests", error),
-            )),
-        }
+            .run_tests(&context, &effective_config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => {
+                    mcp_value_envelope(test_envelope(&result)).map_err(McpServiceError::Internal)
+                }
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| mcp_value_envelope(test_envelope(&result)),
+                    |error| fallback_error_envelope(CommandName::Test, "run_all_tests", error),
+                )),
+            },
+        )
     }
 
     /// Executes the `run_module_tests` MCP tool.
@@ -130,27 +147,29 @@ where
                 ))
             })?;
         let use_case_request = TestRequest {
-            junit_output: None,
-            junit_config_path: None,
             execution: TestRequest::default_execution(),
             full: request.full.unwrap_or(false),
             build_policy: TestBuildPolicy::BuildFirst,
+            source_set: None,
             scope: TestScopeRequest::Module { name: module_name },
         };
 
-        match self
+        let answer = self
             .port
-            .run_tests(&context, self.config, &use_case_request)
-        {
-            Ok(result) => {
-                mcp_value_envelope(test_envelope(&result)).map_err(McpServiceError::Internal)
-            }
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| mcp_value_envelope(test_envelope(&result)),
-                |error| fallback_error_envelope(CommandName::Test, "run_module_tests", error),
-            )),
-        }
+            .run_tests(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => {
+                    mcp_value_envelope(test_envelope(&result)).map_err(McpServiceError::Internal)
+                }
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| mcp_value_envelope(test_envelope(&result)),
+                    |error| fallback_error_envelope(CommandName::Test, "run_module_tests", error),
+                )),
+            },
+        )
     }
 
     /// Executes the `dump_config` MCP tool.
@@ -197,25 +216,32 @@ where
             // У MCP согласия взять неоткуда: инструмент работает без человека
             // у экрана, а уничтожение незафиксированной работы требует его решения.
             discard_uncommitted: false,
+            // У той же цели в командной строке есть `pull <SET> --force`: отказ назовёт его
+            // с глобальными ключами, с которыми запущен сервер.
+            force_way_out: ForceWayOut::PullForce,
         };
 
-        match self
+        let answer = self
             .port
-            .dump_config(&context, self.config, &use_case_request)
-        {
-            Ok(result) => ok_envelope(CommandName::Dump, result.duration_ms, result)
-                .map_err(McpServiceError::Internal),
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| err_envelope(CommandName::Dump, result.duration_ms, result),
-                |error| {
-                    let mut envelope =
-                        fallback_error_envelope(CommandName::Dump, "dump_config", error)?;
-                    envelope.data["mode"] = json!(render_dump_mode(use_case_request.mode));
-                    Ok(envelope)
-                },
-            )),
-        }
+            .dump_config(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => ok_envelope(CommandName::Dump, result.duration_ms, result)
+                    .map_err(McpServiceError::Internal),
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| err_envelope(CommandName::Dump, result.duration_ms, result),
+                    |error| {
+                        let mut envelope =
+                            fallback_error_envelope(CommandName::Dump, "dump_config", error)?;
+                        envelope.data["requested_mode"] =
+                            json!(render_dump_mode(use_case_request.mode));
+                        Ok(envelope)
+                    },
+                )),
+            },
+        )
     }
 
     /// Executes the `launch_app` MCP tool.
@@ -229,28 +255,31 @@ where
         let use_case_request = map_launch_app_request(request)?;
         let started = Instant::now();
 
-        match self
+        let answer = self
             .port
-            .launch_app(&context, self.config, &use_case_request)
-        {
-            Ok(result) => ok_envelope(
-                CommandName::Launch,
-                started.elapsed().as_millis() as u64,
-                result,
-            )
-            .map_err(McpServiceError::Internal),
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| {
-                    err_envelope(
-                        CommandName::Launch,
-                        started.elapsed().as_millis() as u64,
-                        result,
-                    )
-                },
-                |error| fallback_error_envelope(CommandName::Launch, "launch_app", error),
-            )),
-        }
+            .launch_app(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => ok_envelope(
+                    CommandName::Launch,
+                    started.elapsed().as_millis() as u64,
+                    result,
+                )
+                .map_err(McpServiceError::Internal),
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| {
+                        err_envelope(
+                            CommandName::Launch,
+                            started.elapsed().as_millis() as u64,
+                            result,
+                        )
+                    },
+                    |error| fallback_error_envelope(CommandName::Launch, "launch_app", error),
+                )),
+            },
+        )
     }
 
     /// Executes the `check_syntax_edt` MCP tool.
@@ -263,10 +292,10 @@ where
             .map_err(McpServiceError::Internal)?;
         let use_case_request = normalize_check_syntax_edt_request(request);
 
-        map_syntax_use_case_result(
-            self.port
-                .check_syntax(&context, self.config, &use_case_request),
-        )
+        let answer = self
+            .port
+            .check_syntax(&context, self.config, &use_case_request);
+        with_boundary_warnings(answer.notes, map_syntax_use_case_result(answer.outcome))
     }
 
     /// Executes the `check_syntax_designer_config` MCP tool.
@@ -287,24 +316,27 @@ where
             dry_run: false,
         };
 
-        match self
+        let answer = self
             .port
-            .check_syntax(&context, self.config, &use_case_request)
-        {
-            Ok(result) => ok_envelope(CommandName::Syntax, result.duration_ms, result)
-                .map_err(McpServiceError::Internal),
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| err_envelope(CommandName::Syntax, result.duration_ms, result),
-                |error| {
-                    fallback_error_envelope(
-                        CommandName::Syntax,
-                        "check_syntax_designer_config",
-                        error,
-                    )
-                },
-            )),
-        }
+            .check_syntax(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => ok_envelope(CommandName::Syntax, result.duration_ms, result)
+                    .map_err(McpServiceError::Internal),
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| err_envelope(CommandName::Syntax, result.duration_ms, result),
+                    |error| {
+                        fallback_error_envelope(
+                            CommandName::Syntax,
+                            "check_syntax_designer_config",
+                            error,
+                        )
+                    },
+                )),
+            },
+        )
     }
 
     /// Executes the `check_syntax_designer_modules` MCP tool.
@@ -324,24 +356,27 @@ where
             dry_run: false,
         };
 
-        match self
+        let answer = self
             .port
-            .check_syntax(&context, self.config, &use_case_request)
-        {
-            Ok(result) => ok_envelope(CommandName::Syntax, result.duration_ms, result)
-                .map_err(McpServiceError::Internal),
-            Err(failure) => Err(map_use_case_failure_envelope(
-                failure,
-                |result| err_envelope(CommandName::Syntax, result.duration_ms, result),
-                |error| {
-                    fallback_error_envelope(
-                        CommandName::Syntax,
-                        "check_syntax_designer_modules",
-                        error,
-                    )
-                },
-            )),
-        }
+            .check_syntax(&context, self.config, &use_case_request);
+        with_boundary_warnings(
+            answer.notes,
+            match answer.outcome {
+                Ok(result) => ok_envelope(CommandName::Syntax, result.duration_ms, result)
+                    .map_err(McpServiceError::Internal),
+                Err(failure) => Err(map_use_case_failure_envelope(
+                    failure,
+                    |result| err_envelope(CommandName::Syntax, result.duration_ms, result),
+                    |error| {
+                        fallback_error_envelope(
+                            CommandName::Syntax,
+                            "check_syntax_designer_modules",
+                            error,
+                        )
+                    },
+                )),
+            },
+        )
     }
 }
 
@@ -358,11 +393,10 @@ fn map_run_all_tests_request(
             Ok((
                 config.clone(),
                 TestRequest {
-                    junit_output: None,
-                    junit_config_path: None,
                     execution: TestRequest::default_execution(),
                     full: request.full.unwrap_or(false),
                     build_policy: TestBuildPolicy::BuildFirst,
+                    source_set: None,
                     scope: TestScopeRequest::All,
                 },
             ))
@@ -373,11 +407,10 @@ fn map_run_all_tests_request(
             Ok((
                 effective_config,
                 TestRequest {
-                    junit_output: None,
-                    junit_config_path: None,
                     execution,
                     full: request.full.unwrap_or(false),
                     build_policy: TestBuildPolicy::BuildFirst,
+                    source_set: None,
                     scope: TestScopeRequest::All,
                 },
             ))
@@ -576,6 +609,7 @@ fn map_launch_app_request(
         let config_path = map_mcp_config_path(request.mcp_config.as_deref())?;
         let port = map_mcp_port(request.mcp_port)?;
         return Ok(LaunchRequest {
+            interactive_login: false,
             target: crate::use_cases::request::LaunchTargetRequest::client_mcp_with_mode(mode),
             launch: LaunchOptions::default(),
             client_mcp: Some(ClientMcpOptionsRequest {
@@ -607,6 +641,7 @@ fn map_launch_app_request(
     let target = parse_launch_target(&utility_type, "utilityType", LaunchModeAliases::Mcp)
         .map_err(|error| launch_adapter_business_error(error, "utilityType"))?;
     Ok(LaunchRequest {
+        interactive_login: false,
         target,
         launch: LaunchOptions::default(),
         client_mcp: None,
@@ -715,15 +750,47 @@ fn test_adapter_business_error(
     ))
 }
 
-fn execution_context(
+pub(crate) fn check_infobase(
+    config: &AppConfig,
+    call: McpCallContext,
+) -> McpServiceResult<McpCommandEnvelope> {
+    let command = CommandName::InfobaseCheck;
+    let context = execution_context(call, command).map_err(McpServiceError::Internal)?;
+    let started = Instant::now();
+    match crate::use_cases::infobase_check::check(&context, config) {
+        Ok(result) => ok_envelope(command, crate::support::time::elapsed_ms(started), result)
+            .map_err(McpServiceError::Internal),
+        Err(error) => {
+            let business_error = McpBusinessError::from_use_case(&error);
+            let mut response = if context.work().given() {
+                let data = crate::use_cases::infobase_check::ConnectionChecked::default();
+                err_envelope(command, 0, data)
+                    .map_err(McpServiceError::Internal)?
+                    .with_error(envelope_error(&business_error))
+            } else {
+                let data = McpRefusalData::new("check_infobase", error.message());
+                adapter_error_envelope(command, data, business_error.clone())
+            };
+            response.duration_ms = crate::support::time::elapsed_ms(started);
+            Err(McpServiceError::Business(McpBusinessFailure::new(
+                business_error,
+                response,
+            )))
+        }
+    }
+}
+
+pub(crate) fn execution_context(
     call_context: McpCallContext,
     command: CommandName,
 ) -> Result<ExecutionContext, McpInternalError> {
     match call_context.transport() {
         transport @ (ExecutionTransport::McpStdio | ExecutionTransport::McpHttp) => {
             Ok(ExecutionContext::new(command, transport)
+                .with_command_line(call_context.command_line().clone())
                 .with_edt_timeout(call_context.edt_timeout())
-                .with_cancellation(call_context.cancellation()))
+                .with_cancellation(call_context.cancellation())
+                .with_abandonment(call_context.abandonment()))
         }
         ExecutionTransport::Cli => Err(McpInternalError::new(format!(
             "mcp service received non-MCP transport for {}",
@@ -757,6 +824,7 @@ fn mcp_value_envelope<T: Serialize>(
         duration_ms,
         data,
         warnings,
+        warning_details,
         steps,
         error,
     } = envelope;
@@ -769,9 +837,48 @@ fn mcp_value_envelope<T: Serialize>(
         duration_ms,
         data,
         warnings,
+        warning_details,
         steps,
         error,
     })
+}
+
+/// Ответ инструмента несёт сказанное границей в `warnings` так же, как ответ командной
+/// строки той же команды: после предупреждений самой команды — и в успехе, и в отказе.
+/// Ответа без конверта у границы нет, и сказанное ею остаётся в журнале сервера.
+pub(crate) fn with_boundary_warnings(
+    notes: Vec<BoundaryNote>,
+    response: McpServiceResult<McpCommandEnvelope>,
+) -> McpServiceResult<McpCommandEnvelope> {
+    if notes.is_empty() {
+        return response;
+    }
+    match response {
+        Ok(mut envelope) => {
+            follow_with_notes(&mut envelope, notes);
+            Ok(envelope)
+        }
+        Err(McpServiceError::Business(mut failure)) => {
+            follow_with_notes(&mut failure.response, notes);
+            Err(McpServiceError::Business(failure))
+        }
+        Err(internal) => {
+            log_undelivered_notes(&notes);
+            Err(internal)
+        }
+    }
+}
+
+fn follow_with_notes(envelope: &mut McpCommandEnvelope, notes: Vec<BoundaryNote>) {
+    envelope.follow_with(notes.iter().map(|note| &note.warning));
+}
+
+/// Сказанное границей, которому не досталось конверта: граница уже могла сменить метку,
+/// и это не должно пропасть бесследно.
+pub(crate) fn log_undelivered_notes(notes: &[BoundaryNote]) {
+    for note in notes {
+        tracing::warn!("{}", note.message());
+    }
 }
 
 fn map_use_case_failure_envelope<TPayload, FPayload, FFallback>(
@@ -863,9 +970,23 @@ fn adapter_error_envelope(
     Envelope::err(command.as_str(), 0, data).with_error(envelope_error(&business_error))
 }
 
+/// Каждое поле отказа MCP названо здесь по имени: новое поле, забытое переводом, не
+/// компилируется, а не пропадает из конверта молча.
 fn envelope_error(error: &McpBusinessError) -> EnvelopeError {
-    EnvelopeError::new(error.code.into(), error.kind.into(), error.message.clone())
-        .with_next(error.next.clone())
+    let McpBusinessError {
+        code,
+        kind,
+        message,
+        next,
+        platform_release,
+        layer,
+    } = error;
+    EnvelopeError {
+        platform_release: platform_release.clone(),
+        layer: *layer,
+        ..EnvelopeError::new((*code).into(), (*kind).into(), message.clone())
+            .with_next(next.clone())
+    }
 }
 
 fn invalid_syntax_request(
@@ -897,6 +1018,8 @@ fn raw_value_business_error(error: &RawValueError) -> McpBusinessError {
         kind: McpBusinessErrorKind::Validation,
         message: error.message().to_owned(),
         next: None,
+        platform_release: None,
+        layer: None,
     }
 }
 
@@ -1011,7 +1134,6 @@ pub(crate) fn normalize_check_syntax_edt_request(
     SyntaxRequest {
         target: SyntaxTargetRequest::Edt {
             projects: normalize_edt_projects(request.project_name.as_deref()),
-            exception_file: None,
         },
         dry_run: false,
     }
@@ -1080,6 +1202,15 @@ mod profile_tests {
     }
 }
 
+/// Сказанное границей в тестах ответа.
+#[cfg(test)]
+pub(crate) fn boundary_note(message: &str) -> BoundaryNote {
+    BoundaryNote {
+        phase: crate::domain::infobase_export::InfobaseTransferPhase::InfobaseOwner,
+        warning: crate::domain::warning::Warning::Plain(message.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod envelope_tests {
     use super::*;
@@ -1093,17 +1224,58 @@ mod envelope_tests {
     fn the_mcp_envelope_carries_the_next_step_of_a_refusal() {
         let error = UseCaseError::new(
             UseCaseErrorKind::Capability(CapabilityReason::Target),
-            "a standalone server is opened by its web address",
+            "the thick client and the ordinary application are not launched against a standalone server",
         )
-        .with_next(NextStep::command("launch web"));
+        .with_next(NextStep::command("launch thin"));
 
         let business = McpBusinessError::from_use_case(&error);
         let envelope = envelope_error(&business);
 
         let rendered = serde_json::to_value(&envelope).expect("envelope error serializes");
-        assert_eq!(rendered["next"]["command"], "launch web", "{rendered}");
+        assert_eq!(rendered["next"]["command"], "launch thin", "{rendered}");
         // Словарь MCP уже: кода возможности у него нет, и это граница, а не потеря.
         assert_eq!(rendered["kind"], "runtime", "{rendered}");
+    }
+
+    /// Сказанное границей есть и в `warnings` отказа, после предупреждений команды: ответ,
+    /// который не удался после записи в базу другой копии, всё равно её называет.
+    #[test]
+    fn a_boundary_warning_reaches_a_refusal_too() {
+        let refusal = map_use_case_failure_envelope::<(), _, _>(
+            crate::use_cases::result::UseCaseFailure::without_payload(UseCaseError::new(
+                UseCaseErrorKind::Validation,
+                "refused",
+            )),
+            |()| unreachable!("no payload"),
+            |error| {
+                let mut envelope =
+                    fallback_error_envelope(CommandName::Build, "build_project", error)?;
+                envelope.warnings.push("own".to_owned());
+                Ok(envelope)
+            },
+        );
+
+        let coded = crate::domain::warning::CodedWarning::InfobaseOfAnotherCopy {
+            message: "coded".to_owned(),
+            name: Some("origin".to_owned()),
+            address: "file:/srv/ib".to_owned(),
+            owners: Vec::new(),
+        };
+        let notes = vec![
+            boundary_note("boundary"),
+            BoundaryNote {
+                phase: crate::domain::infobase_export::InfobaseTransferPhase::InfobaseOwner,
+                warning: crate::domain::warning::Warning::Coded(coded.clone()),
+            },
+        ];
+
+        let answered = with_boundary_warnings(notes, Err(refusal));
+
+        let Err(McpServiceError::Business(failure)) = answered else {
+            panic!("a refusal stays a refusal");
+        };
+        assert_eq!(failure.response.warnings, ["own", "boundary", "coded"]);
+        assert_eq!(failure.response.warning_details, [coded]);
     }
 }
 
@@ -1116,11 +1288,11 @@ mod tests {
 
     use super::McpService;
     use crate::config::model::{
-        AppConfig, BuildConfig, PlatformToolConfig, SourceFormat, SourceSetConfig,
-        SourceSetPurpose, TestsConfig, ToolsConfig,
+        AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
+        TestsConfig, ToolsConfig,
     };
     use crate::domain::build::{BuildMode, BuildResult, BuildStep};
-    use crate::domain::dump::{DumpMode, DumpResult};
+    use crate::domain::dump::{DumpMode, DumpResult, ReportedDumpMode};
     use crate::domain::execution::{ExecutionStepKind, StepResult};
     use crate::domain::issue::{Issue, IssueSeverity, ModuleIssue};
     use crate::domain::launch::{
@@ -1134,7 +1306,7 @@ mod tests {
     };
     use crate::mcp::context::McpCallContext;
     use crate::mcp::error::{McpErrorCode, McpServiceError};
-    use crate::mcp::port::McpUseCasePort;
+    use crate::mcp::port::{McpUseCasePort, PortAnswer};
     use crate::mcp::request::{
         McpBuildProjectRequest, McpCheckSyntaxDesignerConfigRequest,
         McpCheckSyntaxDesignerModulesRequest, McpCheckSyntaxEdtRequest, McpDumpConfigRequest,
@@ -1144,8 +1316,8 @@ mod tests {
     use crate::use_cases::context::{CommandName, ExecutionContext, ExecutionTransport};
     use crate::use_cases::request::{
         BuildRequest, ClientMcpAddonRequest, ClientMcpMode, DesignerClientScope, DumpModeRequest,
-        DumpRequest, LaunchRequest, LaunchTargetRequest, SyntaxExtensionScope, SyntaxRequest,
-        SyntaxTargetRequest, TestRequest, TestScopeRequest,
+        DumpRequest, LaunchRequest, LaunchTargetRequest, PushMode, SyntaxExtensionScope,
+        SyntaxRequest, SyntaxTargetRequest, TestRequest, TestScopeRequest,
     };
     use crate::use_cases::result::{UseCaseError, UseCaseErrorKind, UseCaseFailure, UseCaseResult};
 
@@ -1162,6 +1334,7 @@ mod tests {
         dump_requests: RefCell<Vec<(ExecutionContext, DumpRequest)>>,
         launch_requests: RefCell<Vec<(ExecutionContext, LaunchRequest)>>,
         syntax_requests: RefCell<Vec<(ExecutionContext, SyntaxRequest)>>,
+        test_notes: Vec<crate::use_cases::transport::BoundaryNote>,
     }
 
     impl StubPort {
@@ -1207,7 +1380,7 @@ mod tests {
             context: &ExecutionContext,
             _config: &AppConfig,
             request: &BuildRequest,
-        ) -> UseCaseResult<BuildResult> {
+        ) -> PortAnswer<BuildResult> {
             self.build_requests
                 .borrow_mut()
                 .push((context.clone(), request.clone()));
@@ -1215,6 +1388,7 @@ mod tests {
                 .borrow_mut()
                 .take()
                 .expect("missing build result")
+                .into()
         }
 
         fn run_tests(
@@ -1222,15 +1396,20 @@ mod tests {
             context: &ExecutionContext,
             config: &AppConfig,
             request: &TestRequest,
-        ) -> UseCaseResult<TestRunResult> {
+        ) -> PortAnswer<TestRunResult> {
             self.test_requests
                 .borrow_mut()
                 .push((context.clone(), request.clone()));
             self.test_configs.borrow_mut().push(config.clone());
-            self.test_result
+            let outcome = self
+                .test_result
                 .borrow_mut()
                 .take()
-                .expect("missing test result")
+                .expect("missing test result");
+            PortAnswer {
+                outcome,
+                notes: self.test_notes.clone(),
+            }
         }
 
         fn dump_config(
@@ -1238,7 +1417,7 @@ mod tests {
             context: &ExecutionContext,
             _config: &AppConfig,
             request: &DumpRequest,
-        ) -> UseCaseResult<DumpResult> {
+        ) -> PortAnswer<DumpResult> {
             self.dump_requests
                 .borrow_mut()
                 .push((context.clone(), request.clone()));
@@ -1246,6 +1425,7 @@ mod tests {
                 .borrow_mut()
                 .take()
                 .expect("missing dump result")
+                .into()
         }
 
         fn launch_app(
@@ -1253,7 +1433,7 @@ mod tests {
             context: &ExecutionContext,
             _config: &AppConfig,
             request: &LaunchRequest,
-        ) -> UseCaseResult<LaunchResult> {
+        ) -> PortAnswer<LaunchResult> {
             self.launch_requests
                 .borrow_mut()
                 .push((context.clone(), request.clone()));
@@ -1261,6 +1441,7 @@ mod tests {
                 .borrow_mut()
                 .take()
                 .expect("missing launch result")
+                .into()
         }
 
         fn check_syntax(
@@ -1268,7 +1449,7 @@ mod tests {
             context: &ExecutionContext,
             _config: &AppConfig,
             request: &SyntaxRequest,
-        ) -> UseCaseResult<SyntaxCheckResult> {
+        ) -> PortAnswer<SyntaxCheckResult> {
             self.syntax_requests
                 .borrow_mut()
                 .push((context.clone(), request.clone()));
@@ -1276,12 +1457,14 @@ mod tests {
                 .borrow_mut()
                 .take()
                 .expect("missing syntax result")
+                .into()
         }
     }
 
     #[test]
     fn build_project_maps_success_request_and_response() {
         let port = StubPort::with_build_result(Ok(BuildResult {
+            detection: Default::default(),
             provider: None,
             provider_dispatched: true,
             ok: true,
@@ -1291,8 +1474,10 @@ mod tests {
                 ok: true,
                 message: Some("loaded".to_owned()),
                 duration_ms: 17,
+                applied: true,
             }],
             duration_ms: 42,
+            sessions: None,
         }));
         let config = sample_config();
         let service = McpService::with_port(&config, port);
@@ -1316,7 +1501,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0.command(), CommandName::Build);
         assert_eq!(requests[0].0.transport(), ExecutionTransport::McpStdio);
-        assert!(requests[0].1.full_rebuild);
+        assert_eq!(requests[0].1.load, PushMode::Full);
         assert_eq!(requests[0].1.source_set.as_deref(), Some("main"));
     }
 
@@ -1325,6 +1510,7 @@ mod tests {
         let port = StubPort::with_build_result(Err(UseCaseFailure::with_payload(
             UseCaseError::new(UseCaseErrorKind::Runtime, "builder failed"),
             BuildResult {
+                detection: Default::default(),
                 provider: None,
                 provider_dispatched: true,
                 ok: false,
@@ -1334,8 +1520,10 @@ mod tests {
                     ok: false,
                     message: Some("broken".to_owned()),
                     duration_ms: 9,
+                    applied: true,
                 }],
                 duration_ms: 19,
+                sessions: None,
             },
         )));
         let config = sample_config();
@@ -1396,6 +1584,40 @@ mod tests {
         assert!(requests[0].1.full);
         assert_eq!(requests[0].1.scope, TestScopeRequest::All);
         assert_eq!(requests[0].1.execution.profile.kind, RunnerKind::YaXUnit);
+    }
+
+    /// Сказанное границей идёт в `warnings` после предупреждений самой команды — порядок
+    /// ответа командной строки (`Presenter::print_envelope`), в успехе и в отказе.
+    #[test]
+    fn boundary_notes_follow_the_command_warnings_like_the_cli() {
+        for succeeded in [true, false] {
+            let mut result = sample_test_result(succeeded);
+            result.warnings = vec!["own".to_owned()];
+            let outcome = if succeeded {
+                Ok(result)
+            } else {
+                Err(UseCaseFailure::with_payload(
+                    UseCaseError::new(UseCaseErrorKind::Validation, "refused"),
+                    result,
+                ))
+            };
+            let port = StubPort {
+                test_notes: vec![super::boundary_note("boundary")],
+                ..StubPort::with_test_result(outcome)
+            };
+            let config = sample_config();
+            let service = McpService::with_port(&config, port);
+
+            let envelope = match service
+                .run_all_tests(McpCallContext::stdio(), &McpRunAllTestsRequest::default())
+            {
+                Ok(envelope) => envelope,
+                Err(McpServiceError::Business(failure)) => failure.response,
+                Err(McpServiceError::Internal(error)) => panic!("{error:?}"),
+            };
+
+            assert_eq!(envelope.warnings, ["own", "boundary"], "ok={succeeded}");
+        }
     }
 
     #[test]
@@ -1621,11 +1843,14 @@ mod tests {
             source_set: Some("main".to_owned()),
             extension: None,
             selectors: None,
-            mode: DumpMode::Incremental,
+            requested_mode: DumpMode::Incremental,
+            mode: ReportedDumpMode::Incremental,
+            mode_reason: None,
             target_path: PathBuf::from("/tmp/out"),
             platform_log_path: None,
             duration_ms: 33,
             message: None,
+            losses: None,
         }));
         let config = sample_config();
         let service = McpService::with_port(&config, port);
@@ -1665,11 +1890,14 @@ mod tests {
                     source_set: Some("main".to_owned()),
                     extension: None,
                     selectors: None,
-                    mode: DumpMode::Incremental,
+                    requested_mode: DumpMode::Incremental,
+                    mode: ReportedDumpMode::Incremental,
+                    mode_reason: None,
                     target_path: PathBuf::from("/tmp/out"),
                     platform_log_path: None,
                     duration_ms: 3,
                     message: Some("dump failed".to_owned()),
+                    losses: None,
                 },
             ))),
         );
@@ -1724,7 +1952,7 @@ mod tests {
         match error {
             McpServiceError::Business(failure) => {
                 assert_eq!(failure.response.command, "pull");
-                assert_eq!(failure.response.data["mode"], "INCREMENTAL");
+                assert_eq!(failure.response.data["requested_mode"], "INCREMENTAL");
                 assert_eq!(failure.response.data["message"], "dump failed");
                 assert_eq!(failure.response.data["tool"], "dump_config");
             }
@@ -1745,11 +1973,14 @@ mod tests {
                 source_set: None,
                 extension: None,
                 selectors: None,
-                mode: DumpMode::Incremental,
+                requested_mode: DumpMode::Incremental,
+                mode: ReportedDumpMode::Incremental,
+                mode_reason: None,
                 target_path: PathBuf::from("/tmp/out"),
                 platform_log_path: None,
                 duration_ms: 1,
                 message: None,
+                losses: None,
             })),
         );
 
@@ -1796,7 +2027,9 @@ mod tests {
             source_set: Some("main".to_owned()),
             extension: None,
             selectors: None,
-            mode: DumpMode::Partial,
+            requested_mode: DumpMode::Partial,
+            mode: ReportedDumpMode::Partial,
+            mode_reason: None,
             target_path: PathBuf::from("/tmp/out"),
             platform_log_path: None,
             duration_ms: 14,
@@ -1804,6 +2037,7 @@ mod tests {
                 "IBCMD does not support object-scoped partial dump; ran incremental export for source-set 'main' instead"
                     .to_owned(),
             ),
+            losses: None,
         }));
         let config = sample_config();
         let service = McpService::with_port(&config, port);
@@ -1848,7 +2082,9 @@ mod tests {
                     source_set: Some("main".to_owned()),
                     extension: None,
                     selectors: None,
-                    mode: DumpMode::Partial,
+                    requested_mode: DumpMode::Partial,
+                    mode: ReportedDumpMode::Partial,
+                    mode_reason: None,
                     target_path: PathBuf::from("/tmp/out"),
                     platform_log_path: None,
                     duration_ms: 3,
@@ -1856,6 +2092,7 @@ mod tests {
                         "IBCMD does not support object-scoped partial dump; export failed"
                             .to_owned(),
                     ),
+                    losses: None,
                 },
             ))),
         );
@@ -1984,6 +2221,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             }));
             let config = sample_config();
             let service = McpService::with_port(&config, port);
@@ -2020,6 +2259,8 @@ mod tests {
             message: None,
             mcp_readiness: None,
             external_epf_wait: None,
+            client_wait: None,
+            debug: None,
         }));
         let config = sample_config();
         let service = McpService::with_port(&config, port);
@@ -2074,6 +2315,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2120,6 +2363,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2160,6 +2405,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2205,6 +2452,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2250,6 +2499,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2296,6 +2547,8 @@ mod tests {
                 message: None,
                 mcp_readiness: None,
                 external_epf_wait: None,
+                client_wait: None,
+                debug: None,
             })),
         );
 
@@ -2342,10 +2595,7 @@ mod tests {
         let requests = service.port.syntax_requests.borrow();
         assert_eq!(
             requests[0].1.target,
-            SyntaxTargetRequest::Edt {
-                projects: vec![],
-                exception_file: None
-            }
+            SyntaxTargetRequest::Edt { projects: vec![] }
         );
     }
 
@@ -2657,11 +2907,13 @@ mod tests {
         let service = McpService::with_port(
             &config,
             StubPort::with_build_result(Ok(BuildResult {
+                detection: Default::default(),
                 provider: None,
                 provider_dispatched: true,
                 ok: true,
                 steps: vec![],
                 duration_ms: 0,
+                sessions: None,
             })),
         );
 
@@ -2687,11 +2939,13 @@ mod tests {
         let service = McpService::with_port(
             &config,
             StubPort::with_build_result(Ok(BuildResult {
+                detection: Default::default(),
                 provider: None,
                 provider_dispatched: true,
                 ok: true,
                 steps: vec![],
                 duration_ms: 0,
+                sessions: None,
             })),
         );
 
@@ -2708,6 +2962,7 @@ mod tests {
 
     fn sample_config() -> AppConfig {
         AppConfig {
+            local_path: PathBuf::from("/tmp/project").join(".local"),
             base_path: PathBuf::from("/tmp/project"),
             work_path: PathBuf::from("/tmp/work"),
             format: SourceFormat::Designer,
@@ -2716,12 +2971,14 @@ mod tests {
             infobase: crate::config::model::InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: vec![SourceSetConfig {
+                depends_on: Vec::new(),
                 name: "main".to_owned(),
                 purpose: SourceSetPurpose::Configuration,
                 path: Path::new("src").to_path_buf(),
             }],
-            build: BuildConfig::default(),
             tools: ToolsConfig {
                 platform: PlatformToolConfig::default(),
                 enterprise: Default::default(),
@@ -2746,7 +3003,7 @@ mod tests {
         let retained = RetainedPaths {
             run_dir: PathBuf::from("/tmp/run"),
             config_json: PathBuf::from("/tmp/config.json"),
-            junit_xml: PathBuf::from("/tmp/junit.xml"),
+            junit_xml: Some(PathBuf::from("/tmp/junit.xml")),
             yaxunit_log: PathBuf::from("/tmp/yaxunit.log"),
             platform_log: PathBuf::from("/tmp/platform.log"),
             sentinel: PathBuf::from("/tmp/sentinel"),
@@ -2761,22 +3018,33 @@ mod tests {
             },
             suites: vec![TestSuite {
                 name: "Smoke".to_owned(),
+                package: None,
+                class_name: None,
+                context: None,
+                tags: Vec::new(),
+                problems: Vec::new(),
                 cases: vec![
                     TestCase {
                         name: "ok".to_owned(),
                         class_name: None,
+                        context: None,
+                        tags: Vec::new(),
                         status: TestStatus::Passed,
                         duration_ms: 10,
                         failure_message: None,
                         stack_trace: None,
+                        problems: Vec::new(),
                     },
                     TestCase {
                         name: "fail".to_owned(),
                         class_name: Some("Smoke".to_owned()),
+                        context: None,
+                        tags: Vec::new(),
                         status: TestStatus::Failed,
                         duration_ms: 11,
                         failure_message: Some("assert".to_owned()),
                         stack_trace: Some("trace".to_owned()),
+                        problems: Vec::new(),
                     },
                 ],
                 duration_ms: 21,
@@ -2858,5 +3126,26 @@ mod tests {
             log_read_warning: matches!(status, SyntaxCheckStatus::ToolFailed)
                 .then_some("log truncated".to_owned()),
         }
+    }
+
+    /// Конверт ответа MCP несёт слой отказа так же, как сам отказ MCP: перевод в конверт
+    /// его не теряет (`INV.WIRE.AN-ENVIRONMENT-REFUSAL-NAMES-ITS-LAYER`).
+    #[test]
+    fn the_mcp_response_envelope_keeps_the_environment_layer() {
+        use crate::platform::agent::AgentError;
+        use crate::support::error::{AppError, EnvironmentLayer};
+        use crate::use_cases::result::UseCaseError;
+
+        let error = UseCaseError::from(AppError::from(AgentError::PortTaken {
+            port: 1543,
+            detail: "taken".to_owned(),
+        }));
+        let business = super::McpBusinessError::from_use_case(&error);
+        assert_eq!(business.layer, Some(EnvironmentLayer::AgentStart));
+
+        let envelope = super::envelope_error(&business);
+
+        assert_eq!(envelope.layer, Some(EnvironmentLayer::AgentStart));
+        assert_eq!(envelope.message, business.message);
     }
 }

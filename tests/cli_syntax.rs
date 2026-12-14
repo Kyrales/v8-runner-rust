@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use support::{temp_workspace, v8_runner_command, write_shell_script as write_script};
+use support::{
+    temp_workspace, v8_runner_binary, v8_runner_command, write_shell_script as write_script,
+};
 
 const V8_CONFIGURATION_NATURE: &str = "com._1c.g5.v8.dt.core.V8ConfigurationNature";
 const EDT_RUNTIME_VERSION: &str = "8.3.27";
@@ -58,7 +60,7 @@ fn write_config(
         .map(|path| format!("  edt_cli:\n    path: '{}'\n", path.display()))
         .unwrap_or_default();
     let config = format!(
-        "workPath: '{}'\nformat: {}\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\ntools:\n  platform:\n    path: '{}'\n{}",
+        "workPath: '{}'\nformat: {}\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\ntools:\n  platform:\n    path: '{}'\n{}",
         work_path.display(),
         format,
         platform_path.display(),
@@ -163,6 +165,8 @@ fn a_preview_of_the_configuration_check_plans_without_running_the_designer() {
 /// Иначе отказ поиска утилиты сообщал бы о запуске, которого не было.
 #[test]
 fn a_preview_that_cannot_find_the_platform_still_reports_no_dispatch() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let dir = temp_workspace();
     let base_path = dir.path().join("project");
     let work_path = dir.path().join("work");
@@ -176,7 +180,7 @@ fn a_preview_that_cannot_find_the_platform_still_reports_no_dispatch() {
     fs::write(
         &config_path,
         format!(
-            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\ntools:\n  platform:\n    path: '{}'\n    strict: true\n    version: '8.3.27'\n",
+            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: .\ntools:\n  platform:\n    path: '{}'\n    strict: true\n    version: '8.3.27'\n",
             work_path.display(),
             install_dir.display()
         ),
@@ -357,6 +361,54 @@ fn syntax_designer_modules_json_returns_structured_validation_failure() {
     );
 }
 
+/// Раннер, которого запустил родитель с игнорируемым `SIGCHLD` (так бывает у демонов и хостов:
+/// игнорирование переживает exec), начинает с `SIGCHLD` по умолчанию. Иначе ядро само
+/// подбирало бы Конфигуратор, и вышедший сам процесс отвечал бы отказом наблюдения вместо
+/// своего кода выхода.
+#[test]
+fn a_designer_exit_code_survives_a_parent_that_ignores_sigchld() {
+    use std::os::unix::process::CommandExt;
+
+    let (_dir, config_path) = setup_project(
+        "args=\"$*\"\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"/Out\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif printf '%s' \"$args\" | grep -F -q -- '/CheckConfig'; then\n  cat <<'LOG' > \"$out\"\n{CommonModules.TestModule(4,2)}: Ошибка компиляции\n{1}: context\nLOG\n  exit 101\nfi\nexit 0",
+    );
+
+    let mut runner = std::process::Command::new(v8_runner_binary());
+    runner.args([
+        "--config",
+        &config_path.display().to_string(),
+        "--json-message",
+        "syntax",
+        "designer-modules",
+        "--server",
+    ]);
+    // SAFETY: `signal` is async-signal-safe; the ignored disposition survives exec exactly
+    // as it does from a parent that ignores `SIGCHLD`.
+    unsafe {
+        runner.pre_exec(|| {
+            if libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = runner
+        .output()
+        .expect("run the runner with SIGCHLD ignored");
+
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "json: {error}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(output.status.code(), Some(3), "{payload}");
+    assert_eq!(payload["error"]["code"], "runtime_failure", "{payload}");
+    assert_eq!(payload["data"]["status"], "issues_found", "{payload}");
+    assert_eq!(payload["data"]["exit_code"], 101, "{payload}");
+}
+
 /// Прежнее имя без режимов больше не отвергается: требование «хотя бы один режим»
 /// принадлежало `/CheckModules`, а её путь исчез. Пустой запрос выполняет профиль по
 /// умолчанию, и проверка действительно идёт.
@@ -456,63 +508,6 @@ fn syntax_edt_json_returns_structured_edt_issues() {
     assert_eq!(payload["data"]["issues"][0]["path"], "CommonModules.Test");
 }
 
-#[test]
-fn exception_file_filters_exact_edt_issue_relative_to_primary_config() {
-    let (dir, config_path) = setup_edt_project(
-        "out=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--file\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf 'ERROR\\tCommonModules.Test\\t7\\t2\\tRule\\tbad call\\nERROR\\tCommonModules.Other\\t1\\t1\\tRule\\tnew call\\n' > \"$out\"\nexit 1",
-    );
-    fs::write(
-        config_path
-            .parent()
-            .expect("config dir")
-            .join("exceptions.txt"),
-        "# accepted\nCommonModules.Test\tbad call\n",
-    )
-    .expect("exceptions");
-    let output = v8_runner_command()
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "--json-message",
-            "check",
-            "--exception-file",
-            "exceptions.txt",
-        ])
-        .output()
-        .expect("run command");
-    assert_eq!(output.status.code(), Some(3));
-    let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
-    assert_eq!(payload["data"]["status"], "issues_found");
-    assert_eq!(
-        payload["data"]["issues"].as_array().expect("issues").len(),
-        1
-    );
-    assert_eq!(payload["data"]["issues"][0]["path"], "CommonModules.Other");
-    assert!(payload["data"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("suppressed 1"));
-    assert!(!dir.path().join("exceptions.txt").exists());
-}
-
-#[test]
-fn exception_file_rejects_designer_before_launch() {
-    let (dir, config_path) = setup_project("exit 0");
-    let output = v8_runner_command()
-        .args([
-            "--config",
-            &config_path.display().to_string(),
-            "--json-message",
-            "check",
-            "--exception-file",
-            "missing.txt",
-        ])
-        .output()
-        .expect("run command");
-    assert_eq!(output.status.code(), Some(2));
-    assert!(!dir.path().join("platform/bin/calls.log").exists());
-}
-
 /// Команда одна: режимы `/CheckConfig` живут на ней самой, подкоманда не нужна.
 #[test]
 fn check_takes_its_modes_without_a_subcommand() {
@@ -602,6 +597,8 @@ fn check_refuses_its_keys_next_to_a_previous_name() {
 /// получил бы «чисто», не проверив предмета. Отказ — по предмету, и он не изменится.
 #[test]
 fn check_refuses_a_project_of_external_subjects_only() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let (dir, config_path) = setup_project("exit 0");
     let work_path = dir.path().join("work");
     let install_dir = dir.path().join("platform");
@@ -613,7 +610,7 @@ fn check_refuses_a_project_of_external_subjects_only() {
     fs::write(
         &config_path,
         format!(
-            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: reports\n    type: EXTERNAL_REPORTS\n    path: reports\ntools:\n  platform:\n    path: '{}'\n",
+            "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: reports\n    type: EXTERNAL_REPORTS\n    path: reports\ntools:\n  platform:\n    path: '{}'\n",
             work_path.display(),
             install_dir.display()
         ),
@@ -696,4 +693,90 @@ fn a_previous_name_runs_only_the_modes_it_was_given() {
     assert!(calls.contains("-Server"), "{calls}");
     assert!(!calls.contains("-EmptyHandlers"), "{calls}");
     assert!(!calls.contains("-ThinClient"), "{calls}");
+}
+
+/// Сценарий EDT CLI в режиме общей сессии: подсказка, `cd` и `validate`, на который отвечает
+/// `validate_handler` — путь журнала ему виден в `$out`.
+fn interactive_edt_script(validate_handler: &str) -> String {
+    format!(
+        "prompt() {{ printf '1C:EDT>'; }}\n\
+         cwd=\"\"\n\
+         prompt\n\
+         while IFS= read -r line; do\n\
+           eval \"set -- $line\"\n\
+           cmd=\"${{1:-}}\"\n\
+           if [ \"$#\" -gt 0 ]; then shift; fi\n\
+           case \"$cmd\" in\n\
+             cd)\n\
+               if [ \"$#\" -eq 0 ]; then printf '%s\\n' \"$cwd\"; else cwd=\"$1\"; fi\n\
+               prompt\n\
+               ;;\n\
+             validate)\n\
+               out=\"\"\n\
+               prev=\"\"\n\
+               for arg in \"$@\"; do\n\
+                 if [ \"$prev\" = \"--file\" ]; then out=\"$arg\"; fi\n\
+                 prev=\"$arg\"\n\
+               done\n\
+               {validate_handler}\n\
+               prompt\n\
+               ;;\n\
+             *)\n\
+               prompt\n\
+               ;;\n\
+           esac\n\
+         done\n"
+    )
+}
+
+/// В общей сессии EDT кода выхода нет, и командная строка читает вердикт так же, как сервер
+/// MCP: поток ошибок — сбой даже при замечаниях, вывод без замечаний — сбой, а `exit_code`
+/// равен `101` при замечаниях и `-1` при сбое.
+#[test]
+fn the_shared_edt_session_verdict_on_the_command_line_is_the_servers() {
+    let issue_line =
+        "printf 'ERROR\\tCatalogs.Items\\t1\\t2\\tUnusedVariables\\tunused variable\\n' > \"$out\"";
+    let cases = [
+        (
+            "printf 'unexpected stdout\\n'\n: > \"$out\"".to_owned(),
+            "tool_failed",
+            -1,
+        ),
+        (
+            format!("printf 'boom\\n' >&2\n{issue_line}"),
+            "tool_failed",
+            -1,
+        ),
+        (
+            format!("printf 'informational stdout\\n'\n{issue_line}"),
+            "issues_found",
+            101,
+        ),
+    ];
+    for (handler, status, exit_code) in cases {
+        let (_dir, config_path) = setup_edt_project(&interactive_edt_script(&handler));
+        let mut config = fs::read_to_string(&config_path).expect("config");
+        config.push_str("    interactive-mode: true\n    command_timeout_ms: 30000\n");
+        fs::write(&config_path, config).expect("config");
+
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "check",
+            ])
+            .output()
+            .expect("run command");
+
+        assert!(!output.status.success(), "{handler}: {output:?}");
+        let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(payload["error"]["code"], "runtime_failure", "{payload}");
+        assert_eq!(payload["data"]["check_name"], "edt", "{payload}");
+        assert_eq!(payload["data"]["status"], status, "{handler}: {payload}");
+        assert_eq!(
+            payload["data"]["exit_code"], exit_code,
+            "{handler}: {payload}"
+        );
+    }
 }

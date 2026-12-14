@@ -1,6 +1,6 @@
 ---
-id: CTR.WIRE.SYNTAX-DATA
-version: 6
+id: CTR.WIRE.CHECK-DATA
+version: 8
 artifact: docs/schemas/command-data/check.schema.json
 check:
   - src/command_data.rs::generated_command_data_schemas_are_current
@@ -8,9 +8,6 @@ check:
   - tests/cli_syntax.rs::a_preview_that_cannot_find_the_platform_still_reports_no_dispatch
   - tests/mcp_stdio.rs::mcp_stdio_tools_answer_in_the_forms_of_their_commands
   - tests/mcp_stdio.rs::mcp_stdio_the_live_edt_check_answers_in_the_form_of_check
-  - src/use_cases/check_syntax.rs::exception_file_uses_exact_normalized_edt_pairs
-  - src/use_cases/check_syntax.rs::edt_exception_status_matrix_preserves_tool_failures
-  - tests/cli_syntax.rs::exception_file_filters_exact_edt_issue_relative_to_primary_config
 ---
 # `data` команды `check`
 
@@ -45,11 +42,6 @@ check:
 Ветка EDT квитанции `provider` не несёт ни в превью, ни в боевом прогоне — выбирать там не
 из чего, EDT CLI ищется напрямую.
 
-Ветка EDT может исключить замечания по точной паре нормализованных `path` и `message` из
-`--exception-file`. Исключения уменьшают `issues` и `summary`, но не превращают сбой
-инструмента в `clean`: ненулевой выход с неразобранным выводом или ошибкой чтения журнала
-остаётся `tool_failed`. Превью файл исключений не читает. Designer этот ключ отвергает.
-
 Необязательное поле `message` называет предмет словами: превью говорит им, что было бы
 выполнено — команду платформы с режимами и найденную утилиту.
 
@@ -59,6 +51,15 @@ check:
 имени отвечает под новым. Это же значение попадает в имя файла журнала платформы, поэтому у проверки модулей он
 теперь `syntax_designer-config_*.log`; у ветки EDT в имя входит ещё и набор исходников —
 `syntax_edt_<набор>_*.log`.
+
+**Что изменила версия 8.** У квитанции исполнителя в `endpoint` управляемого агента новое поле `live`: взяла ли команда уже живого агента (`reused`), его держатели (`holders`), остался ли он жить (`kept`) и почему нет (`reason`) ([правило](a-receipt-says-whether-the-agent-was-live.md)).
+
+**Что изменила версия 7.** Общая квитанция `provider` получила необязательное поле `reason` (`whole` или `by_changes`) — почему цепочка умолчаний стоит в этом порядке. У этой команды поле допускается схемой, но не пишется: объём упорядочивает цепочку только у `push` и `pull` файловой базы ([правило](../use-cases/the-agent-leads-a-default-chain.md)).
+
+**Что изменила версия 6.** Схема квитанции `provider` допускает необязательное поле
+`endpoint` — точку входа сессии агента ([правило](a-session-receipt-names-its-endpoint.md)): тип квитанции
+общий у всех команд. `check` через сессию агента не идёт, и в её ответе поля нет;
+значения на проводе прежние.
 
 ## Пример
 

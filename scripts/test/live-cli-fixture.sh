@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 DESIGNER_CONFIG_PATH="${V8TR_DESIGNER_REAL_CONFIG:-}"
+SMOKE_BACKEND="${V8TR_LIVE_CLI_BACKEND:-DESIGNER}"
 ALLOW_MISSING_CONFIG="${V8TR_DESIGNER_ALLOW_MISSING_CONFIG:-0}"
 DESIGNER_SMOKE_PROFILE="${V8TR_DESIGNER_SMOKE_PROFILE:-mandatory}"
 DESIGNER_TEST_MODE="${V8TR_DESIGNER_TEST_MODE:-none}"
@@ -35,6 +36,13 @@ assert_file_exists() {
     local path="$1"
     if [[ ! -f "$path" ]]; then
         die "Expected file was not produced: $path"
+    fi
+}
+
+assert_file_missing() {
+    local path="$1"
+    if [[ -e "$path" ]]; then
+        die "Unexpected file was produced: $path"
     fi
 }
 
@@ -82,10 +90,6 @@ snapshot_dir() {
     cp -R "$source_dir/." "$target_dir/"
 }
 
-trim_yaml_scalar() {
-    sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^['\"]//" -e "s/['\"]$//"
-}
-
 strip_shell_quotes() {
     local value="$1"
     value="${value#"${value%%[![:space:]]*}"}"
@@ -95,18 +99,6 @@ strip_shell_quotes() {
     value="${value#\"}"
     value="${value%\"}"
     printf '%s\n' "$value"
-}
-
-extract_push_provider() {
-    awk '
-        /^providers:[[:space:]]*$/ { in_providers = 1; next }
-        in_providers && /^[^[:space:]#]/ { exit }
-        in_providers && /^  push:[[:space:]]*/ {
-            sub(/^  push:[[:space:]]*/, "", $0)
-            print
-            exit
-        }
-    ' "$DESIGNER_CONFIG_PATH" | trim_yaml_scalar
 }
 
 config_matches() {
@@ -218,9 +210,9 @@ for step in steps:
     if step.get("source_set") == source_set:
         if step.get("ok") is True:
             raise SystemExit(0)
-        raise SystemExit(f"push step for '{source_set}' is not successful: {step}")
+        raise SystemExit(f"build step for '{source_set}' is not successful: {step}")
 
-raise SystemExit(f"push output does not contain step for '{source_set}'")
+raise SystemExit(f"build output does not contain step for '{source_set}'")
 PY
 }
 
@@ -243,14 +235,14 @@ for step in steps:
     partial = mode.get("partial") if isinstance(mode, dict) and set(mode) == {"partial"} else None
     file_count = partial.get("file_count") if isinstance(partial, dict) else None
     if step.get("ok") is not True:
-        raise SystemExit(f"partial push step for '{source_set}' is not successful: {step}")
+        raise SystemExit(f"partial build step for '{source_set}' is not successful: {step}")
     if type(file_count) is not int or file_count < 1:
         raise SystemExit(
-            f"push step for '{source_set}' is not partial with a positive file count: {step}"
+            f"build step for '{source_set}' is not partial with a positive file count: {step}"
         )
     raise SystemExit(0)
 
-raise SystemExit(f"push output does not contain step for '{source_set}'")
+raise SystemExit(f"build output does not contain step for '{source_set}'")
 PY
 }
 
@@ -467,7 +459,7 @@ run_launch_smoke() {
     fi
 
     local launch_json="$OUTPUT_ROOT/json/launch-designer.json"
-    run_cli_json_to_file "$launch_json" launch --mode designer --output "$OUTPUT_ROOT/launch/designer.log"
+    run_cli_json_to_file "$launch_json" launch designer --output "$OUTPUT_ROOT/launch/designer.log"
     assert_json_command_ok "$launch_json" "launch"
 }
 
@@ -478,32 +470,31 @@ run_extended_steps() {
     rm -f \
         "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/Configuration.xml" \
         "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
-    run_cli dump --mode full --source-set "$CONFIGURATION_SOURCE_SET_NAME"
+    run_cli pull "$CONFIGURATION_SOURCE_SET_NAME" --force
     assert_file_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/Configuration.xml"
-    assert_file_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
+    # Опись версий живёт только в памяти раннера (#646): в каталоге набора её нет.
+    assert_file_missing "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
     snapshot_dir "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH" "$dump_root/full"
 
-    rm -f "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
-    run_cli dump --mode incremental --source-set "$CONFIGURATION_SOURCE_SET_NAME"
+    run_cli pull "$CONFIGURATION_SOURCE_SET_NAME"
     assert_dir_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH"
-    assert_file_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
+    assert_file_missing "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
     snapshot_dir "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH" "$dump_root/incremental"
 
     rm -f "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/Catalogs/Справочник1.xml"
-    run_cli dump --mode partial --source-set "$CONFIGURATION_SOURCE_SET_NAME" --object Catalog.Справочник1
+    run_cli pull "$CONFIGURATION_SOURCE_SET_NAME" --object Catalog:Справочник1
     assert_file_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/Catalogs/Справочник1.xml"
     snapshot_dir "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH" "$dump_root/partial"
 
-    rm -f "$WORK_BASE_PATH/$EXTENSION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
-    run_cli dump --mode incremental --source-set "$EXTENSION_SOURCE_SET_NAME" --extension "$EXTENSION_SOURCE_SET_NAME"
-    assert_file_exists "$WORK_BASE_PATH/$EXTENSION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
+    run_cli pull "$EXTENSION_SOURCE_SET_NAME" --extension "$EXTENSION_SOURCE_SET_NAME"
+    assert_file_missing "$WORK_BASE_PATH/$EXTENSION_SOURCE_SET_PATH/ConfigDumpInfo.xml"
     snapshot_dir "$WORK_BASE_PATH/$EXTENSION_SOURCE_SET_PATH" "$dump_root/extension-incremental"
 }
 
 if [[ -z "$DESIGNER_CONFIG_PATH" ]]; then
     if [[ "$ALLOW_MISSING_CONFIG" == "1" ]]; then
         echo "SKIPPED: V8TR_DESIGNER_REAL_CONFIG is not set."
-        echo "Set V8TR_DESIGNER_REAL_CONFIG to a dedicated format=DESIGNER,providers.push=designer fixture config."
+        echo "Set V8TR_DESIGNER_REAL_CONFIG to a dedicated format=DESIGNER fixture config."
         echo "Default va-path also requires tests/fixtures/vanessa-automation-single.epf, scripts/test/live-cli-designer.va-params.json, and scripts/test/features/live-cli-designer."
         exit 0
     fi
@@ -517,6 +508,8 @@ fi
 if ! command -v python3 >/dev/null 2>&1; then
     die "python3 is required for the live-cli-fixture helper contract"
 fi
+# Bash consumes Python's fixture names and paths as UTF-8, including on Windows.
+export PYTHONIOENCODING=utf-8
 
 case "$DESIGNER_SMOKE_PROFILE" in
     mandatory|extended)
@@ -530,15 +523,14 @@ if ! config_matches "^format:[[:space:]]*DESIGNER[[:space:]]*$" "$DESIGNER_CONFI
     die "Live Designer config must contain 'format: DESIGNER': $DESIGNER_CONFIG_PATH"
 fi
 
-PUSH_PROVIDER="$(extract_push_provider)"
-case "$PUSH_PROVIDER" in
-    designer|ibcmd)
+case "$SMOKE_BACKEND" in
+    DESIGNER|IBCMD)
         ;;
     *)
-        die "Live config must contain 'providers.push: designer' or 'providers.push: ibcmd': $DESIGNER_CONFIG_PATH"
+        die "Unsupported V8TR_LIVE_CLI_BACKEND: $SMOKE_BACKEND"
         ;;
 esac
-SMOKE_TITLE="LIVE CLI ${PUSH_PROVIDER^^} SMOKE"
+SMOKE_TITLE="LIVE CLI $SMOKE_BACKEND SMOKE"
 
 if ! extract_connection_file_path >/dev/null; then
     die "Live Designer config must use file-based infobase.connection ('File=...' or raw '/F ...'): $DESIGNER_CONFIG_PATH"
@@ -550,7 +542,7 @@ required_types=(
     CONFIGURATION
     EXTENSION
 )
-if [[ "$PUSH_PROVIDER" == "designer" ]]; then
+if [[ "$SMOKE_BACKEND" == "DESIGNER" ]]; then
     required_types+=(
         EXTERNAL_DATA_PROCESSORS
         EXTERNAL_REPORTS
@@ -606,6 +598,7 @@ mkdir -p \
     "$WORK_BASE_PATH" \
     "$OUTPUT_ROOT/artifacts/external-processor" \
     "$OUTPUT_ROOT/artifacts/external-report" \
+    "$OUTPUT_ROOT/json" \
     "$OUTPUT_ROOT/launch"
 
 cp -R "$FIXTURE_BASE_PATH/." "$WORK_BASE_PATH/"
@@ -620,38 +613,38 @@ for source_set_type in "${required_types[@]}"; do
     fi
 done
 
-if [[ "$PUSH_PROVIDER" == "designer" ]]; then
+if [[ "$SMOKE_BACKEND" == "DESIGNER" ]]; then
     EXTERNAL_PROCESSOR_ARTIFACT_NAME="$(extract_artifact_root_name "$EXTERNAL_PROCESSOR_SOURCE_SET_PATH")"
     EXTERNAL_REPORT_ARTIFACT_NAME="$(extract_artifact_root_name "$EXTERNAL_REPORT_SOURCE_SET_PATH")"
 fi
 
-print_stage "init and setup infobase"
-run_cli init
+print_stage "create infobase"
+run_cli infobase create
 assert_file_exists "$(extract_connection_file_path)/1Cv8.1CD"
 
 build_json="$OUTPUT_ROOT/json/build.json"
-print_stage "push full rebuild"
+print_stage "build full rebuild"
 run_cli_json_to_file "$build_json" push --full
 assert_json_step_ok "$build_json" "$CONFIGURATION_SOURCE_SET_NAME"
 assert_json_step_ok "$build_json" "$EXTENSION_SOURCE_SET_NAME"
 
 incremental_build_json="$OUTPUT_ROOT/json/build-incremental.json"
-print_stage "push incremental no-op"
+print_stage "build incremental no-op"
 run_cli_json_to_file "$incremental_build_json" push
 assert_json_step_ok "$incremental_build_json" "$CONFIGURATION_SOURCE_SET_NAME"
 assert_json_step_ok "$incremental_build_json" "$EXTENSION_SOURCE_SET_NAME"
 
-if [[ "$PUSH_PROVIDER" == "designer" ]]; then
+if [[ "$SMOKE_BACKEND" == "DESIGNER" ]]; then
     partial_candidate="$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/CommonModules/ОбщийМодуль1/Ext/Module.bsl"
     partial_source="$(resolve_contained_existing_path "$WORK_BASE_PATH" "$partial_candidate")"
     assert_file_exists "$partial_source"
     printf '\n// issue-40 partial-load BOM smoke\n' >> "$partial_source"
 
     partial_build_json="$OUTPUT_ROOT/json/build-partial.json"
-    print_stage "push partial after Cyrillic source change"
+    print_stage "build partial after Cyrillic source change"
     run_cli_json_to_file \
         "$partial_build_json" \
-        push --source-set "$CONFIGURATION_SOURCE_SET_NAME"
+        push "$CONFIGURATION_SOURCE_SET_NAME"
     assert_json_step_ok "$partial_build_json" "$CONFIGURATION_SOURCE_SET_NAME"
     assert_json_step_partial "$partial_build_json" "$CONFIGURATION_SOURCE_SET_NAME"
 fi
@@ -661,7 +654,7 @@ print_stage "extensions properties"
 run_cli_json_to_file "$extensions_json" extensions --name "$EXTENSION_SOURCE_SET_NAME"
 assert_json_command_ok "$extensions_json" "extensions"
 
-if [[ "$PUSH_PROVIDER" == "designer" ]]; then
+if [[ "$SMOKE_BACKEND" == "DESIGNER" ]]; then
     print_stage "syntax and checks"
     run_cli check --all-extensions
     run_cli check \
@@ -677,23 +670,20 @@ if [[ "$PUSH_PROVIDER" == "designer" ]]; then
     run_test_stage
 
     print_stage "package artifacts"
-    run_cli make --output "$OUTPUT_ROOT/artifacts/configuration.cf"
+    run_cli make "$CONFIGURATION_SOURCE_SET_NAME" --output "$OUTPUT_ROOT/artifacts/configuration.cf"
     assert_file_nonempty "$OUTPUT_ROOT/artifacts/configuration.cf"
 
-    run_cli make \
+    run_cli make "$EXTENSION_SOURCE_SET_NAME" \
         --output "$OUTPUT_ROOT/artifacts/extension.cfe" \
-        --source-set "$EXTENSION_SOURCE_SET_NAME" \
         --extension "$EXTENSION_SOURCE_SET_NAME"
     assert_file_nonempty "$OUTPUT_ROOT/artifacts/extension.cfe"
 
-    run_cli make \
-        --output "$OUTPUT_ROOT/artifacts/external-processor" \
-        --source-set "$EXTERNAL_PROCESSOR_SOURCE_SET_NAME"
+    run_cli make "$EXTERNAL_PROCESSOR_SOURCE_SET_NAME" \
+        --output "$OUTPUT_ROOT/artifacts/external-processor"
     assert_file_nonempty "$OUTPUT_ROOT/artifacts/external-processor/${EXTERNAL_PROCESSOR_ARTIFACT_NAME}.epf"
 
-    run_cli make \
-        --output "$OUTPUT_ROOT/artifacts/external-report" \
-        --source-set "$EXTERNAL_REPORT_SOURCE_SET_NAME"
+    run_cli make "$EXTERNAL_REPORT_SOURCE_SET_NAME" \
+        --output "$OUTPUT_ROOT/artifacts/external-report"
     assert_file_nonempty "$OUTPUT_ROOT/artifacts/external-report/${EXTERNAL_REPORT_ARTIFACT_NAME}.erf"
 
     print_stage "deploy-ready artifact validation"
@@ -709,12 +699,19 @@ if [[ "$PUSH_PROVIDER" == "designer" ]]; then
     print_stage "launch smoke"
     run_launch_smoke
 else
-    print_stage "dump full"
-    run_cli dump --mode full
-    print_stage "dump incremental"
-    run_cli dump --mode incremental
-    print_stage "dump partial"
-    run_cli dump --mode partial --object Catalog.Items
+    print_stage "pull --force (full replacement)"
+    run_cli pull --force
+    # Subsequent pulls require the fresh dump to be recoverable from Git.
+    (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+        git -C "$WORK_BASE_PATH" init --quiet
+        git -C "$WORK_BASE_PATH" add --force -- "$CONFIGURATION_SOURCE_SET_PATH"
+    )
+    print_stage "pull (incremental)"
+    run_cli pull
+    print_stage "pull --object"
+    run_cli pull --object Catalog:Справочник1
+    assert_file_exists "$WORK_BASE_PATH/$CONFIGURATION_SOURCE_SET_PATH/Catalogs/Справочник1.xml"
 fi
 
 if [[ "$DESIGNER_SMOKE_PROFILE" == "extended" ]]; then
@@ -722,4 +719,4 @@ if [[ "$DESIGNER_SMOKE_PROFILE" == "extended" ]]; then
 fi
 
 echo
-echo "Live CLI ${PUSH_PROVIDER^^} smoke completed successfully."
+echo "Live CLI $SMOKE_BACKEND smoke completed successfully."

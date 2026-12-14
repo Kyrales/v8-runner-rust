@@ -27,7 +27,7 @@ jobs:
       checks: read
       contents: write
     steps:
-      - name: Checkout exact release commit
+      - name: Checkout exact release tag
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
@@ -42,11 +42,9 @@ jobs:
           python-version: "3.x"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: "1.95.0"
+        uses: ./.github/actions/setup-rust
 
-      - name: Verify tag, current develop source, license, and package metadata
+      - name: Verify tag, develop source, license, and package metadata
         run: python3 scripts/release/verify-release-contract.py "${RELEASE_TAG}"
 
       - name: Wait for CI on the release commit
@@ -67,8 +65,7 @@ jobs:
             echo "CI run for ${GITHUB_SHA} on develop was not found" >&2
             exit 1
           fi
-          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" \
-            --exit-status --compact --interval 30
+          gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status --compact --interval 30
 
       - name: Refuse a published release and remove only a stale draft
         env:
@@ -116,14 +113,6 @@ jobs:
             archive_ext: zip
             linux_deps: ""
             macos_deployment_target: ""
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            make_task: build-release-macos-x64
-            artifact_name: v8-runner-macos-x86_64
-            bin_suffix: ""
-            archive_ext: tar.gz
-            linux_deps: ""
-            macos_deployment_target: "10.12"
           - os: macos-latest
             target: aarch64-apple-darwin
             make_task: build-release-macos-arm64
@@ -144,10 +133,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ${{ matrix.linux_deps }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: "1.95.0"
-          targets: ${{ matrix.target }}
+        uses: ./.github/actions/setup-rust
+
+      - name: Install release target
+        run: rustup target add "${{ matrix.target }}"
 
       - name: Cache cargo registry and build output
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -242,7 +231,7 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            Release source: ${{ github.server_url }}/${{ github.repository }}
+            Release source: https://github.com/Kyrales/v8-runner-rust
             Maintained upstream: https://github.com/IngvarConsulting/v8-runner-rust
             Corresponding source and build scripts: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.ref_name }}
 
@@ -253,17 +242,16 @@ jobs:
             | --- | --- | --- |
             | `v8-runner-linux-x86_64-musl.tar.gz` | Linux, any distribution (static musl build) | Intel/AMD 64-bit |
             | `v8-runner-macos-aarch64.tar.gz` | macOS | Apple Silicon (M1 and newer) |
-            | `v8-runner-macos-x86_64.tar.gz` | macOS | Intel |
             | `v8-runner-windows-x86_64.zip` | Windows | Intel/AMD 64-bit |
 
-            Run `uname -m` to tell an Apple Silicon Mac (`arm64`) from an Intel one (`x86_64`).
+            Intel Macs are not supported since v0.17.2: build from source with `cargo build --release`.
 
             Every archive is built from the same verified source commit.
             v8-runner-assets.json binds the source tag and commit to SHA-256 metadata for every other release asset,
             and for each archive also to the path and SHA-256 of the binary inside it.
             All archives and the manifest have GitHub build attestations.
             Starting with v0.7.0, the consolidated manifest replaces per-asset .sha256 and .provenance.json sidecars.
-            Up to v0.11.0 the release also carried uncompressed binaries named v8-runner-darwin-arm64,
+            Up to v0.11.4 the release also carried uncompressed binaries named v8-runner-darwin-arm64,
             v8-runner-linux-x64 and v8-runner-win-x64.exe; they were byte-for-byte the archived binary and are gone.
           files: |
             dist/*
@@ -285,9 +273,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: v8-runner-windows-x86_64.zip
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset: v8-runner-macos-x86_64.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: v8-runner-macos-aarch64.tar.gz
@@ -372,8 +357,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERIFY_TIMEOUT_SECONDS: "120"
         run: |
+          git fetch --no-tags origin develop:refs/remotes/origin/develop
           git fetch --force --no-tags origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "${GITHUB_SHA}"
+          test "$(git rev-parse refs/remotes/origin/develop)" = "${GITHUB_SHA}"
           test "$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)" = true
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets \
             --jq '.assets | map({name,size,digest}) | sort_by(.name)' > release-assets.current.json

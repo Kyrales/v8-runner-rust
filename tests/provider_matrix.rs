@@ -42,6 +42,8 @@ fn write_project(dir: &Path, extra_yaml: &str) -> PathBuf {
         ),
     )
     .expect("write config");
+    // Отправка без памяти о базе отказала бы `untracked_base`, не дойдя до выбора исполнителя.
+    support::memory::remember_sample(dir);
     config_path
 }
 
@@ -174,6 +176,188 @@ fn a_provider_override_is_a_scalar_for_an_operation_with_a_choice() {
     assert_eq!(code, 0, "a valid override is accepted: {payload}");
 }
 
+/// Исполнитель вне матрицы у `download` отвергается той же проверкой настроек, что у
+/// `push`: один владелец матрицы, один род отказа, до запуска платформы. Прежде экспорт
+/// пропускал ключ мимо проверки и отвечал `environment_unavailable` из своей таблицы.
+#[test]
+fn a_foreign_download_provider_is_refused_like_push_before_the_platform_starts() {
+    let dir = temp_workspace();
+    let config_path = write_project(dir.path(), "providers:\n  download: webinst\n");
+    // База готова, утилиты на месте и отмечают запуск: отказ обязан прийти от проверки
+    // настроек, а не от неготовой среды.
+    fs::create_dir_all(dir.path().join("ib")).expect("infobase dir");
+    fs::write(dir.path().join("ib").join("1Cv8.1CD"), "").expect("infobase file");
+    let started = dir.path().join("platform-started");
+    for utility in ["1cv8", "ibcmd", "webinst"] {
+        write_shell_script(
+            &dir.path().join("platform").join("bin").join(utility),
+            &format!("touch '{}'\nexit 0", started.display()),
+        );
+    }
+    let output = dir.path().join("out").join("main.cf");
+    let output = output.display().to_string();
+    let commands: [&[&str]; 3] = [
+        &["push", "--dry-run"],
+        &[
+            "download", "main", "--state", "working", "--output", &output,
+        ],
+        &[
+            "infobase",
+            "configuration",
+            "export",
+            "main",
+            "--state",
+            "working",
+            "--output",
+            &output,
+        ],
+    ];
+
+    let mut messages = Vec::new();
+    for arguments in commands {
+        let (code, payload) = run(&config_path, arguments);
+        let shown = arguments.join(" ");
+        assert_eq!(code, 2, "`{shown}` refuses as invalid input: {payload}");
+        assert_eq!(
+            payload["error"]["code"], "invalid_argument",
+            "`{shown}`: {payload}"
+        );
+        assert_eq!(
+            payload["error"]["kind"], "validation",
+            "`{shown}`: {payload}"
+        );
+        let message = payload["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .to_owned();
+        assert!(
+            message.contains("providers.download: 'webinst' does not implement")
+                && message.contains("implemented: agent, designer, ibcmd"),
+            "`{shown}` names the key and the executors that implement it: {message}"
+        );
+        assert!(
+            payload
+                .get("data")
+                .and_then(|data| data.get("provider"))
+                .is_none(),
+            "`{shown}`: selection must not begin, no provider receipt: {payload}"
+        );
+        messages.push(message);
+    }
+    assert!(
+        messages.windows(2).all(|pair| pair[0] == pair[1]),
+        "every command answers one wrong key with one refusal: {messages:#?}"
+    );
+    assert!(!started.exists(), "no platform utility may start");
+}
+
+/// Семейство переноса читает только свои ключи `providers.*`: ключ сборки, назначивший
+/// Конфигуратор автономному серверу без строки прямого шлюза, не входит в настройки
+/// `download` и `infobase dump` и отказа по себе не даёт. Превью доходит до выбора
+/// исполнителя: `download` берёт шлюз, а снимку отказывает выбор — у его единственного
+/// исполнителя нет пути к серверу, — а не ключ сборки.
+#[test]
+fn a_foreign_operation_key_does_not_block_the_transfer_family() {
+    let dir = temp_workspace();
+    let config_path = write_project(dir.path(), "providers:\n  build: designer\n");
+    let exchange = dir.path().join("exchange");
+    fs::create_dir_all(&exchange).expect("exchange dir");
+    let yaml = fs::read_to_string(&config_path).expect("config");
+    let file_infobase = format!(
+        "infobase:\n  connection: 'File={}'\n",
+        dir.path().join("ib").display()
+    );
+    assert!(yaml.contains(&file_infobase), "{yaml}");
+    // Превью к шлюзу не подключается: порт закрыт, и дойти до него было бы ошибкой.
+    let standalone = format!(
+        "infobase:\n  user: agent\n  password: secret\n  standalone:\n    gate: 127.0.0.1:1\n    exchange:\n      dir: {}\n",
+        exchange.display()
+    );
+    fs::write(&config_path, yaml.replace(&file_infobase, &standalone)).expect("config");
+    let output = dir.path().join("out").join("main.cf");
+    let output = output.display().to_string();
+    let snapshot = dir.path().join("out").join("base.dt");
+    let snapshot = snapshot.display().to_string();
+
+    let download = [
+        "download",
+        "main",
+        "--state",
+        "working",
+        "--output",
+        &output,
+        "--dry-run",
+    ];
+    let (code, payload) = run(&config_path, &download);
+    assert_eq!(code, 0, "the build key does not block download: {payload}");
+    assert_eq!(
+        payload["data"]["provider"]["selected"], "agent",
+        "{payload}"
+    );
+    assert_eq!(payload["data"]["provider_dispatched"], false, "{payload}");
+
+    let dump = ["infobase", "dump", "--output", &snapshot, "--dry-run"];
+    let (code, payload) = run(&config_path, &dump);
+    assert_ne!(code, 0, "{payload}");
+    assert_eq!(
+        payload["error"]["message"],
+        "infobase.dump has no executor with a declared way to the standalone server: designer reaches a standalone server by the direct gate, which is not declared: declare infobase.connection as Srvr=<host>:<port>;Ref=<name>",
+        "provider selection refuses the snapshot, not the build key: {payload}"
+    );
+    assert!(
+        !payload["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .contains("providers."),
+        "{payload}"
+    );
+}
+
+/// Внутри семейства переноса команда читает ключ только своей операции: неверный
+/// `providers.infobase.dump` не мешает `download`, но останавливает `infobase dump`.
+#[test]
+fn a_transfer_command_checks_only_the_key_of_its_own_operation() {
+    let dir = temp_workspace();
+    let config_path = write_project(dir.path(), "providers:\n  infobase.dump: webinst\n");
+    let output = dir.path().join("out").join("main.cf");
+    let output = output.display().to_string();
+    let snapshot = dir.path().join("out").join("base.dt");
+    let snapshot = snapshot.display().to_string();
+
+    let download = [
+        "download",
+        "main",
+        "--state",
+        "working",
+        "--output",
+        &output,
+        "--dry-run",
+    ];
+    let (_, payload) = run(&config_path, &download);
+    // Настройки приняты: команда дошла до выбора исполнителя. Готова ли база — уже
+    // не вопрос настроек.
+    assert_ne!(
+        payload["error"]["code"], "invalid_argument",
+        "the dump key does not block download: {payload}"
+    );
+    assert!(
+        payload["data"]["provider"].is_object(),
+        "download reached provider selection: {payload}"
+    );
+
+    let dump = ["infobase", "dump", "--output", &snapshot, "--dry-run"];
+    let (code, payload) = run(&config_path, &dump);
+    assert_eq!(code, 2, "{payload}");
+    assert_eq!(payload["error"]["code"], "invalid_argument", "{payload}");
+    assert!(
+        payload["error"]["message"]
+            .as_str()
+            .expect("error message")
+            .contains("infobase.dump"),
+        "{payload}"
+    );
+}
+
 /// Публикация не входит ни в одну цепочку умолчаний: она меняет веб-сервер вне
 /// рабочего каталога и делается только отдельной командой.
 #[test]
@@ -183,7 +367,7 @@ fn no_default_chain_names_the_publication_provider() {
     for command in [
         vec!["push", "--dry-run"],
         vec!["infobase", "create", "--dry-run"],
-        vec!["pull", "--mode", "full", "--dry-run"],
+        vec!["pull", "--force", "--dry-run"],
     ] {
         let (code, payload) = run(&config_path, &command);
         assert_eq!(code, 0, "{payload}");
@@ -193,5 +377,91 @@ fn no_default_chain_names_the_publication_provider() {
             "`{}` mentions publication: {text}",
             command.join(" ")
         );
+    }
+}
+
+/// У кластера `ibcmd` в строках операций нет (#206): ключ `providers.<операция>: ibcmd`
+/// отказывает при проверке настроек у каждой операции, которую он прежде исполнял, называет
+/// исполнителей строки и не запускает платформу.
+#[test]
+fn a_cluster_base_refuses_ibcmd_for_every_operation_it_left() {
+    let dir = temp_workspace();
+    let config_path = write_project(dir.path(), "");
+    let started = dir.path().join("platform-started");
+    for utility in ["1cv8", "ibcmd"] {
+        write_shell_script(
+            &dir.path().join("platform").join("bin").join(utility),
+            &format!("touch '{}'\nexit 0", started.display()),
+        );
+    }
+    let cluster = fs::read_to_string(&config_path)
+        .expect("config")
+        .replace(
+            &format!("connection: 'File={}'", dir.path().join("ib").display()),
+            "connection: 'Srvr=srv;Ref=demo'\n  dbms:\n    kind: PostgreSQL\n    server: db\n    name: demo",
+        );
+    let output = dir.path().join("out").display().to_string();
+    let snapshot = dir.path().join("main.dt");
+    fs::write(&snapshot, "dt").expect("snapshot");
+    let snapshot = snapshot.display().to_string();
+    let cf = format!("{output}.cf");
+    let dt = format!("{output}.dt");
+    let rows: [(&str, &str, Vec<&str>); 6] = [
+        ("push", "agent, designer", vec!["push", "--dry-run"]),
+        (
+            "pull",
+            "agent, designer",
+            vec!["pull", "--force", "--dry-run"],
+        ),
+        (
+            "download",
+            "agent, designer",
+            vec!["download", "main", "--output", &cf, "--dry-run"],
+        ),
+        (
+            "extensions",
+            "agent, designer",
+            vec!["extensions", "list", "--dry-run"],
+        ),
+        (
+            "infobase.dump",
+            "agent, designer",
+            vec!["infobase", "dump", "--output", &dt, "--dry-run"],
+        ),
+        (
+            "infobase.restore",
+            "agent, designer",
+            vec![
+                "infobase",
+                "restore",
+                "--input",
+                &snapshot,
+                "--replace",
+                "--dry-run",
+            ],
+        ),
+    ];
+    for (key, implemented, arguments) in rows {
+        fs::write(
+            &config_path,
+            cluster.replace(
+                "format: DESIGNER\n",
+                &format!("format: DESIGNER\nproviders:\n  {key}: ibcmd\n"),
+            ),
+        )
+        .expect("cluster config");
+        let (code, payload) = run(&config_path, &arguments);
+        let shown = arguments.join(" ");
+        assert_eq!(code, 2, "`{shown}`: {payload}");
+        let message = payload["error"]["message"].as_str().unwrap_or_default();
+        let expected = if implemented.contains(',') {
+            format!(
+                "providers.{key}: 'ibcmd' does not implement this operation on a cluster infobase; implemented: {implemented}"
+            )
+        } else {
+            format!("providers.{key}")
+        };
+        assert!(message.contains(&expected), "`{shown}`: {message}");
+        assert!(!started.exists(), "`{shown}` started the platform");
     }
 }

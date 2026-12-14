@@ -58,7 +58,9 @@ pub struct McpRunModuleTestsRequest {
 #[serde(default, rename_all = "camelCase")]
 pub struct McpDumpConfigRequest {
     /// Optional raw dump mode. Null/blank defaults to `INCREMENTAL` in service mappers.
-    #[schemars(description = "Dump mode, for example FULL or INCREMENTAL.")]
+    #[schemars(
+        description = "Dump mode. INCREMENTAL (default) dumps changed objects over the source directory; PARTIAL dumps only the listed objects; FULL dumps the whole configuration and replaces the source directory. Every mode refuses before the dump while uncommitted work in the source directory would be lost, and when the directory is outside git and holds files: commit or stash it and call again, or run the CLI `pull <SET> --force` for the same source set, which discards it; the refusal names the exact command and every file at risk. An INCREMENTAL dump whose configuration generation is unchanged answers up_to_date and touches nothing. In an EDT-format project every mode replaces the project directory."
+    )]
     pub mode: Option<String>,
     /// Optional extension name.
     #[schemars(
@@ -101,7 +103,7 @@ pub struct McpLaunchAppRequest {
     pub wait_ready: Option<bool>,
     /// Which address opens the base: web or connection. Thin client only.
     #[schemars(
-        description = "Which address opens the base: web for infobase.web.url, connection for infobase.connection. Thin client only; the default follows the target kind."
+        description = "Which address opens the base: web for infobase.web.url, connection for infobase.connection. Thin client only; the default is infobase.connection, or infobase.web.url when no connection string is declared."
     )]
     pub via: Option<String>,
 }
@@ -252,6 +254,17 @@ mod tests {
 
         let dump = schemars::schema_for!(McpDumpConfigRequest);
         let dump_json = serde_json::to_value(dump).expect("schema json");
+        // Описание режима говорит последствие FULL и выход из отказа, который у MCP есть.
+        let mode = dump_json["properties"]["mode"]["description"]
+            .as_str()
+            .expect("mode description");
+        for phrase in [
+            "FULL dumps the whole configuration and replaces the source directory",
+            "commit or stash it and call again, or run the CLI `pull <SET> --force` for the same source set",
+            "In an EDT-format project every mode replaces the project directory",
+        ] {
+            assert!(mode.contains(phrase), "{phrase:?}: {mode}");
+        }
         assert_eq!(
             dump_json["properties"]["objects"]["description"],
             "Metadata objects for PARTIAL dumps. Use canonical TYPE:NAME selectors (for example Catalog:Items); legacy TYPE.NAME selectors are accepted for compatibility. Selector syntax is validated before the platform is started."

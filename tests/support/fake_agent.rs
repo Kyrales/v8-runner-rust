@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +21,69 @@ use russh_sftp::protocol::{
 
 pub const AGENT_PASSWORD: &str = "agentpass";
 
+/// Команда, которую двойник держит, пока тест её не отпустит: так тест прерывает раннер
+/// посреди команды, не гадая по часам. Держится каждая подходящая команда каждого
+/// соединения: двойник клонируется на соединение, и удержание едет с ним. Ждёт двойник
+/// внутри обработчика данных, поэтому, пока команда удержана, сессия этого соединения не
+/// обслуживает ничего другого — ни SFTP, ни keepalive.
+#[derive(Clone)]
+pub struct Hold {
+    /// Начало строки команды.
+    pub command: String,
+    /// Файл, который двойник кладёт, когда команда пришла.
+    pub started: PathBuf,
+    /// Файл, которого двойник ждёт, прежде чем ответить.
+    pub release: PathBuf,
+    /// Чем двойник отвечает, когда его отпустили.
+    pub reply: HoldReply,
+}
+
+/// Ответ удержанной команды.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HoldReply {
+    /// Обычный ответ двойника на эту команду.
+    Normal,
+    /// Кадр хода приходит сразу, обычный ответ — после освобождения команды.
+    ProgressThenNormal(&'static str),
+    /// Сообщение об ошибке агента.
+    Error,
+    /// Несколько JSON-массивов одного ответа: диагностические сообщения и итог.
+    JsonMessages(&'static str),
+    /// Канал закрыт без итогового сообщения.
+    Close,
+    /// Неразобранный stderr перед закрытием канала без ответа.
+    StderrThenClose(&'static str),
+    /// Команда исполнена как обычно, но ответ о ней — проза вместо массива сообщений; с
+    /// `close` двойник после неё закрывает канал.
+    Prose { text: &'static str, close: bool },
+}
+
+/// Запись по SFTP, которую двойник держит, пока тест её не отпустит. Держится только
+/// первая запись соединения: SFTP-сервер забирает удержание, открывая её.
+#[derive(Clone)]
+pub struct SftpHold {
+    /// Файл, который двойник кладёт, когда запись началась.
+    pub started: PathBuf,
+    /// Файл, которого двойник ждёт, прежде чем писать.
+    pub release: PathBuf,
+}
+
+/// Ждёт файла `release` не дольше полуминуты, уступая рантайм двойника. Паника внутри
+/// обработчика russh пропала бы молча, поэтому просроченное ожидание пишется в stderr, а
+/// двойник отвечает как обычно: тест падает на своих сроках, с понятной причиной.
+async fn wait_for_release(release: &Path) {
+    for _ in 0..3_000 {
+        if release.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eprintln!(
+        "fake agent: the test never released the held command ({})",
+        release.display()
+    );
+}
+
 /// Один экземпляр на соединение, общее состояние — через `Arc`.
 #[derive(Clone)]
 pub struct FakeAgent {
@@ -31,20 +94,55 @@ pub struct FakeAgent {
     pub base_dir: Option<PathBuf>,
     pub base_dir_file: PathBuf,
     pub designer_pid_file: PathBuf,
-    /// Поколение конфигурации: растёт с каждой удачной загрузкой.
+    /// Поколение основной конфигурации: растёт с каждой удачной её загрузкой.
     pub generation: Arc<AtomicU64>,
+    /// Поколения расширений по имени: у каждого своё, как у платформы.
+    pub extension_generations: Arc<Mutex<HashMap<String, u64>>>,
     /// Двойник шлюза автономного сервера: каталог пользователя задан прямо (у шлюза
     /// нет карты `agentbasedir.json`), логин — имя пользователя базы.
     pub gate: Option<(String, PathBuf)>,
     /// SFTP только на чтение — как у живого шлюза `ibsrv` 8.3.27 (замер 15.09.2026:
     /// mkdir/rmdir/get работают, open на запись — Failure).
     pub sftp_read_only: bool,
+    pub refuse_sftp: bool,
+    /// Команда shell, которую двойник держит до знака теста.
+    pub hold: Option<Hold>,
+    /// Запись по SFTP, которую двойник держит до знака теста.
+    pub sftp_hold: Option<SftpHold>,
+    /// Принимать любой логин и пароль управляемого агента: так двойник обслуживает
+    /// команды, чьи учётные данные называет сам тест (`clone --user --password`).
+    pub any_credentials: bool,
+    /// Выгрузка в файлы отвечает ошибкой агента, пока флаг поднят.
+    pub fail_dump: Arc<AtomicBool>,
+    /// Опись `ConfigDumpInfo.xml`, которую пишет выгрузка в файлы; `None` — опись без
+    /// элементов.
+    pub dump_info: Arc<Mutex<Option<String>>>,
+    /// Диагностика служебной команды подключения перед командой запроса.
+    pub connect_log: Option<&'static str>,
+    /// Строка журнала, которой выгрузка в файлы открывает свой ответ, — до хода и итога.
+    pub dump_log: Option<&'static str>,
+    /// Дополнительные массивы ответа перед обычным ходом выгрузки.
+    pub dump_frames: &'static str,
+    /// Тип отказа при включении уведомлений о ходе.
+    pub notification_error: Option<&'static str>,
+    /// Подключён ли агент к базе: повторный `common connect-ib` отвечает
+    /// `DesignerAlreadyConnectedToInfoBase`, как платформа.
+    pub connected: Arc<AtomicBool>,
+    /// `common connect-ib` отвечает ошибкой платформы, пока флаг поднят.
+    pub fail_connect: Arc<AtomicBool>,
+    /// Команды базы без подключения отвечают ошибкой платформы, пока флаг поднят: так тест
+    /// показывает подключение, которое устарело (сеанс завершили, сервер перезапустили).
+    pub require_connection: Arc<AtomicBool>,
+    pub detached_error: &'static str,
     /// Каналы соединения: подсистема SFTP забирает свой канал в поток.
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     /// Каналы, отданные SFTP: их байты — не команды shell.
     sftp_channels: Arc<Mutex<Vec<ChannelId>>>,
     /// Состав расширений базы: `properties get/set`, `create`, `delete`.
     pub extensions: Arc<Mutex<Vec<FakeExtension>>>,
+    /// Коды языков конфигурации: синониму с другим кодом двойник отвечает `LanguageNotFound`.
+    pub languages: Vec<&'static str>,
+    pub gate_language_dump: bool,
     /// Что было собрано из каких xml: обратная выгрузка возвращает тот же описатель.
     external_sources: Arc<Mutex<HashMap<PathBuf, String>>>,
     buffers: Arc<Mutex<HashMap<ChannelId, Vec<u8>>>>,
@@ -94,9 +192,26 @@ impl FakeAgent {
             designer_pid_file,
             gate: None,
             sftp_read_only: false,
+            refuse_sftp: false,
+            hold: None,
+            sftp_hold: None,
+            any_credentials: false,
+            fail_dump: Arc::new(AtomicBool::new(false)),
+            dump_info: Arc::new(Mutex::new(None)),
+            connect_log: None,
+            dump_log: None,
+            dump_frames: "",
+            notification_error: None,
+            connected: Arc::new(AtomicBool::new(false)),
+            fail_connect: Arc::new(AtomicBool::new(false)),
+            require_connection: Arc::new(AtomicBool::new(false)),
+            detached_error: "DesignerNotConnectedToInfoBase",
             channels: Arc::new(Mutex::new(HashMap::new())),
             sftp_channels: Arc::new(Mutex::new(Vec::new())),
             generation: Arc::new(AtomicU64::new(1)),
+            extension_generations: Arc::new(Mutex::new(HashMap::new())),
+            languages: vec!["ru", "en"],
+            gate_language_dump: false,
             extensions: Arc::new(Mutex::new(vec![FakeExtension {
                 name: "Зонд".to_owned(),
                 active: true,
@@ -195,6 +310,34 @@ impl FakeAgent {
         format!("{:040x}", self.generation.load(Ordering::SeqCst))
     }
 
+    /// Токен поколения основной конфигурации или расширения `extension`.
+    fn token_of(&self, extension: Option<&str>) -> String {
+        match extension {
+            None => self.token(),
+            Some(name) => {
+                let generations = self.extension_generations.lock().expect("generations");
+                format!("e{:039x}", generations.get(name).copied().unwrap_or(1))
+            }
+        }
+    }
+
+    /// Загрузка меняет поколение того, во что грузит.
+    fn advance(&self, extension: Option<&str>) {
+        match extension {
+            None => {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(name) => {
+                *self
+                    .extension_generations
+                    .lock()
+                    .expect("generations")
+                    .entry(name.to_owned())
+                    .or_insert(1) += 1;
+            }
+        }
+    }
+
     /// Ответ на одну команду и признак «сессия завершается».
     fn respond(&self, line: &str) -> (String, bool) {
         self.log(line);
@@ -206,34 +349,127 @@ impl FakeAgent {
                 .map(str::to_owned)
         };
         let has = |flag: &str| words.iter().any(|word| word == &format!("--{flag}"));
+        if line == "options set --notify-progress=yes" {
+            if let Some(error_type) = self.notification_error {
+                let error = serde_json::json!([{"type": "error", "error-type": error_type}]);
+                return (format!("{error}\n"), false);
+            }
+        }
         if line.starts_with("options set")
             || line == "common connect-ib"
             || line == "common disconnect-ib"
         {
+            if line == "common disconnect-ib" {
+                self.connected.store(false, Ordering::SeqCst);
+            }
+            if line == "common connect-ib" && self.fail_connect.load(Ordering::SeqCst) {
+                return (
+                    "[{\"type\":\"error\",\"error-type\":\"InfoBaseNotFound\",\"message\":\"Информационная база не найдена\"}]\n".to_owned(),
+                    false,
+                );
+            }
+            if line == "common connect-ib" && self.connected.swap(true, Ordering::SeqCst) {
+                return (
+                    "[{\"type\":\"error\",\"error-type\":\"DesignerAlreadyConnectedToInfoBase\",\"message\":\"Конфигуратор уже подключен к информационной базе\"}]
+".to_owned(),
+                    false,
+                );
+            }
+            if let Some(message) = self.connect_log.filter(|_| line == "common connect-ib") {
+                return (
+                    format!(
+                        "{}\n{}",
+                        serde_json::json!([{"type":"log", "message":message}]),
+                        success()
+                    ),
+                    false,
+                );
+            }
             return (success(), false);
+        }
+        if self.require_connection.load(Ordering::SeqCst) && !self.connected.load(Ordering::SeqCst)
+        {
+            // Долгая команда успевает прислать ход, прежде чем откажет.
+            let progress = if line.starts_with("config dump-config-to-files") {
+                "[{\"type\":\"progress\",\"body\":{\"message\":\"Выгрузка\",\"percent\":0}}]\n"
+            } else {
+                ""
+            };
+            return (
+                format!(
+                    "{progress}[{{\"type\":\"error\",\"error-type\":\"{}\",\"message\":\"Конфигуратор не подключен к информационной базе\"}}]\n",
+                    self.detached_error
+                ),
+                false,
+            );
         }
         if line.starts_with("config generation-id") {
             return (
-                format!("[{{\"type\":\"success\",\"body\":\"{}\"}}]\n", self.token()),
+                format!(
+                    "[{{\"type\":\"success\",\"body\":\"{}\"}}]\n",
+                    self.token_of(option("extension").as_deref())
+                ),
                 false,
             );
         }
         if line.starts_with("config dump-config-to-files") {
+            if self.fail_dump.load(Ordering::SeqCst) {
+                return (
+                    "[{\"type\":\"error\",\"error-type\":\"ConfigFilesError\",\"message\":\"Выгрузка не выполнена\"}]\n".to_owned(),
+                    false,
+                );
+            }
             let dir = option("dir").unwrap_or_default();
             let target = self.user_dir().join(&dir);
             fs::create_dir_all(&target).expect("agent output dir");
-            fs::write(target.join("Configuration.xml"), "<Configuration/>\n").expect("dump file");
+            let objects = option("list-file")
+                .map(|list| fs::read_to_string(self.user_dir().join(list)).unwrap_or_default());
+            if self.gate_language_dump {
+                self.dump_language_descriptors(&target, objects.as_deref());
+            } else {
+                fs::write(target.join("Configuration.xml"), "<Configuration/>\n")
+                    .expect("dump file");
+            }
+            // Как платформа: выгрузка целиком и по изменившемуся пишет файл версий.
+            if option("list-file").is_none() {
+                let dump_info = self.dump_info.lock().expect("dump info").clone();
+                fs::write(
+                    target.join("ConfigDumpInfo.xml"),
+                    dump_info.unwrap_or_else(|| {
+                        "<ConfigDumpInfo format=\"Hierarchical\" version=\"2.20\"/>\n".to_owned()
+                    }),
+                )
+                .expect("dump info");
+            }
             if has("update") {
                 fs::write(target.join("updated.txt"), "updated").expect("update marker");
             }
-            if let Some(list) = option("list-file") {
-                let objects = fs::read_to_string(self.user_dir().join(list)).unwrap_or_default();
+            if let Some(objects) = objects {
                 self.log(&format!(
                     "list: {}",
                     objects.split_whitespace().collect::<Vec<_>>().join(";")
                 ));
             }
-            return (progress_then_success("Выгрузка конфигурации"), false);
+            let progress = if self.notification_error.is_some() {
+                "[{\"type\":\"success\"}]\n".to_owned()
+            } else {
+                format!(
+                    "{}{}",
+                    self.dump_frames,
+                    progress_then_success("Выгрузка конфигурации")
+                )
+            };
+            return match self.dump_log {
+                Some(message) => (
+                    format!(
+                        "{}
+{progress}",
+                        serde_json::json!([{"type": "log", "message": message}])
+                    ),
+                    false,
+                ),
+                None => (progress, false),
+            };
         }
         if line.starts_with("config load-config-from-files") {
             let dir = option("dir").unwrap_or_default();
@@ -257,7 +493,30 @@ impl FakeAgent {
                         .join(";")
                 ));
             }
-            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.advance(option("extension").as_deref());
+            // Как платформа: с `--update-config-dump-info` файл версий в каталоге загрузки
+            // переписывается; рядом с журналом команд (`<журнал>.version-files`) записано,
+            // какой файл загрузка там застала.
+            if has("update-config-dump-info") {
+                let version_file = source.join("ConfigDumpInfo.xml");
+                let found = fs::read_to_string(&version_file).unwrap_or_default();
+                if let Ok(mut seen) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.commands_log.with_extension("version-files"))
+                {
+                    use std::io::Write;
+                    let _ = writeln!(seen, "{}", found.trim());
+                }
+                fs::write(
+                    &version_file,
+                    format!(
+                        "<ConfigDumpInfo version=\"2.20\" agent-load=\"{}\"/>\n",
+                        self.token()
+                    ),
+                )
+                .expect("agent version file");
+            }
             return (progress_then_success("Загрузка конфигурации"), false);
         }
         if line.starts_with("config update-db-cfg") {
@@ -413,6 +672,38 @@ impl FakeAgent {
                     false,
                 );
             }
+            // Как настоящий агент: код языка вне конфигурации — отказ, ничего не создано.
+            let synonym = option("synonym").unwrap_or_default();
+            let unknown = synonym
+                .split(';')
+                .filter_map(|part| part.split_once('=').map(|(code, _)| code.trim()))
+                .find(|code| !self.languages.contains(code));
+            if let Some(code) = unknown {
+                if self.gate.is_some() {
+                    self.extensions
+                        .lock()
+                        .expect("extensions")
+                        .push(FakeExtension {
+                            name: "Расширение".to_owned(),
+                            active: true,
+                            safe_mode: false,
+                            unsafe_action_protection: false,
+                            purpose: "customization".to_owned(),
+                        });
+                    return (
+                        format!(
+                            "[{{\"message\":\"Язык с кодом '{code}' не найден\\n\",\"type\":\"error\"}}]\n"
+                        ),
+                        false,
+                    );
+                }
+                return (
+                    format!(
+                        "[{{\"type\":\"error\",\"error-type\":\"LanguageNotFound\",\"message\":\"Язык с кодом '{code}' не найден\",\"body\":[]}}]"
+                    ),
+                    false,
+                );
+            }
             let name = option("extension").unwrap_or_default();
             self.extensions
                 .lock()
@@ -452,6 +743,36 @@ impl FakeAgent {
             "[{\"type\":\"error\",\"error-type\":\"CommandFormatError\",\"message\":\"Неизвестная команда\"}]\n".to_owned(),
             false,
         )
+    }
+
+    fn dump_language_descriptors(&self, target: &Path, selectors: Option<&str>) {
+        let selected =
+            |name: &str| selectors.is_none_or(|list| list.lines().any(|item| item == name));
+        let mut children = String::new();
+        for (index, code) in self.languages.iter().enumerate() {
+            let name = format!("Язык{index}");
+            children.push_str(&format!("<Language>{name}</Language>"));
+            if selected(&format!("Language.{name}")) {
+                let dir = target.join("Languages");
+                fs::create_dir_all(&dir).expect("language dir");
+                fs::write(
+                    dir.join(format!("{name}.xml")),
+                    format!(
+                        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Language><Properties><Name>{name}</Name><LanguageCode>{code}</LanguageCode></Properties></Language></MetaDataObject>"#
+                    ),
+                )
+                .expect("language descriptor");
+            }
+        }
+        if selected("Configuration") {
+            fs::write(
+                target.join("Configuration.xml"),
+                format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration><ChildObjects>{children}</ChildObjects></Configuration></MetaDataObject>"#
+                ),
+            )
+            .expect("configuration descriptor");
+        }
     }
 }
 
@@ -521,7 +842,9 @@ impl server::Handler for FakeAgent {
         }
         // Правило агента: база без пользователей принимает пустой логин и пустую или
         // настроенную пару; любое другое имя отвергается.
-        if self.accept_password && user.is_empty() && password == AGENT_PASSWORD {
+        if self.any_credentials
+            || (self.accept_password && user.is_empty() && password == AGENT_PASSWORD)
+        {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -558,6 +881,11 @@ impl server::Handler for FakeAgent {
             session.channel_failure(channel_id)?;
             return Ok(());
         }
+        if self.refuse_sftp {
+            session.channel_failure(channel_id)?;
+            session.close(channel_id)?;
+            return Ok(());
+        }
         let channel = self.channels.lock().expect("channels").remove(&channel_id);
         let Some(channel) = channel else {
             session.channel_failure(channel_id)?;
@@ -574,6 +902,7 @@ impl server::Handler for FakeAgent {
             commands_log: self.commands_log.clone(),
             handles: HashMap::new(),
             next_handle: 0,
+            hold: self.sftp_hold.clone(),
         };
         tokio::spawn(async move {
             russh_sftp::server::run(channel.into_stream(), handler).await;
@@ -623,6 +952,71 @@ impl server::Handler for FakeAgent {
             lines
         };
         for line in lines {
+            let held = self
+                .hold
+                .clone()
+                .filter(|hold| line.starts_with(&hold.command));
+            if let Some(hold) = held {
+                if let Err(error) = fs::write(&hold.started, "") {
+                    eprintln!("fake agent: cannot mark the held command started: {error}");
+                }
+                if let HoldReply::ProgressThenNormal(message) = hold.reply {
+                    session.data(channel, message.as_bytes().to_vec())?;
+                    // russh sends the buffered data after returning from this handler.
+                    let shell = session.handle();
+                    let agent = self.clone();
+                    tokio::spawn(async move {
+                        wait_for_release(&hold.release).await;
+                        let (reply, closing) = agent.respond(&line);
+                        let _ = shell.data(channel, reply.into_bytes()).await;
+                        if closing {
+                            let _ = shell.eof(channel).await;
+                            let _ = shell.close(channel).await;
+                        }
+                    });
+                    continue;
+                }
+                wait_for_release(&hold.release).await;
+                match hold.reply {
+                    HoldReply::Normal | HoldReply::ProgressThenNormal(_) => {}
+                    HoldReply::Error => {
+                        self.log(&line);
+                        let failure = r#"[{"type":"error","error-type":"UnknownError","message":"held command failed"}]"#;
+                        session.data(channel, format!("{failure}\n").into_bytes())?;
+                        continue;
+                    }
+                    HoldReply::JsonMessages(messages) => {
+                        self.log(&line);
+                        session.data(channel, messages.as_bytes().to_vec())?;
+                        continue;
+                    }
+                    HoldReply::StderrThenClose(text) => {
+                        self.log(&line);
+                        session.extended_data(channel, 1, text.as_bytes().to_vec())?;
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                        break;
+                    }
+                    HoldReply::Close => {
+                        self.log(&line);
+                        session.eof(channel)?;
+                        session.close(channel)?;
+                        // Канал закрыт: остальные строки пакета читать уже некому.
+                        break;
+                    }
+                    HoldReply::Prose { text, close } => {
+                        // Работа сделана, как у настоящей команды; ответ о ней — проза.
+                        let _ = self.respond(&line);
+                        session.data(channel, text.as_bytes().to_vec())?;
+                        if close {
+                            session.eof(channel)?;
+                            session.close(channel)?;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             let (reply, closing) = self.respond(&line);
             session.data(channel, reply.into_bytes())?;
             if closing {
@@ -643,6 +1037,7 @@ struct FakeSftp {
     commands_log: PathBuf,
     handles: HashMap<String, FakeSftpHandle>,
     next_handle: u64,
+    hold: Option<SftpHold>,
 }
 
 enum FakeSftpHandle {
@@ -719,6 +1114,12 @@ impl russh_sftp::server::Handler for FakeSftp {
             if self.read_only {
                 self.log("open-refused", &filename);
                 return Err(StatusCode::Failure);
+            }
+            if let Some(hold) = self.hold.take() {
+                if let Err(error) = fs::write(&hold.started, "") {
+                    eprintln!("fake agent: cannot mark the held write started: {error}");
+                }
+                wait_for_release(&hold.release).await;
             }
             self.log("write", &filename);
             let file = fs::OpenOptions::new()
@@ -937,18 +1338,275 @@ pub fn start_fake_agent(agent: FakeAgent) -> u16 {
 
 /// То же, но ключ хоста называет вызывающий: тесты закрепления сверяют именно его.
 pub fn start_fake_agent_with_host_key(agent: FakeAgent, key: russh::keys::PrivateKey) -> u16 {
-    let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+    start_fake_agent_on(agent, key, 0)
+}
+
+/// Файл, в который поддельный `1cv8` пишет порт и ключ хоста своего запуска: рядом с
+/// файлом раскладки агента.
+pub fn launch_request_file(base_dir_file: &Path) -> PathBuf {
+    let mut name = base_dir_file.as_os_str().to_owned();
+    name.push(".launch");
+    PathBuf::from(name)
+}
+
+/// Двойник управляемого агента «поднимается» вместе с поддельным `1cv8`.
+///
+/// Раннер передаёт агенту порт (`/AgentPort`) и ключ хоста (`/AgentSSHHostKey`), а
+/// поддельный `1cv8` пишет их в файл запроса. Поток двойника ждёт этот файл и поднимает
+/// SSH-сервер на том порту с тем ключом — как настоящий агент. `presented` подменяет ключ:
+/// так проверяется отказ чужому ключу. Поток живёт, пока жив каталог файла запроса.
+pub fn serve_managed_launches(agent: FakeAgent, presented: Option<russh::keys::PrivateKey>) {
+    serve_managed_launches_with(agent, presented, |_, _, _| {});
+}
+
+/// На первом порту успевает привязаться чужой SSH-сервер. Он остаётся привязанным,
+/// пока существует каталог теста, поэтому обычный двойник должен пережить ошибку bind.
+pub fn collide_with_first_managed_launch(agent: FakeAgent) -> std::sync::mpsc::Receiver<u16> {
+    let (ports_tx, ports_rx) = std::sync::mpsc::channel();
+    let mut first: Option<(PathBuf, u32, _)> = None;
+    let foreign_log = agent.commands_log.with_extension("foreign.log");
+    serve_managed_launches_with(agent, None, move |agent, port, text| {
+        if let Some((key_path, pid, _listener)) = &first {
+            assert!(
+                !key_path.exists(),
+                "the failed attempt left its key: {key_path:?}"
+            );
+            assert!(
+                !process_is_alive(*pid),
+                "the failed attempt left its process: {pid}"
+            );
+            assert!(
+                !foreign_log.exists(),
+                "the foreign server received a command"
+            );
+        } else {
+            let key_path = PathBuf::from(text.lines().nth(1).expect("first host key"));
+            let pid = read_or_empty(&agent.designer_pid_file)
+                .trim()
+                .parse()
+                .expect("first fake 1cv8 pid");
+            let mut foreign = agent.clone();
+            foreign.commands_log = foreign_log.clone();
+            let (_, stop) = start_stoppable_fake_agent_on(foreign, random_host_key(), port)
+                .expect("bind foreign SSH server before the first fake agent");
+            first = Some((key_path, pid, stop));
+        }
+        let _ = ports_tx.send(port);
+    });
+    ports_rx
+}
+
+fn serve_managed_launches_with(
+    agent: FakeAgent,
+    presented: Option<russh::keys::PrivateKey>,
+    mut before_bind: impl FnMut(&FakeAgent, u16, &str) + Send + 'static,
+) {
+    let request = launch_request_file(&agent.base_dir_file);
+    std::thread::spawn(move || {
+        // Сервер прежнего запуска на том же порту останавливается: у нового запуска свой ключ.
+        let mut running: HashMap<u16, tokio::sync::oneshot::Sender<()>> = HashMap::new();
+        while request.parent().is_some_and(Path::exists) {
+            if let Ok(text) = fs::read_to_string(&request) {
+                let _ = fs::remove_file(&request);
+                let port: u16 = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.trim().parse().ok())
+                    .expect("fake 1cv8 names /AgentPort");
+                let key = presented.clone().unwrap_or_else(|| launch_key(&text));
+                if let Some(stop) = running.remove(&port) {
+                    let _ = stop.send(());
+                }
+                before_bind(&agent, port, &text);
+                match start_stoppable_fake_agent_on(agent.clone(), key, port) {
+                    Ok((port, stop)) => {
+                        running.insert(port, stop);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        // Другой двойник мог занять свободный порт. Продолжаем читать запросы:
+                        // раннер отвергнет чужой ключ и пришлёт порт следующего запуска.
+                    }
+                    Err(error) => panic!("bind fake agent: {error}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+/// Двойник управляемого агента на порту, который тест держит занятым всё время прогона:
+/// возвращённый порт объявляется в `tools.designer_agent.port`.
+///
+/// Порт не освобождается ни между тестами, ни между запусками агента одного теста: сокет
+/// привязан один раз, и другой тест того же процесса получить этот порт как свободный не
+/// может. При каждом соединении двойник читает `/AgentSSHHostKey` из опубликованного
+/// запроса поддельного `1cv8`. `presented` подменяет этот ключ для проверки отказа.
+pub fn serve_managed_launches_on_a_reserved_port(
+    agent: FakeAgent,
+    presented: Option<russh::keys::PrivateKey>,
+) -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve agent port");
+    let port = listener.local_addr().expect("agent address").port();
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking agent socket");
+    let request = launch_request_file(&agent.base_dir_file);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("fake agent runtime");
         runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .expect("bind fake agent");
+            let listener =
+                tokio::net::TcpListener::from_std(listener).expect("fake agent listener");
+            let mut agent = agent;
+            loop {
+                let Ok((socket, peer)) = listener.accept().await else {
+                    continue;
+                };
+                let Some(launch_key) = wait_for_reserved_launch_key(&request).await else {
+                    continue;
+                };
+                let key = presented.clone().unwrap_or(launch_key);
+                let config = Arc::new(server::Config {
+                    auth_rejection_time: Duration::from_millis(50),
+                    auth_rejection_time_initial: Some(Duration::ZERO),
+                    inactivity_timeout: Some(Duration::from_secs(120)),
+                    keys: vec![key],
+                    ..server::Config::default()
+                });
+                let handler = agent.new_client(Some(peer));
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, socket, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+    });
+    port
+}
+
+/// Файл одноразового ключа уходит вместе с агентом. Если соединение опередило
+/// публикацию следующего запроса, ждём новый ключ. Сам запрос оставляем для
+/// повторных попыток рукопожатия того же запуска.
+pub async fn wait_for_reserved_launch_key(request: &Path) -> Option<russh::keys::PrivateKey> {
+    use std::io::ErrorKind::NotFound;
+
+    let started = std::time::Instant::now();
+    loop {
+        match fs::read_to_string(request) {
+            Ok(text) => {
+                let path = launch_key_path(&text).expect("fake 1cv8 names /AgentSSHHostKey");
+                match russh::keys::load_secret_key(path, None) {
+                    Ok(key) => return Some(key),
+                    Err(russh::keys::Error::IO(error)) if error.kind() == NotFound => {}
+                    Err(error) => panic!("load fake agent host key {path}: {error}"),
+                }
+            }
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => panic!(
+                "read fake agent launch request {}: {error}",
+                request.display()
+            ),
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Ключ хоста из файла запроса запуска: вторая строка — путь `/AgentSSHHostKey`.
+fn launch_key_path(text: &str) -> Option<&str> {
+    text.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+fn launch_key(text: &str) -> russh::keys::PrivateKey {
+    match launch_key_path(text) {
+        Some(path) => {
+            russh::keys::load_secret_key(path, None).expect("host key handed to the agent")
+        }
+        None => random_host_key(),
+    }
+}
+
+/// Двойник управляемого агента для команд, чьи настройки тест не пишет (`clone`): журналы и
+/// раскладка — в своём каталоге, учётные данные — любые.
+pub struct ManagedAgentDouble {
+    pub commands_log: PathBuf,
+    pub base_dir_file: PathBuf,
+    pub pid_file: PathBuf,
+    pub fail_dump: Arc<AtomicBool>,
+    _dir: tempfile::TempDir,
+}
+
+pub fn managed_agent_double() -> ManagedAgentDouble {
+    let dir = tempfile::tempdir().expect("agent dir");
+    let root = dir.path().to_path_buf();
+    let mut agent = FakeAgent::new(
+        true,
+        root.join("commands.log"),
+        None,
+        root.join("base-dir.txt"),
+        root.join("designer.pid"),
+    );
+    agent.any_credentials = true;
+    let fail_dump = Arc::clone(&agent.fail_dump);
+    serve_managed_launches(agent, None);
+    ManagedAgentDouble {
+        commands_log: root.join("commands.log"),
+        base_dir_file: root.join("base-dir.txt"),
+        pid_file: root.join("designer.pid"),
+        fail_dump,
+        _dir: dir,
+    }
+}
+
+/// Поднимает двойника на данном порту (`0` — на свободном) и возвращает порт.
+fn start_fake_agent_on(agent: FakeAgent, key: russh::keys::PrivateKey, port: u16) -> u16 {
+    let (port, stop) = start_stoppable_fake_agent_on(agent, key, port).expect("bind fake agent");
+    // Двойник живёт до конца процесса теста: сброшенный отправитель остановил бы сервер.
+    std::mem::forget(stop);
+    port
+}
+
+/// То же, но сервер останавливается, когда сброшен (или сработал) возвращённый отправитель:
+/// так управляемый двойник освобождает порт к следующему запуску на том же порту.
+fn start_stoppable_fake_agent_on(
+    agent: FakeAgent,
+    key: russh::keys::PrivateKey,
+    port: u16,
+) -> std::io::Result<(u16, tokio::sync::oneshot::Sender<()>)> {
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fake agent runtime");
+        runtime.block_on(async move {
+            // Порт прежнего запуска освобождается не мгновенно: привязка повторяется.
+            let mut attempts = 0;
+            let listener = loop {
+                match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    Ok(listener) => break listener,
+                    Err(error) if attempts < 200 => {
+                        attempts += 1;
+                        let _ = error;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => {
+                        let _ = port_tx.send(Err(error));
+                        return;
+                    }
+                }
+            };
             port_tx
-                .send(listener.local_addr().expect("addr").port())
+                .send(listener.local_addr().map(|address| address.port()))
                 .expect("port");
             let config = Arc::new(server::Config {
                 auth_rejection_time: Duration::from_millis(50),
@@ -958,34 +1616,59 @@ pub fn start_fake_agent_with_host_key(agent: FakeAgent, key: russh::keys::Privat
                 ..server::Config::default()
             });
             let mut agent = agent;
-            let _ = agent.run_on_socket(config, &listener).await;
+            tokio::select! {
+                _ = agent.run_on_socket(config, &listener) => {}
+                _ = stop_rx => {}
+            }
         });
     });
-    port_rx.recv().expect("fake agent port")
+    port_rx
+        .recv()
+        .expect("fake agent port")
+        .map(|port| (port, stop_tx))
 }
 
 /// Поддельный `1cv8` в агентском режиме: записывает ключи, создаёт раскладку
 /// `AgentBaseDir` как платформа и живёт до сигнала.
 #[cfg(unix)]
 pub fn write_fake_designer(path: &Path, args_log: &Path, pid_file: &Path, base_dir_file: &Path) {
+    write_fake_designer_for_user(path, args_log, pid_file, base_dir_file, "");
+}
+
+/// То же, но карта `agentbasedir.json` называет пользователя базы `user`: так платформа
+/// раскладывает каталог агента для базы с пользователями.
+#[cfg(unix)]
+pub fn write_fake_designer_for_user(
+    path: &Path,
+    args_log: &Path,
+    pid_file: &Path,
+    base_dir_file: &Path,
+    user: &str,
+) {
     let body = format!(
         r#"printf '%s\n' "$*" >> "{args_log}"
 printf '%s\n' "$$" > "{pid_file}"
 base=""
+port=""
+key=""
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "/AgentBaseDir" ]; then base="$arg"; fi
+  if [ "$prev" = "/AgentPort" ]; then port="$arg"; fi
+  if [ "$prev" = "/AgentSSHHostKey" ]; then key="$arg"; fi
   prev="$arg"
 done
 if [ -z "$base" ]; then exit 3; fi
+printf '%s\n%s\n' "$port" "$key" > "{launch}.tmp" && mv "{launch}.tmp" "{launch}"
 mkdir -p "$base/0"
-printf '{{"usersInfo":[{{"name":"","dir":"0"}}]}}' > "$base/agentbasedir.json"
+printf '{{"usersInfo":[{{"name":"{user}","dir":"0"}}]}}' > "$base/agentbasedir.json"
 printf '%s' "$base" > "{base_dir_file}"
 trap 'exit 0' TERM INT
 while :; do sleep 1; done"#,
         args_log = args_log.display(),
         pid_file = pid_file.display(),
         base_dir_file = base_dir_file.display(),
+        launch = launch_request_file(base_dir_file).display(),
     );
     super::write_shell_script(path, &body);
 }
@@ -1002,4 +1685,22 @@ pub fn process_is_alive(pid: u32) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: plain values; the handle is checked and closed once.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        running
+    }
 }

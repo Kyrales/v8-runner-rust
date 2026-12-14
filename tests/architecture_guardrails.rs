@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use guardrail_support::{
     collect_rust_files, free_function_tokens, has_cfg_test, item_has_cfg_test, normalize_tokens,
-    parse_rust_file, production_source, production_tokens,
+    parse_rust_file, production_source, production_tokens, production_tokens_of,
 };
 
 const EXPECTED_MCP_TOOLS: &[&str] = &[
@@ -16,6 +16,7 @@ const EXPECTED_MCP_TOOLS: &[&str] = &[
     "run_module_tests",
     "build_project",
     "dump_config",
+    "check_infobase",
     "launch_app",
     "check_syntax_edt",
     "check_syntax_designer_config",
@@ -90,6 +91,268 @@ fn raw_process_spawn_apis_stay_inside_platform_layer() {
     }
 }
 
+/// Каждый запуск процесса в слое платформы на Windows уводит потомка из группы процессов
+/// раннера (`INV.PLATFORM.A-CONSOLE-CHILD-IS-OUTSIDE-THE-RUNNER-PROCESS-GROUP`, #717): флаг
+/// ставит один владелец, `process::outside_the_runner_process_group`. Новый `Command::new` в
+/// продуктовом коде платформы валит проверку, пока его не учтут здесь — с вызовом владельца в том
+/// же файле или с причиной, по которой группа ему не нужна.
+#[test]
+fn a_platform_spawn_leaves_the_runner_process_group() {
+    const OWNER_CALL: &str = "outside_the_runner_process_group(";
+    // Файл, число запусков в нём и причина, если группу файл не ставит.
+    const SPAWNS: &[(&str, usize, Option<&str>)] = &[
+        // `build_command` и `taskkill`.
+        ("src/platform/process.rs", 2, None),
+        // Единый `git()`.
+        ("src/platform/git.rs", 1, None),
+        // Интерактивные сеансы EDT.
+        ("src/platform/interactive.rs", 1, None),
+        // Опрос процессов через `powershell` и мягкий `taskkill`; служба на Unix — в своём
+        // сеансе (`setsid`), а на Windows — `CreateProcessW` со своей консолью (`CREATE_NEW_CONSOLE`).
+        ("src/platform/service.rs", 3, None),
+        (
+            "src/platform/browser.rs",
+            1,
+            Some("отделённый запуск браузера, а не потомок, которого раннер снимает"),
+        ),
+        (
+            "src/platform/test_git.rs",
+            1,
+            Some("модуль только для тестов (`#[cfg(test)]` в `platform/mod.rs`)"),
+        ),
+    ];
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut seen = Vec::new();
+    for file in collect_rust_files(&repo_path("src/platform")) {
+        let relative = file
+            .strip_prefix(repo_root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let production: String = production_tokens(&file)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let spawns = production.matches("Command::new(").count();
+        if spawns == 0 {
+            continue;
+        }
+        let Some((_, expected, exemption)) = SPAWNS.iter().find(|(path, ..)| *path == relative)
+        else {
+            panic!(
+                "{relative} starts {spawns} process(es) and is not listed here: on Windows its \
+                 children must leave the runner's process group through `{OWNER_CALL}..)`"
+            );
+        };
+        assert_eq!(
+            spawns, *expected,
+            "{relative}: the number of process starts changed; check each against the runner's \
+             process group and update this list"
+        );
+        if exemption.is_none() {
+            assert!(
+                production.contains(OWNER_CALL),
+                "{relative} starts processes without `{OWNER_CALL}..)`"
+            );
+        }
+        seen.push(relative);
+    }
+    for (path, ..) in SPAWNS {
+        assert!(
+            seen.iter().any(|relative| relative == path),
+            "{path} no longer starts a process: remove it from this list"
+        );
+    }
+}
+
+/// Вывод процесса читает один владелец в пределе, а `ibcmd` запускается одной точкой, которая
+/// снимает повторённый вопрос (`INV.PLATFORM.PROCESS-OUTPUT-IS-HELD-WITHIN-A-BOUND`,
+/// `INV.PLATFORM.A-REPEATED-IBCMD-QUESTION-IS-AN-INFOBASE-USER-REFUSAL`). Корень #742 —
+/// `read_to_end` без предела и запуск `ibcmd` без признака: второй читатель вывода или второй
+/// запуск `ibcmd` под другим именем валит эту проверку.
+#[test]
+fn process_output_has_one_bounded_reader_and_ibcmd_one_guarded_launch() {
+    let process = production_tokens(&repo_path("src/platform/process.rs"));
+    assert!(
+        !process.contains("read_to_end") && !process.contains("read_to_string"),
+        "process.rs reads a child stream past capture::read_stream"
+    );
+    assert_eq!(
+        process.matches("capture::read_stream(").count(),
+        2,
+        "stdout and stderr are read by capture::read_stream"
+    );
+    let ibcmd = production_tokens(&repo_path("src/platform/ibcmd.rs"));
+    assert_eq!(
+        ibcmd.matches(".run_with_policy(").count(),
+        1,
+        "ibcmd has one launch point"
+    );
+    assert!(
+        ibcmd.contains("stopping_a_repeated_question()"),
+        "the ibcmd launch stops a repeated question"
+    );
+}
+
+/// Служба стенда запускается одним путём: второй способ поднять долгоживущий процесс не появится
+/// незаметно (`INV.PLATFORM.A-SERVICE-OUTLIVES-THE-RUNNER`, #536).
+#[test]
+fn a_service_starts_only_through_the_process_executor_mode() {
+    const CREATE_PROCESS_OWNER: &str = "src/platform/service.rs";
+    const SPAWN_SERVICE_OWNERS: &[&str] = &[
+        "src/platform/process.rs",
+        "src/use_cases/managed_stand/mod.rs",
+        // Сторож живого агента — тоже служба, переживающая команду (#577).
+        "src/platform/agent_keeper/client.rs",
+        // Фоновое удаление прежнего каталога переживает ответ команды (#616).
+        "src/platform/backup_removal.rs",
+    ];
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in collect_rust_files(&repo_path("src")) {
+        let relative = file
+            .strip_prefix(repo_root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = fs::read_to_string(&file)
+            .expect("source")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if relative != CREATE_PROCESS_OWNER {
+            for forbidden in [
+                "CreateProcessW",
+                "CreateProcessAsUser",
+                "ShellExecute",
+                "DETACHED_PROCESS",
+                "CREATE_BREAKAWAY_FROM_JOB",
+                "setsid(",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "{relative} starts a process past the service mode: {forbidden}"
+                );
+            }
+        }
+        if relative != CREATE_PROCESS_OWNER && !SPAWN_SERVICE_OWNERS.contains(&relative.as_str()) {
+            assert!(
+                !text.contains("spawn_service") && !text.contains("spawn_hidden"),
+                "{relative} starts a service past the managed stand"
+            );
+        }
+    }
+}
+
+/// Приставку `\\?\` у пути для процесса снимает один запуск, а не адаптер
+/// (`INV.PLATFORM.A-PROCESS-ARGUMENT-NAMES-A-PATH-WITHOUT-THE-VERBATIM-PREFIX`).
+#[test]
+fn a_process_argument_loses_the_verbatim_prefix_only_at_the_launch() {
+    // Reintroduction guard (#580): приставку `\\?\` у пути для процесса платформы снимал каждый
+    // адаптер сам, и путь, который адаптер забыл, доходил до Конфигуратора с приставкой («Файл не
+    // обнаружен»). Владелец один — `support::path::child_line`, его зовут все три запуска; в
+    // рабочем коде `src/platform/` нет ни снятия приставки, ни её самой — под каким угодно именем.
+    const LAUNCHES: &[&str] = &[
+        "src/platform/process.rs",
+        "src/platform/interactive.rs",
+        "src/platform/service.rs",
+    ];
+    // Поиск утилит хранит найденный путь исполняемого файла без приставки — это место и путь
+    // программы, а не аргумент.
+    const LOCATIONS: &[&str] = &["src/platform/locator.rs", "src/platform/utilities.rs"];
+    let verbatim = ["\\\\?\\", "\\\\\\\\?\\\\"];
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in collect_rust_files(&repo_path("src/platform")) {
+        let relative = file
+            .strip_prefix(repo_root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = fs::read_to_string(&file).expect("source");
+        // Только рабочий код: тесты адаптеров передают пути с приставкой нарочно.
+        let production = without_test_modules(&source);
+        let text = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if LOCATIONS.contains(&relative.as_str()) {
+            continue;
+        }
+        for forbidden in [
+            "normalize_windows_verbatim_path",
+            "strip_windows_verbatim_prefix",
+        ]
+        .into_iter()
+        .chain(verbatim)
+        {
+            assert!(
+                !text.contains(forbidden),
+                "{relative} handles the verbatim prefix past the launch: {forbidden}"
+            );
+        }
+        if LAUNCHES.contains(&relative.as_str()) {
+            assert!(
+                text.contains("child_line("),
+                "{relative} launches a process without the verbatim owner"
+            );
+        }
+    }
+}
+
+/// Приставку `\\?\` снимает один проход на выходе: новый писатель в stdout обошёл бы его.
+/// Журнал действий ответом не считается.
+#[test]
+fn a_response_reaches_stdout_only_through_its_owners() {
+    const OWNERS: &[&str] = &[
+        "src/output/text.rs",
+        // Поток `--events -`: события хода и конверт под одним замком (#579).
+        "src/output/events.rs",
+        "src/cli/external_pull.rs",
+        "src/support/logging.rs",
+    ];
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let terminal_probe = Regex::new(r"stdout\s*\(\s*\)\s*\.\s*is_terminal").expect("regex");
+    let writer =
+        Regex::new(r"\b(?:println|print)\s*!|(?:^|[^.\s])\s*\bstdout\s*\(\s*\)").expect("regex");
+    // Токены разделены пробелами. `eprintln` и чужой `child.stdout()` не пишут в stdout раннера.
+    for (sample, writes) in [
+        ("println ! (\"x\")", true),
+        ("print ! (\"x\")", true),
+        ("std :: io :: stdout ()", true),
+        ("let out = stdout ()", true),
+        ("eprintln ! (\"x\")", false),
+        ("child . stdout ()", false),
+    ] {
+        assert_eq!(writer.is_match(sample), writes, "{sample}");
+    }
+    for file in collect_rust_files(&repo_path("src")) {
+        let relative = file.strip_prefix(repo_root).expect("relative path");
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if OWNERS.contains(&relative.as_str()) {
+            continue;
+        }
+        let source = production_source(&file);
+        let without_terminal_probe = terminal_probe.replace_all(&source, "");
+        assert!(
+            !writer.is_match(&without_terminal_probe),
+            "{relative} writes to stdout past the response gate in src/support/path.rs"
+        );
+    }
+    for (owner, gate) in [
+        ("src/output/text.rs", "response_text ("),
+        ("src/output/text.rs", "response_json ("),
+        ("src/output/events.rs", "response_json ("),
+        ("src/cli/external_pull.rs", "response_json ("),
+        ("src/mcp/server.rs", "response_value ("),
+    ] {
+        assert!(
+            production_source(&repo_path(owner)).contains(gate),
+            "{owner} must pass its response through {gate}"
+        );
+    }
+}
+
 #[test]
 fn mcp_surface_snapshot_stays_explicit_and_documented() {
     let source = read("src/mcp/server.rs");
@@ -139,8 +402,7 @@ fn mcp_surface_snapshot_stays_explicit_and_documented() {
 /// перечень адаптеров, записанный руками.
 ///
 /// Как читается код:
-/// - сценарий — свободная функция модуля `use_cases` или `mcp::edt_syntax` (единственного
-///   сценария, который живёт в адаптере, — arc42 §5.1, §6.7); ссылка на него — любой путь
+/// - сценарий — свободная функция модуля `use_cases`; ссылка на него — любой путь
 ///   в выражении: вызов или указатель на функцию, после разрешения через `use` модуля и
 ///   функции, `crate`, `self` и `super`. Типы и их методы (`ExecutionContext::cli`) —
 ///   не сценарии;
@@ -158,7 +420,10 @@ fn mcp_surface_snapshot_stays_explicit_and_documented() {
 /// как проверка читает код, держит `the_lock_guard_tells_locked_dispatches_from_unlocked_ones`.
 #[test]
 fn every_scenario_is_dispatched_under_the_workspace_lock() {
-    let report = LockBoundaryReport::of(&SourceIndex::of_src(), UNLOCKED_SCENARIOS);
+    let mut report = LockBoundaryReport::of(&SourceIndex::of_src(), UNLOCKED_SCENARIOS);
+    assert!(report.accepted_in.contains("crate::cli::sessions"));
+    // The dedicated sessions adapter dispatches the four leaves through one locked call.
+    report.accepted -= 1;
 
     assert!(
         report.violations.is_empty(),
@@ -174,8 +439,9 @@ fn every_scenario_is_dispatched_under_the_workspace_lock() {
         unused.is_empty(),
         "an exemption names a scenario no adapter reaches any more: {unused:?}"
     );
+    // Проверка и принятие baseline делят один новый вызов под замком.
     assert_eq!(
-        report.accepted, 24,
+        report.accepted, 41,
         "the number of locked dispatches changed: update it when a command is added or removed, \
          or find the dispatch that moved out of the guard's sight"
     );
@@ -267,12 +533,72 @@ fn the_lock_guard_tells_locked_dispatches_from_unlocked_ones() {
 /// больше никто не пользуется, валит проверку.
 const UNLOCKED_SCENARIOS: &[(&str, &str)] = &[
     (
+        "crate::use_cases::tools_download::pinned::execute",
+        "кэш принадлежит вызову без загруженного проекта, проверка и публикация идут под замком пина (INV.USE-CASES.DOWNLOADED-TOOLS-LIVE-IN-THE-WORK-PATH)",
+    ),
+    (
+        "crate::use_cases::infobase_check::check",
+        "проверка входа работает только в приватном временном каталоге, общего состояния под workPath не меняет (CTR.WIRE.INFOBASE-CHECK-DATA)",
+    ),
+    (
+        "crate::use_cases::managed_stand::dbms_status",
+        "читает запись без замка, чтобы отвечать и пока идёт другая команда",
+    ),
+    (
+        "crate::use_cases::managed_stand::standalone_status",
+        "читает запись без замка, чтобы отвечать и пока идёт другая команда",
+    ),
+    (
+        "crate::use_cases::managed_stand::cluster_status",
+        "читает записи и спрашивает rac без замка, чтобы отвечать и пока идёт другая команда",
+    ),
+    (
+        "crate::use_cases::managed_stand::web::web_status",
+        "читает запись Apache без замка, чтобы отвечать и пока идёт другая команда",
+    ),
+    (
+        "crate::use_cases::managed_stand::debug_server_start",
+        "сервер отладки не трогает базу и стенд; гонку команд сеанса решает его запись (INV.USE-CASES.DEBUG-SERVER-COMMANDS-TAKE-NO-LOCK)",
+    ),
+    (
+        "crate::use_cases::managed_stand::debug_server_status",
+        "читает запись и проверяет слушателя без замка (INV.USE-CASES.DEBUG-SERVER-COMMANDS-TAKE-NO-LOCK)",
+    ),
+    (
+        "crate::use_cases::managed_stand::debug_server_stop",
+        "отладчик гасит сервер при отсоединении, даже пока идёт другая команда (INV.USE-CASES.DEBUG-SERVER-COMMANDS-TAKE-NO-LOCK)",
+    ),
+    (
+        "crate::use_cases::live_agent::status",
+        "область — учётная запись ОС: спрашивает сторожей без замка, чтобы отвечать и пока идёт другая команда",
+    ),
+    (
+        "crate::use_cases::live_agent::stop",
+        "область — учётная запись ОС: снимает живых агентов через их сторожей, `workPath` не трогает",
+    ),
+    (
+        "crate::use_cases::transport::preview_boundary",
+        "превью замков не берёт: метку владельца оно читает без замка и ничего в неё не пишет",
+    ),
+    (
         "crate::use_cases::config_init::execute",
         "`init` пишет описание проекта, в `workPath` ничего",
     ),
     (
+        "crate::use_cases::platforms::execute",
+        "`platforms` только смотрит установки и формат исходников; ни платформы, ни `workPath`",
+    ),
+    (
         "crate::use_cases::bootstrap_project::plan",
         "план клона ничего не пишет; замок берётся по нему",
+    ),
+    (
+        "crate::use_cases::dump_config::preview_snapshot",
+        "превью внешнего снимка читает описание набора, не открывает ИБ и не пишет workPath",
+    ),
+    (
+        "crate::use_cases::dump_config::snapshot_source_path",
+        "проверка пути внешней стадии до замка; сама выгрузка проходит под обычной границей команды",
     ),
     (
         "crate::use_cases::configure_extensions::resolve_targets",
@@ -322,6 +648,10 @@ const UNLOCKED_SCENARIOS: &[(&str, &str)] = &[
         "crate::use_cases::request::effective_test_timeouts",
         "чистая функция над запросом",
     ),
+    (
+        "crate::use_cases::interruption::record_cancellation",
+        "чистая запись отмены в итог отказа до исполнителя; в `workPath` ничего",
+    ),
 ];
 
 /// Подключение `ibcmd` — а с ним требование секции `infobase.dbms` — строится только
@@ -336,32 +666,16 @@ fn an_ibcmd_connection_is_built_only_where_ibcmd_runs() {
             "исполнитель `extensions`: ветка `ibcmd` после выбора",
         ),
         (
-            "crate::use_cases::load_artifact::installed_extension_state",
-            "проба расширения перед `upload`",
-        ),
-        (
             "crate::use_cases::infobase_export::readiness",
             "готовность кандидата `ibcmd` в его же переборе",
         ),
         (
-            "crate::use_cases::infobase_export::run_configuration_provider",
-            "ветка `ibcmd` после выбора",
-        ),
-        (
-            "crate::use_cases::init_project::create_infobase_via_ibcmd",
-            "создание базы, когда выбран `ibcmd`",
-        ),
-        (
-            "crate::use_cases::build_project::helpers::build_ibcmd_dsl",
-            "шаг `ibcmd` сборки",
+            "crate::use_cases::managed_stand::standalone::create_base",
+            "создание базы автономного сервера в СУБД: другого исполнителя у него нет, каталог данных его службы",
         ),
         (
             "crate::use_cases::dump_config::helpers::build_ibcmd_dsl",
-            "шаг `ibcmd` выгрузки",
-        ),
-        (
-            "crate::use_cases::tool_extension::build_ibcmd_dsl",
-            "расширение-инструмент, когда сборку ведёт `ibcmd`",
+            "единственный построитель `ibcmd` к базе проекта: его зовёт шаг, выбравший `ibcmd`",
         ),
     ];
     let expected = BUILT_FOR_IBCMD
@@ -373,6 +687,30 @@ fn an_ibcmd_connection_is_built_only_where_ibcmd_runs() {
         ibcmd_connection_sites(&SourceIndex::of_src()),
         expected,
         "the places that build an ibcmd connection changed; each must run after ibcmd was selected or be its probe"
+    );
+}
+
+/// Reintroduction guard каталога данных. Корень: каждый сценарий строил `ibcmd` сам и мог
+/// забыть `--data`, а умолчательный каталог один на пользователя, поэтому запуски в разных
+/// проектах отказывали друг другу (`rc=254`). Владелец теперь один —
+/// `dump_config::helpers::build_ibcmd_dsl`; свой каталог есть только у временной базы. Новый
+/// `IbcmdDsl::new` под любым местным именем роняет проверку.
+#[test]
+fn an_ibcmd_process_is_built_only_by_those_who_give_it_a_data_directory() {
+    assert_eq!(
+        path_sites(
+            &SourceIndex::of_src(),
+            "crate::platform::ibcmd::IbcmdDsl::new"
+        ),
+        [
+            "crate::use_cases::dump_config::helpers::build_ibcmd_dsl",
+            "crate::use_cases::managed_stand::standalone::create_base",
+            "crate::use_cases::throwaway_infobase::FileInfobase::ibcmd",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect(),
+        "build ibcmd to the project base through dump_config::helpers::build_ibcmd_dsl"
     );
 }
 
@@ -414,23 +752,439 @@ fn the_ibcmd_site_finder_names_the_type_and_reads_nested_modules() {
     );
 }
 
-fn ibcmd_connection_sites(index: &SourceIndex) -> std::collections::BTreeSet<String> {
-    let constructor = path_of("crate::platform::ibcmd::IbcmdConnection::from_infobase");
+/// Корень #249: проверку проекта EDT выполняли два исполнителя — сценарий командной строки
+/// и свой путь MCP над общей сессией, — и копии их помощников расходились молча. Владелец
+/// теперь один, `use_cases::check_syntax`; транспорт выбирает только сессию и способ её
+/// ждать. Второй исполнитель под любым именем узнаётся по тому, без чего проверки нет: он
+/// запускает `validate` EDT — через DSL или командой общей сессии — либо читает её журнал.
+#[test]
+fn the_edt_project_check_has_one_executor() {
+    assert_eq!(
+        edt_check_modules(&SourceIndex::of_src()),
+        ["crate::use_cases::check_syntax"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+        "the EDT project check runs in one executor; a transport picks only its session"
+    );
+}
+
+/// Исполнитель узнаётся по любому признаку — вызову `validate_project`, команде `validate`
+/// общей сессии, чтению журнала проверки — в любом модуле, в том числе вложенном, и через
+/// `use` с переименованием. Соседние команды EDT исполнителем не считаются.
+#[test]
+fn the_edt_check_finder_sees_a_second_executor_under_another_name() {
+    let index = SourceIndex::from_sources(&[
+        (
+            "crate::use_cases::check_syntax",
+            "use crate::parsers::edt_validation;\n\
+             fn run() { let _ = Some(\"\").map(edt_validation::parse); }",
+        ),
+        (
+            "crate::mcp::live_check",
+            "use crate::platform::edt::render_interactive_validate_command as command;\n\
+             fn submit() { command(); }",
+        ),
+        (
+            "crate::mcp::other",
+            "mod inner { fn read() { crate::parsers::edt_validation::parse(\"\"); } }",
+        ),
+        (
+            "crate::use_cases::export",
+            "struct Step;\n\
+             impl Step { fn run(dsl: Dsl) { dsl.validate_project(); } }",
+        ),
+        (
+            "crate::use_cases::unrelated",
+            "fn run(dsl: Dsl) { dsl.export_project(); validate(); }",
+        ),
+    ]);
+
+    assert_eq!(
+        edt_check_modules(&index),
+        [
+            "crate::mcp::live_check",
+            "crate::mcp::other::inner",
+            "crate::use_cases::check_syntax",
+            "crate::use_cases::export",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+    );
+}
+
+/// Модули, чей производственный код выполняет проверку проекта EDT.
+fn edt_check_modules(index: &SourceIndex) -> std::collections::BTreeSet<String> {
+    struct ValidateCall(bool);
+    impl<'ast> syn::visit::Visit<'ast> for ValidateCall {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            self.0 |= node.method == "validate_project";
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+
+    let markers = [
+        path_of("crate::parsers::edt_validation::parse"),
+        path_of("crate::platform::edt::render_interactive_validate_command"),
+    ];
     production_bodies(index)
         .into_iter()
         .filter(|body| {
-            let mut finder = PathFinder {
-                index,
-                module: &body.module,
-                local_uses: body.local_uses(index),
-                target: &constructor,
-                found: false,
-            };
+            let mut call = ValidateCall(false);
+            syn::visit::visit_block(&mut call, body.block);
+            call.0
+                || markers.iter().any(|marker| {
+                    let mut finder = body.path_finder(index, marker);
+                    syn::visit::visit_block(&mut finder, body.block);
+                    finder.found
+                })
+        })
+        .map(|body| body.module.join("::"))
+        .collect()
+}
+
+fn ibcmd_connection_sites(index: &SourceIndex) -> std::collections::BTreeSet<String> {
+    path_sites(
+        index,
+        "crate::platform::ibcmd::IbcmdConnection::from_infobase",
+    )
+}
+
+/// Функции продукта, тело которых называет путь `target` — вызовом или ссылкой, под любым
+/// местным именем.
+fn path_sites(index: &SourceIndex, target: &str) -> std::collections::BTreeSet<String> {
+    let constructor = path_of(target);
+    production_bodies(index)
+        .into_iter()
+        .filter(|body| {
+            let mut finder = body.path_finder(index, &constructor);
             syn::visit::visit_block(&mut finder, body.block);
             finder.found
         })
         .map(|body| format!("{}::{}", body.module.join("::"), body.context))
         .collect()
+}
+
+/// Reintroduction guard перевода EDT→XML (#204, #236). Корень: перевод исходников EDT в XML
+/// каждый сценарий собирал сам вокруг шага сборки `push`, и рядом с одним владельцем вырос бы
+/// второй — со своим пределом, своей рабочей областью и своей сессией. Шаг
+/// `execute_edt_export_step` зовут только сборка `push` (`build_project::coordinator`) и
+/// единственный перевод `throwaway_infobase::edt_sources_to_xml`, через который идут `make`,
+/// `convert` и `infobase create`. Новый вызывающий под любым местным именем или за звёздочным
+/// `use` — так шаг берёт сама сборка, `use super::*`, — роняет проверку.
+#[test]
+fn the_edt_export_step_has_one_converter_besides_push() {
+    const CONVERTER: &str = "crate::use_cases::throwaway_infobase::edt_sources_to_xml";
+    const PUSH: &str = "crate::use_cases::build_project::coordinator::";
+    let found = path_sites(
+        &SourceIndex::of_src(),
+        "crate::use_cases::build_project::execute_edt_export_step",
+    );
+    let outside: Vec<&String> = found
+        .iter()
+        .filter(|site| site.as_str() != CONVERTER && !site.starts_with(PUSH))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "execute_edt_export_step is called outside push and edt_sources_to_xml: {outside:?}; convert EDT sources through throwaway_infobase::edt_sources_to_xml"
+    );
+    assert!(
+        found.contains(CONVERTER) && found.iter().any(|site| site.starts_with(PUSH)),
+        "the guard no longer sees the single converter: {found:?}"
+    );
+}
+
+/// Самопроверка поиска пути: вызов находится под полным путём, под местным именем и за
+/// звёздочным `use` модуля и тела, а одноимённая функция другого модуля — нет.
+#[test]
+fn path_sites_see_a_call_behind_a_glob_import() {
+    let index = SourceIndex::from_sources(&[
+        ("crate::use_cases::build", "pub(crate) fn export_step() {}"),
+        ("crate::use_cases::other", "pub(crate) fn export_step() {}"),
+        (
+            "crate::use_cases::build::coordinator",
+            "use super::*;\n\
+             fn module_glob() { export_step(); }",
+        ),
+        (
+            "crate::use_cases::caller",
+            "use crate::use_cases::build::export_step as step;\n\
+             fn full() { crate::use_cases::build::export_step(); }\n\
+             fn renamed() { step(); }\n\
+             fn body_glob() { use crate::use_cases::build::*; export_step(); }\n\
+             fn foreign() { use crate::use_cases::other::*; export_step(); }",
+        ),
+    ]);
+
+    assert_eq!(
+        path_sites(&index, "crate::use_cases::build::export_step"),
+        [
+            "crate::use_cases::build::coordinator::module_glob",
+            "crate::use_cases::caller::body_glob",
+            "crate::use_cases::caller::full",
+            "crate::use_cases::caller::renamed",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+}
+
+/// Корень #285: сценарии сами сравнивали код выхода утилиты с нулём, и знание о том, что
+/// код значит, расползлось по ним. Код читает слой `platform` — `ProcessResult::outcome`
+/// и вердикты адаптеров, — а сценарий получает исход. Проверка узнаёт чтение кода в
+/// сценарии по имени кода: сравнения, числовые шаблоны и методы, `.success()`,
+/// `NonZero*::new` над кодом — в том числе внутри поддерживаемых форм макросов.
+#[test]
+fn scenarios_receive_an_outcome_not_an_exit_code() {
+    assert_eq!(
+        exit_code_readings(&SourceIndex::of_src()),
+        std::collections::BTreeSet::new(),
+        "a scenario reads an exit code itself; let the platform layer turn it into an outcome"
+    );
+}
+
+/// Страж узнаёт каждую форму чтения кода в сценарии — в методе, во вложенном модуле, в
+/// макросе — и не трогает ни слой `platform`, ни тесты, ни код в тексте ответа.
+#[test]
+fn the_exit_code_finder_sees_every_reading_in_a_scenario() {
+    let index = SourceIndex::from_sources(&[
+        (
+            "crate::use_cases::family",
+            "fn field(result: R) -> bool { result.process.exit_code == 0 }\n\
+             fn reversed(result: R) -> bool { 0 != result.exit_code }\n\
+             fn local(exit_code: i32) -> bool { exit_code > 0 }\n\
+             fn status(status: S) -> bool { status.success() }\n\
+             fn method(status: S) -> bool { status.code() == 101 }\n\
+             fn matched(result: R) -> u8 { match result.process.exit_code { 0 => 1, _ => 2 } }\n\
+             fn let_pattern(exit_code: i32) -> bool { if let 0 = exit_code { true } else { false } }\n\
+             fn method_eq(exit_code: i32) -> bool { exit_code.eq(&0) }\n\
+             fn method_positive(exit_code: i32) -> bool { exit_code.is_positive() }\n\
+             fn method_signum(exit_code: i32) -> i32 { exit_code.signum() }\n\
+             const SUCCESS: i32 = 0;\n\
+             fn named_constant(exit_code: i32) -> bool { SUCCESS == exit_code }\n\
+             fn wrapped(result: R) -> Option<std::num::NonZeroI32> { std::num::NonZeroI32::new(result.process.exit_code) }\n\
+             fn in_macro(result: R) -> bool { matches!(result.process.exit_code, 0) }\n\
+             fn macro_named_constant(exit_code: i32) -> bool { matches!(exit_code, SUCCESS) }\n\
+             fn macro_guard(x: Option<i32>, exit_code: i32) -> bool { matches!(x, Some(_) if exit_code == 0,) }\n\
+             fn macro_scrutinee(status: S, ready: bool) -> bool { matches!(status.code(), Some(0) if ready) }\n\
+             fn macro_outcome(x: Option<i32>, result: R) -> bool { matches!(x, Some(_) if result.process.outcome().is_ok()) }\n\
+             fn asserted(result: R) { debug_assert!(result.process.exit_code != 0); }\n\
+             fn macro_assertion_message(x: Option<i32>, exit_code: i32) { assert_matches!(x, Some(0), \"{}\", exit_code == 0); }\n\
+             fn message(result: R) -> String { format!(\"exit code {}\", result.process.exit_code) }\n\
+             fn outcome(result: R) -> bool { result.process.outcome().is_ok() }\n\
+             struct Step;\n\
+             impl Step { fn ok(&self, result: R) -> bool { (result.exit_code) == 0 } }\n\
+             mod inner { fn eager(result: R) -> bool { result.exit_code == 0 } }\n\
+             #[cfg(test)]\n\
+             mod tests { fn asserts(result: R) -> bool { result.exit_code == 0 } }",
+        ),
+        (
+            "crate::platform::process",
+            "fn outcome(result: R) -> bool { result.exit_code == 0 }",
+        ),
+    ]);
+
+    assert_eq!(
+        exit_code_readings(&index),
+        [
+            "crate::use_cases::family::Step::ok",
+            "crate::use_cases::family::asserted",
+            "crate::use_cases::family::field",
+            "crate::use_cases::family::in_macro",
+            "crate::use_cases::family::inner::eager",
+            "crate::use_cases::family::let_pattern",
+            "crate::use_cases::family::local",
+            "crate::use_cases::family::macro_assertion_message",
+            "crate::use_cases::family::macro_guard",
+            "crate::use_cases::family::macro_named_constant",
+            "crate::use_cases::family::macro_scrutinee",
+            "crate::use_cases::family::matched",
+            "crate::use_cases::family::method",
+            "crate::use_cases::family::method_eq",
+            "crate::use_cases::family::method_positive",
+            "crate::use_cases::family::method_signum",
+            "crate::use_cases::family::named_constant",
+            "crate::use_cases::family::reversed",
+            "crate::use_cases::family::status",
+            "crate::use_cases::family::wrapped",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+    );
+}
+
+/// Места сценариев, где производственный код читает код выхода сам.
+fn exit_code_readings(index: &SourceIndex) -> std::collections::BTreeSet<String> {
+    production_bodies(index)
+        .into_iter()
+        .filter(|body| is_scenario_module(&body.module))
+        .filter(|body| {
+            let mut finder = ExitCodeReading(false);
+            syn::visit::visit_block(&mut finder, body.block);
+            finder.0
+        })
+        .map(|body| format!("{}::{}", body.module.join("::"), body.context))
+        .collect()
+}
+
+/// Нашлось ли в теле чтение кода выхода.
+struct ExitCodeReading(bool);
+
+impl<'ast> syn::visit::Visit<'ast> for ExitCodeReading {
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        let comparison = matches!(
+            node.op,
+            syn::BinOp::Eq(_)
+                | syn::BinOp::Ne(_)
+                | syn::BinOp::Lt(_)
+                | syn::BinOp::Le(_)
+                | syn::BinOp::Gt(_)
+                | syn::BinOp::Ge(_)
+        );
+        self.0 |= comparison && (names_exit_code(&node.left) || names_exit_code(&node.right));
+        syn::visit::visit_expr_binary(self, node);
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        self.0 |= names_exit_code(&node.expr) && has_int_literal_pattern(&node.pat);
+        syn::visit::visit_expr_let(self, node);
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        self.0 |= names_exit_code(&node.expr)
+            && node
+                .arms
+                .iter()
+                .any(|arm| has_int_literal_pattern(&arm.pat));
+        syn::visit::visit_expr_match(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let numeric_tests = [
+            "eq",
+            "ne",
+            "lt",
+            "le",
+            "gt",
+            "ge",
+            "cmp",
+            "partial_cmp",
+            "is_positive",
+            "is_negative",
+            "signum",
+        ];
+        self.0 |= (node.method == "success" && node.args.is_empty())
+            || (names_exit_code(&node.receiver)
+                && numeric_tests.iter().any(|method| node.method == *method));
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(function) = node.func.as_ref() {
+            let names = function
+                .path
+                .segments
+                .iter()
+                .rev()
+                .take(2)
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>();
+            let non_zero_new = matches!(
+                names.as_slice(),
+                [new, carrier] if new == "new" && carrier.starts_with("NonZero")
+            );
+            self.0 |= non_zero_new && node.args.iter().any(names_exit_code);
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let parts = node
+            .path
+            .segments
+            .last()
+            .filter(|segment| segment.ident == "matches")
+            .and_then(|_| match_macro_expressions(node));
+        if let Some((scrutinee, guard)) = parts {
+            self.0 |= names_exit_code(&scrutinee);
+            syn::visit::visit_expr(self, &scrutinee);
+            if let Some(guard) = &guard {
+                syn::visit::visit_expr(self, guard);
+            }
+            return;
+        }
+        if let Ok(arguments) = node.parse_body_with(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+        ) {
+            for argument in &arguments {
+                syn::visit::visit_expr(self, argument);
+            }
+        }
+    }
+}
+
+/// Выражение называет код выхода: поле или имя `exit_code`, метод `exit_code()` или
+/// `code()`.
+fn names_exit_code(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Paren(inner) => names_exit_code(&inner.expr),
+        syn::Expr::Group(inner) => names_exit_code(&inner.expr),
+        syn::Expr::Reference(inner) => names_exit_code(&inner.expr),
+        syn::Expr::Unary(inner) => names_exit_code(&inner.expr),
+        syn::Expr::Field(field) => {
+            matches!(&field.member, syn::Member::Named(name) if name == "exit_code")
+        }
+        syn::Expr::Path(path) => path.path.is_ident("exit_code"),
+        syn::Expr::MethodCall(call) => call.method == "exit_code" || call.method == "code",
+        _ => false,
+    }
+}
+
+/// У макросов сопоставления между проверяемым выражением и условием стоит шаблон.
+fn match_macro_expressions(node: &syn::Macro) -> Option<(syn::Expr, Option<syn::Expr>)> {
+    let name = &node.path.segments.last()?.ident;
+    if name != "matches" && name != "assert_matches" && name != "debug_assert_matches" {
+        return None;
+    }
+
+    node.parse_body_with(|input: syn::parse::ParseStream| {
+        let scrutinee = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        syn::Pat::parse_multi_with_leading_vert(input)?;
+        let guard = if input.peek(syn::Token![if]) {
+            input.parse::<syn::Token![if]>()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
+        // Остаток — завершающая запятая или сообщение макроса-утверждения.
+        input.step(|cursor| {
+            let mut rest = *cursor;
+            while let Some((_, next)) = rest.token_tree() {
+                rest = next;
+            }
+            Ok(((), rest))
+        })?;
+        Ok((scrutinee, guard))
+    })
+    .ok()
+}
+
+fn has_int_literal_pattern(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Lit(literal) => matches!(literal.lit, syn::Lit::Int(_)),
+        syn::Pat::Or(or) => or.cases.iter().any(has_int_literal_pattern),
+        syn::Pat::Range(_) => true,
+        syn::Pat::Paren(inner) => has_int_literal_pattern(&inner.pat),
+        syn::Pat::Ident(ident) => ident
+            .subpat
+            .as_ref()
+            .is_some_and(|(_, sub)| has_int_literal_pattern(sub)),
+        _ => false,
+    }
 }
 
 fn path_of(path: &str) -> Vec<String> {
@@ -538,6 +1292,8 @@ struct SourceIndex {
     uses: std::collections::HashMap<Vec<String>, std::collections::HashMap<String, Vec<String>>>,
     /// Имена, объявленные в модуле: функции, модули, типы.
     items: std::collections::HashMap<Vec<String>, std::collections::HashSet<String>>,
+    /// Определения `type A = B` в области объявления. `uses` остаётся таблицей импортов.
+    type_aliases: std::collections::BTreeMap<Vec<String>, syn::Type>,
     /// Свободные функции по полному пути.
     functions: std::collections::HashMap<Vec<String>, IndexedFunction>,
 }
@@ -596,6 +1352,7 @@ impl SourceIndex {
             units: Vec::new(),
             uses: Default::default(),
             items: Default::default(),
+            type_aliases: Default::default(),
             functions: Default::default(),
         };
         for unit in &units {
@@ -637,7 +1394,14 @@ impl SourceIndex {
                 syn::Item::Const(item) => Some(item.ident.to_string()),
                 syn::Item::Static(item) => Some(item.ident.to_string()),
                 syn::Item::Trait(item) => Some(item.ident.to_string()),
-                syn::Item::Type(item) => Some(item.ident.to_string()),
+                syn::Item::Type(item) => {
+                    let name = item.ident.to_string();
+                    self.type_aliases.insert(
+                        [module, std::slice::from_ref(&name)].concat(),
+                        item.ty.as_ref().clone(),
+                    );
+                    Some(name)
+                }
                 _ => None,
             };
             if let Some(name) = name {
@@ -761,11 +1525,19 @@ impl SourceIndex {
     /// замыкание либо отдаёт его другому помощнику. Точка неподвижная: помощники зовут
     /// друг друга.
     fn lock_api(&self) -> LockApi {
-        let acquire = path_of("crate::use_cases::workspace_lock::acquire_workspace_lock");
-        let mut acquirers = std::collections::HashSet::from([acquire.clone()]);
+        // Замок `workPath` и замок файловой базы берёт одна граница; повторный захват
+        // любого из них — или общего замка команды под ними — внутри сценария та же ошибка.
+        let seeds = [
+            path_of("crate::use_cases::workspace_lock::acquire_workspace_lock"),
+            path_of("crate::use_cases::infobase_lock::acquire_infobase_lock"),
+            path_of("crate::use_cases::command_lock::take_command_lock"),
+        ];
+        let mut acquirers: std::collections::HashSet<_> = seeds.iter().cloned().collect();
         for (path, function) in &self.functions {
             if closure_parameters(&function.item.sig).is_empty()
-                && self.body_references(function, &acquire)
+                && seeds
+                    .iter()
+                    .any(|acquire| self.body_references(function, acquire))
             {
                 acquirers.insert(path.clone());
             }
@@ -809,6 +1581,7 @@ impl SourceIndex {
             index: self,
             module: &function.module,
             local_uses: block_local_uses(self, &function.module, &function.item.block),
+            globs: Vec::new(),
             target,
             found: false,
         };
@@ -834,12 +1607,31 @@ struct Body<'a> {
     enclosing: Option<Vec<String>>,
     /// Тип, чей это метод: `Self::` в теле ведёт к нему.
     owner: Option<String>,
+    /// Путь self-типа из заголовка `impl` до раскрытия реэкспортов.
+    impl_self: Option<Vec<String>>,
     block: &'a syn::Block,
     globs: Vec<Vec<String>>,
 }
 
 impl Body<'_> {
     /// `use` тела и `Self` метода.
+    /// Поиск пути `target` в теле: под местными именами и за звёздочными `use` тела и модуля.
+    fn path_finder<'f>(&'f self, index: &'f SourceIndex, target: &'f [String]) -> PathFinder<'f> {
+        PathFinder {
+            index,
+            module: &self.module,
+            local_uses: self.local_uses(index),
+            globs: self
+                .globs
+                .iter()
+                .cloned()
+                .chain(block_uses(index, &self.module, self.block).globs)
+                .collect(),
+            target,
+            found: false,
+        }
+    }
+
     fn local_uses(&self, index: &SourceIndex) -> std::collections::HashMap<String, Vec<String>> {
         let mut uses = block_local_uses(index, &self.module, self.block);
         if let Some(owner) = &self.owner {
@@ -875,6 +1667,7 @@ fn production_bodies(index: &SourceIndex) -> Vec<Body<'_>> {
         let mut push = |context: String,
                         enclosing: Option<Vec<String>>,
                         owner: Option<String>,
+                        impl_self: Option<Vec<String>>,
                         block: &'a syn::Block| {
             bodies.push(Body {
                 unit,
@@ -882,6 +1675,7 @@ fn production_bodies(index: &SourceIndex) -> Vec<Body<'_>> {
                 context,
                 enclosing,
                 owner,
+                impl_self,
                 block,
                 globs: globs.clone(),
             });
@@ -898,19 +1692,20 @@ fn production_bodies(index: &SourceIndex) -> Vec<Body<'_>> {
                         name.clone(),
                         Some([module, &[name]].concat()),
                         None,
+                        None,
                         &item_fn.block,
                     );
                 }
                 syn::Item::Impl(item_impl) => {
-                    let owner = match item_impl.self_ty.as_ref() {
-                        syn::Type::Path(type_path) => type_path
-                            .path
-                            .segments
-                            .last()
-                            .map(|segment| segment.ident.to_string()),
+                    let self_type = match item_impl.self_ty.as_ref() {
+                        syn::Type::Path(type_path) => Some(&type_path.path),
                         _ => None,
-                    }
-                    .unwrap_or_else(|| "_".to_owned());
+                    };
+                    let owner = self_type
+                        .and_then(|path| path.segments.last())
+                        .map_or_else(|| "_".to_owned(), |segment| segment.ident.to_string());
+                    let impl_self =
+                        self_type.and_then(|path| index.resolve(module, &Default::default(), path));
                     for impl_item in &item_impl.items {
                         if let syn::ImplItem::Fn(method) = impl_item {
                             if !has_cfg_test(&method.attrs) {
@@ -918,6 +1713,7 @@ fn production_bodies(index: &SourceIndex) -> Vec<Body<'_>> {
                                     format!("{owner}::{}", method.sig.ident),
                                     None,
                                     Some(owner.clone()),
+                                    impl_self.clone(),
                                     &method.block,
                                 );
                             }
@@ -931,6 +1727,7 @@ fn production_bodies(index: &SourceIndex) -> Vec<Body<'_>> {
                                 if !has_cfg_test(&method.attrs) {
                                     push(
                                         format!("{}::{}", item_trait.ident, method.sig.ident),
+                                        None,
                                         None,
                                         None,
                                         block,
@@ -1168,19 +1965,30 @@ struct PathFinder<'a> {
     index: &'a SourceIndex,
     module: &'a [String],
     local_uses: std::collections::HashMap<String, Vec<String>>,
+    /// Звёздочные `use` тела и его модуля: одно имя пути ищется и за ними.
+    globs: Vec<Vec<String>>,
     target: &'a [String],
     found: bool,
 }
 
 impl<'ast> syn::visit::Visit<'ast> for PathFinder<'_> {
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if self
+        let hit = match self
             .index
             .resolve_target(self.module, &self.local_uses, &node.path)
-            .is_some_and(|path| path == self.target)
         {
-            self.found = true;
-        }
+            Some(path) => path == self.target,
+            None if node.path.segments.len() == 1 => {
+                let name = node.path.segments[0].ident.to_string();
+                self.globs.iter().any(|glob| {
+                    self.index
+                        .function_at([glob.as_slice(), std::slice::from_ref(&name)].concat())
+                        .is_some_and(|path| path == self.target)
+                })
+            }
+            None => false,
+        };
+        self.found |= hit;
         syn::visit::visit_expr_path(self, node);
     }
 }
@@ -1205,7 +2013,6 @@ struct DispatchScan {
 
 fn is_scenario_module(path: &[String]) -> bool {
     path.starts_with(&path_of("crate::use_cases"))
-        || path.starts_with(&path_of("crate::mcp::edt_syntax"))
 }
 
 /// Свободная функция сценария: модульный путь и имя в `snake_case`, без типов.
@@ -1315,12 +2122,15 @@ fn nested_orchestration_never_acquires_the_workspace_lock_inside_use_cases() {
     );
 }
 
-/// Ссылки слоя сценариев на захват замка или его помощников. `workspace_lock` замок
-/// реализует, `transport` — граница адаптера, где он берётся один раз за команду.
+/// Ссылки слоя сценариев на захват замка или его помощников. `command_lock`,
+/// `workspace_lock` и `infobase_lock` замки реализуют, `transport` — граница адаптера, где они берутся один
+/// раз за команду.
 fn relocks_in_the_scenario_layer(index: &SourceIndex) -> Vec<String> {
     let lock = index.lock_api();
     let boundary = [
+        path_of("crate::use_cases::command_lock"),
         path_of("crate::use_cases::workspace_lock"),
+        path_of("crate::use_cases::infobase_lock"),
         path_of("crate::use_cases::transport"),
     ];
     let mut relocks = Vec::new();
@@ -1329,13 +2139,7 @@ fn relocks_in_the_scenario_layer(index: &SourceIndex) -> Vec<String> {
             continue;
         }
         for target in lock.acquirers.iter().chain(&lock.helpers) {
-            let mut finder = PathFinder {
-                index,
-                module: &body.module,
-                local_uses: body.local_uses(index),
-                target,
-                found: false,
-            };
+            let mut finder = body.path_finder(index, target);
             syn::visit::visit_block(&mut finder, body.block);
             if finder.found {
                 relocks.push(format!(
@@ -1615,6 +2419,110 @@ fn the_loopback_question_is_answered_in_one_place() {
     );
 }
 
+/// Значение реализованности или улики, названное в токенах кода: так выглядит строка
+/// матрицы, записанная мимо её владельца, — и сравнение с ней, с которого такая строка
+/// начинается. Glob-импорт вариантов (`Implementation::*`) ловится сам по себе: после него
+/// варианты в `match` называются голыми именами. Известный предел поиска по тексту:
+/// импорт под другим именем (`Implementation as I`) он не видит, а то же имя в
+/// doc-комментарии или строке даёт ложное срабатывание.
+const CAPABILITY_ROW_MARKERS: &[&str] = &[
+    "Implementation::Implemented",
+    "Implementation::Experimental",
+    "Implementation::{",
+    "Implementation::*",
+    "Evidence::Documented",
+    "Evidence::ArgvTested",
+    "Evidence::LiveVerified",
+    "Evidence::{",
+    "Evidence::*",
+];
+
+fn names_a_capability_row(production: &str) -> bool {
+    CAPABILITY_ROW_MARKERS
+        .iter()
+        .any(|marker| production.contains(marker))
+}
+
+#[test]
+fn capability_rows_are_written_in_one_place() {
+    // Корень проблемы: экспортное семейство выросло мимо общей проверки настроек и
+    // завело свою таблицу `match (намерение, исполнитель)`, отдававшую реализованность
+    // и улику, — вторую матрицу, расходившуюся с доменом. Владелец строк один —
+    // `domain::capability`; остальные читают его ответ (`capabilities`, `default_chain`,
+    // `capability_of`) и значений реализованности или улики сами не называют.
+    let owner = repo_path("src/domain/capability.rs");
+    let mut offenders = Vec::new();
+    for file in collect_rust_files(&repo_path("src")) {
+        if file == owner {
+            continue;
+        }
+        if names_a_capability_row(&production_tokens(&file)) {
+            offenders.push(file.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these modules write capability rows on their own instead of reading \
+         domain::capability, which is the single owner of the matrix:\n{}",
+        offenders.join("\n")
+    );
+
+    // Страж проверяет себя на той форме, которой дефект и был написан.
+    let second_matrix = production_tokens_of(
+        r#"
+        fn capability(intent: Intent, provider: Provider) -> (Implementation, &'static str) {
+            match (intent, provider) {
+                (Intent::Snapshot, Provider::Ibcmd) => (Implementation::Experimental, "why"),
+                (_, _) => (Implementation::Experimental, "no adapter"),
+            }
+        }
+        "#,
+    );
+    assert!(names_a_capability_row(&second_matrix));
+
+    // Та же таблица на glob-импорте: в `match` варианты уже без имени типа.
+    let glob_matrix = production_tokens_of(
+        r#"
+        use crate::domain::capability::Implementation::*;
+
+        fn capability(intent: Intent) -> Implementation {
+            match intent {
+                Intent::Snapshot => Experimental,
+                _ => Implemented,
+            }
+        }
+        "#,
+    );
+    assert!(names_a_capability_row(&glob_matrix));
+    let glob_evidence = production_tokens_of(
+        r#"
+        use crate::domain::capability::Evidence::*;
+
+        fn proof(intent: Intent) -> Evidence {
+            match intent {
+                Intent::Snapshot => LiveVerified,
+                _ => Documented,
+            }
+        }
+        "#,
+    );
+    assert!(names_a_capability_row(&glob_evidence));
+
+    // Чтение ответа владельца — законный путь: страж его не задевает.
+    let reader = production_tokens_of(
+        r#"
+        use crate::domain::capability::{capabilities, capability_of, has_a_choice};
+
+        fn implements(operation: Operation, target: TargetKind, provider: Provider) -> bool {
+            has_a_choice(operation, target)
+                && capability_of(operation, target, provider).is_some()
+                && !capabilities(operation, target).is_empty()
+        }
+        "#,
+    );
+    assert!(!names_a_capability_row(&reader));
+}
+
 #[test]
 fn a_host_port_record_is_read_in_one_place() {
     // Корень проблемы: запись `host:port` резали по последнему двоеточию в двух местах —
@@ -1701,6 +2609,767 @@ fn a_host_port_record_is_read_in_one_place() {
          remove them from the allowlist:\n{}",
         stale.join("\n")
     );
+}
+
+/// Чья файловая база, проверяет одна точка — граница команды, сразу за замком базы.
+///
+/// Корень проблемы, от которого страж бережёт: команда, открывающая файловую базу мимо
+/// границы или с проверкой владельца, написанной заново в сценарии, на базе другой рабочей
+/// копии работала бы без отказа, а второй читатель метки разошёлся бы с её формой. Владелец
+/// метки один — `use_cases::infobase_owner`; зовёт его только `use_cases::transport`, в
+/// функции `acquire` — после замков `workPath` и базы, и в границе превью. Что каждый
+/// сценарий уходит в работу через эту границу, держит
+/// `every_scenario_is_dispatched_under_the_workspace_lock`.
+///
+/// Под другим именем дефект узнаётся по тому, что ему нужно: замок базы, форма метки или
+/// имя её файла вне своих владельцев.
+#[test]
+fn the_owner_of_a_file_base_is_checked_in_one_place() {
+    let boundary = repo_path("src/use_cases/transport.rs");
+    let owner = repo_path("src/use_cases/infobase_owner.rs");
+    let lock = repo_path("src/use_cases/infobase_lock.rs");
+    let mut offenders = Vec::new();
+    for file in collect_rust_files(&repo_path("src")) {
+        let relative = file
+            .strip_prefix(repo_path(""))
+            .expect("inside the repository")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = without_doc_comments(&production_source(&file));
+        if file != boundary && file != owner && source.contains("check_infobase_owner") {
+            offenders.push(format!("{relative}: checks the owner outside the boundary"));
+        }
+        if file != boundary && file != lock && source.contains("acquire_infobase_lock") {
+            offenders.push(format!(
+                "{relative}: takes the base lock outside the boundary"
+            ));
+        }
+        if file != owner
+            && ["OwnerMarker", "OwnerRecord", "owners.json"]
+                .iter()
+                .any(|marker| source.contains(marker))
+        {
+            offenders.push(format!("{relative}: reads or writes the owner marker"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the owner of a file infobase is checked only at the command boundary, by \
+         use_cases::infobase_owner:\n{}",
+        offenders.join("\n")
+    );
+
+    let acquire = free_function_tokens(&boundary, "acquire");
+    let order = [
+        "acquire_workspace_lock(",
+        "acquire_infobase_lock(",
+        "check_infobase_owner(",
+    ]
+    .map(|call| {
+        acquire
+            .find(call)
+            .unwrap_or_else(|| panic!("the boundary's acquire calls {call}"))
+    });
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "the owner is checked after the workspace lock and the base lock: {acquire}"
+    );
+    assert!(
+        acquire.contains("OwnerCheck::Run"),
+        "the boundary's run records the copy"
+    );
+    assert!(
+        free_function_tokens(&boundary, "preview_boundary").contains("OwnerCheck::Preview"),
+        "a preview reads the marker without recording"
+    );
+}
+
+/// Выходы рабочей копии к своей базе строит один формирователь
+/// (`domain::next_step::ways_to_an_own_infobase`): отказ без объявленной базы и предупреждение о
+/// базе другой копии разошлись, когда каждый держал свой текст (#437). Текст выхода из
+/// эталонного образа вне формирователя ловится здесь под любым именем вызывающего.
+#[test]
+fn the_ways_to_an_own_infobase_have_one_builder() {
+    const WAY_FROM_A_REFERENCE: &str = "restore --input <reference>.dt --create";
+    let owner = repo_path("src/domain/next_step.rs");
+    assert!(
+        production_source(&owner).contains(WAY_FROM_A_REFERENCE),
+        "the builder no longer names the way from a reference image: update this guard"
+    );
+    let offenders: Vec<String> = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| file != &owner)
+        .filter(|file| {
+            without_doc_comments(&production_source(file)).contains(WAY_FROM_A_REFERENCE)
+        })
+        .map(|file| file.display().to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "the ways to an own infobase are built only by domain::next_step::ways_to_an_own_infobase:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn an_agent_deferral_is_read_in_one_place() {
+    // Корень проблемы (#317): `with_session` жил в двух копиях, и каждая брала отмену,
+    // которую агентская сессия отложила, только у удачи, — отказ после отложенной отмены
+    // терял её. Владелец один — `use_cases::agent_session`: его `with_session` и
+    // `run_critical` отдают этот факт и удаче, и отказу. Копия, которая читает сессию сама,
+    // ловится здесь под любым именем; копия, которая её не читает, — ниже, по критической
+    // команде.
+    const SESSION_DEFERRAL_READERS: &[&str] =
+        &[".deferred_interruption()", ".last_command_deferral()"];
+    let owner = repo_path("src/use_cases/agent_session.rs");
+    // Сессия сама объявляет эти чтения; её модуль — не читатель.
+    let session = repo_path("src/platform/agent.rs");
+    let owner_tokens = production_tokens(&owner);
+    for reader in SESSION_DEFERRAL_READERS {
+        assert!(
+            owner_tokens.contains(reader),
+            "use_cases::agent_session no longer reads `{reader}`: the guard must name the \
+             reader that replaced it"
+        );
+    }
+    let mut offenders = Vec::new();
+
+    for file in collect_rust_files(&repo_path("src")) {
+        if file == owner || file == session {
+            continue;
+        }
+        let production = production_tokens(&file);
+        for reader in SESSION_DEFERRAL_READERS {
+            if production.contains(reader) {
+                offenders.push(format!("{}: {reader}", file.display()));
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "these modules read the agent session's deferred cancellation on their own instead \
+         of going through use_cases::agent_session, which is the single owner:\n{}",
+        offenders.join("\n")
+    );
+
+    // Та же потеря без второго читателя: критическую команду отправили там, где отсрочку не
+    // читает никто. Отсрочку называют `run_critical` и сессия `with_session`, поэтому
+    // политику критической сценарии делают только в них; `restore-ib` идёт внутри
+    // `with_session`. Список может только сокращаться.
+    const CRITICAL_AGENT_COMMAND_SITES: &[&str] = &[
+        "src/use_cases/agent_session.rs",
+        "src/use_cases/infobase_export/agent.rs",
+    ];
+    let mut critical_sites = Vec::new();
+    for file in collect_rust_files(&repo_path("src/use_cases")) {
+        let relative = file
+            .strip_prefix(repo_path(""))
+            .expect("inside the repository")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if production_tokens(&file).contains(".critical()") {
+            critical_sites.push(relative);
+        }
+    }
+    let unexpected: Vec<&String> = critical_sites
+        .iter()
+        .filter(|site| !CRITICAL_AGENT_COMMAND_SITES.contains(&site.as_str()))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "these modules send a critical agent command where nobody reads its deferral; use \
+         agent_session::run_critical:\n{unexpected:?}"
+    );
+    let stale: Vec<&&str> = CRITICAL_AGENT_COMMAND_SITES
+        .iter()
+        .filter(|site| !critical_sites.iter().any(|found| found == *site))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale CRITICAL_AGENT_COMMAND_SITES entries, remove them: {stale:?}"
+    );
+
+    // Одну отсрочку помнят две защёлки: сессия целиком (её читает `with_session`) и
+    // последняя команда (её читает `run_critical`). Встретившись в одном сценарии, они
+    // назвали бы одну отмену дважды.
+    let doubled: Vec<String> = collect_rust_files(&repo_path("src/use_cases"))
+        .into_iter()
+        .filter(|file| *file != owner)
+        .filter(|file| {
+            let production = production_tokens(file);
+            production.contains("with_session(") && production.contains("run_critical(")
+        })
+        .map(|file| file.display().to_string())
+        .collect();
+    assert!(
+        doubled.is_empty(),
+        "these modules run `run_critical` and `with_session` together and would name one \
+         deferral twice:\n{}",
+        doubled.join("\n")
+    );
+}
+
+#[test]
+fn a_critical_phase_names_its_deferral_through_the_owner() {
+    // Корень проблемы (#317 и следом `infobase create`): критическая команда откладывает
+    // отмену до своего исхода, а сценарий читал её результат только ради статуса, и ранний
+    // выход — отказ, `?`, безопасная точка — уносил отсрочку. Владелец называния — учёт
+    // `use_cases::interruption` (`Deferrals`, `collecting_deferrals`, `record_deferral`,
+    // `deferred_process_interruption`) и агентские `run_critical` и `with_session`. Функция,
+    // которая объявляет критическую фазу процесса, сама называет её отсрочку через них.
+    //
+    // Строитель критического DSL отсрочку не видит: её называет хозяин из `DELEGATED` —
+    // функция того же модуля, которой достаются команда или её итог. Строитель принят, когда
+    // хозяин ниже него или когда каждая цепочка вызовов над ним доходит до самого хозяина;
+    // прямой вызывающий может и сам отдать итог хозяину. Вызов в обход хозяина назван как
+    // обход. Строка устарела, когда нет строителя или хозяина, когда строитель больше не
+    // объявляет фазу или называет её сам или когда хозяин отсрочки не называет.
+    //
+    // Не видит: вторую фазу внутри функции, которая учёт уже вызывает, — её ловят проверки
+    // правила INV.USE-CASES.A-DEFERRED-CANCELLATION-OUTLIVES-A-LATER-FAILURE; второго
+    // потребителя DSL ниже строителя, когда хозяин тоже ниже; фазу, объявленную вне тела
+    // функции — в константе или внутри макроса; вызов строителя из другого модуля. Вызов и
+    // ссылка на функцию узнаются по имени: метод — по имени метода, без типа приёмника.
+    const DELEGATED: &[(&str, &str)] = &[
+        (
+            "crate::use_cases::configure_extensions::run_configure",
+            "crate::use_cases::configure_extensions::SafetySetter::disable",
+        ),
+        (
+            "crate::use_cases::infobase_export::run_restore_provider",
+            "crate::use_cases::infobase_export::run_infobase_restore",
+        ),
+        (
+            "crate::use_cases::tool_extension::prepare_designer_source_extension",
+            "crate::use_cases::tool_extension::ensure_written",
+        ),
+        (
+            "crate::use_cases::tool_extension::build_designer_dsl",
+            "crate::use_cases::tool_extension::ensure_written",
+        ),
+    ];
+
+    let report = deferral_report(&SourceIndex::of_src(), DELEGATED);
+
+    assert!(
+        report.any_critical,
+        "no scenario declares a critical phase any more: the guard must name what replaced it"
+    );
+    assert!(
+        report.stale.is_empty(),
+        "stale DELEGATED entries, remove or fix them:\n{}",
+        report.stale.join("\n")
+    );
+    assert!(
+        report.unnamed.is_empty(),
+        "these functions declare a critical phase but never name its deferral through \
+         use_cases::interruption or the agent session helpers:\n{}",
+        report.unnamed.join("\n")
+    );
+}
+
+/// Как страж связывает фазу с учётом — на исходнике, где ответ известен заранее:
+/// - фаза, чья функция называет отсрочку, принята; фаза рядом, чью отсрочку не называет
+///   никто, — нет, хотя учёт в модуле есть; одноимённые методы разных типов не сливаются;
+/// - `.critical()` объявляет фазу; `.critical(флаг)`, образец в `match` и метод под
+///   `#[cfg(test)]` — нет;
+/// - строитель принят, когда каждая цепочка над ним доходит до хозяина, — и тогда, когда
+///   звено цепочки зовёт одноимённый метод; вызов в обход хозяина снимает принятие, даже
+///   если выше этот обход зовёт функция, которая зовёт и хозяина;
+/// - строитель принят, когда хозяин ниже него, и не принят, когда вниз до хозяина не дойти;
+/// - строка без строителя, строка, чей строитель называет отсрочку сам, и строка, чей
+///   хозяин отсрочки не называет, — устаревшие.
+#[test]
+fn the_deferral_guard_checks_each_critical_phase() {
+    let index = SourceIndex::from_sources(&[(
+        "crate::use_cases::family",
+        "fn named(context: &Context, deferrals: &mut Deferrals) {\n\
+             let result = run(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None));\n\
+             deferrals.note_result(\"load\", &result);\n\
+         }\n\
+         fn forgotten(context: &Context) {\n\
+             let _ = run(context.process_policy(InterruptionSafetyClass::NoExternalProcess, None));\n\
+         }\n\
+         fn build_dsl(context: &Context) -> Dsl {\n\
+             Dsl::new(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None))\n\
+         }\n\
+         fn create(context: &Context) -> Output { build_dsl(context).create() }\n\
+         fn step(context: &Context) {\n\
+             let _ = collecting_deferrals(|deferrals| {\n\
+                 let result = create(context);\n\
+                 deferrals.note_result(\"step\", &result);\n\
+                 Ok(())\n\
+             });\n\
+         }\n\
+         fn build_other(context: &Context) -> Dsl {\n\
+             Dsl::new(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None))\n\
+         }\n\
+         fn ensure(deferrals: &mut Deferrals, result: &Output) { deferrals.note_result(\"other\", result); }\n\
+         fn with_owner(context: &Context, deferrals: &mut Deferrals) { ensure(deferrals, &build_other(context).run()); }\n\
+         fn bypass(context: &Context) -> bool { build_other(context).run().ok }\n\
+         fn build_third(context: &Context) -> Dsl {\n\
+             Dsl::new(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None))\n\
+         }\n\
+         fn probe_third(context: &Context) -> bool { build_third(context).run().ok }\n\
+         fn with_probe(context: &Context, deferrals: &mut Deferrals) {\n\
+             if probe_third(context) { ensure(deferrals, &build_third(context).run()); }\n\
+         }\n\
+         struct Setter { dsl: Dsl }\n\
+         impl Setter {\n\
+             fn disable(&mut self, deferrals: &mut Deferrals) { deferrals.note_result(\"safety\", &self.dsl.update()); }\n\
+         }\n\
+         fn configure(context: &Context, deferrals: &mut Deferrals) {\n\
+             let mut setter = Setter { dsl: Dsl::new(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None)) };\n\
+             apply(&mut setter, deferrals);\n\
+         }\n\
+         fn apply(setter: &mut Setter, deferrals: &mut Deferrals) { setter.disable(deferrals); }\n\
+         fn configure_alone(context: &Context) {\n\
+             let setter = Setter { dsl: Dsl::new(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None)) };\n\
+             let _ = setter.dsl.update();\n\
+         }\n\
+         fn self_named(context: &Context, deferrals: &mut Deferrals) {\n\
+             let result = run(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None));\n\
+             deferrals.note_result(\"self\", &result);\n\
+         }\n\
+         fn agent(wait: &WaitPolicy) { let _ = run_command(&wait.critical()); }\n\
+         fn flagged(wait: &WaitPolicy) { let _ = wait.critical(true); }\n\
+         fn classify(class: InterruptionSafetyClass) -> bool {\n\
+             match class { InterruptionSafetyClass::CriticalNonAbortable => true, _ => false }\n\
+         }\n\
+         struct Writer;\n\
+         impl Writer {\n\
+             fn run(&self, context: &Context) {\n\
+                 let _ = go(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None));\n\
+             }\n\
+         }\n\
+         struct Reader;\n\
+         impl Reader {\n\
+             fn run(&self, deferrals: &mut Deferrals, result: &Output) { deferrals.note_result(\"read\", result); }\n\
+             #[cfg(test)]\n\
+             fn only_in_tests(context: &Context) {\n\
+                 let _ = go(context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None));\n\
+             }\n\
+         }",
+    )]);
+
+    let report = deferral_report(
+        &index,
+        &[
+            (
+                "crate::use_cases::family::build_dsl",
+                "crate::use_cases::family::step",
+            ),
+            (
+                "crate::use_cases::family::build_other",
+                "crate::use_cases::family::ensure",
+            ),
+            (
+                "crate::use_cases::family::build_third",
+                "crate::use_cases::family::ensure",
+            ),
+            (
+                "crate::use_cases::family::configure",
+                "crate::use_cases::family::Setter::disable",
+            ),
+            (
+                "crate::use_cases::family::configure_alone",
+                "crate::use_cases::family::Setter::disable",
+            ),
+            (
+                "crate::use_cases::family::gone",
+                "crate::use_cases::family::step",
+            ),
+            (
+                "crate::use_cases::family::self_named",
+                "crate::use_cases::family::step",
+            ),
+            (
+                "crate::use_cases::family::forgotten",
+                "crate::use_cases::family::create",
+            ),
+        ],
+    );
+
+    assert!(report.any_critical);
+    assert_eq!(
+        report.unnamed,
+        [
+            "crate::use_cases::family::Writer::run",
+            "crate::use_cases::family::agent",
+            "crate::use_cases::family::build_other (not every call reaches crate::use_cases::family::ensure)",
+            "crate::use_cases::family::build_third (not every call reaches crate::use_cases::family::ensure)",
+            "crate::use_cases::family::configure_alone (not every call reaches crate::use_cases::family::Setter::disable)",
+            "crate::use_cases::family::forgotten",
+        ]
+    );
+    assert_eq!(
+        report.stale,
+        [
+            "crate::use_cases::family::gone → crate::use_cases::family::step",
+            "crate::use_cases::family::self_named → crate::use_cases::family::step",
+            "crate::use_cases::family::forgotten → crate::use_cases::family::create",
+        ]
+    );
+}
+
+#[test]
+fn a_cancel_test_operator_lives_in_the_process_module() {
+    // Корень проблемы: тесты отмены сами собирали оператора — поток, который ждёт, пока
+    // подставная программа отметит своё начало файлом, и отменяет команду. Семь повторяли
+    // обвязку вокруг прежнего `HeldCommand::interrupt`, четыре писали поток оператора сами.
+    // Владелец один — `src/platform/process.rs`: `HeldCommand::interrupt_during` для
+    // критической команды и `cancel_when_started` для некритической. `DeferralWatch` вне
+    // модуля не видно, так что оператора, который ждёт отметку отложенной отмены, в другом
+    // модуле не собрать. Здесь ловится цикл `while` или `loop` в тестовом коде, который
+    // спрашивает, есть ли файл, — в условии или в теле, как бы ни звались файл и срок. Не
+    // видит: цикл `for` с выходом по отметке, ожидание, которое файла не спрашивает, и
+    // тестовый модуль в отдельном файле (`#[cfg(test)] mod x;`).
+    let owner = repo_path("src/platform/process.rs");
+    let owner_file = parse_rust_file(&owner);
+    let free_helper = owner_file.items.iter().any(|item| {
+        matches!(item, syn::Item::Fn(function) if function.sig.ident == "cancel_when_started")
+    });
+    let held_helper = owner_file.items.iter().any(|item| match item {
+        syn::Item::Impl(block) => {
+            matches!(&*block.self_ty, syn::Type::Path(path) if path.path.is_ident("HeldCommand"))
+                && block.items.iter().any(|inner| {
+                    matches!(inner, syn::ImplItem::Fn(method) if method.sig.ident == "interrupt_during")
+                })
+        }
+        _ => false,
+    });
+    assert!(
+        free_helper && held_helper,
+        "src/platform/process.rs no longer has the free `cancel_when_started` or \
+         `HeldCommand::interrupt_during`: the guard must name what replaced them"
+    );
+
+    let offenders: Vec<String> = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| *file != owner)
+        .filter(|file| test_code_polls_a_file(&parse_rust_file(file)))
+        .map(|file| repo_relative(&file))
+        .collect();
+
+    assert!(
+        offenders.is_empty(),
+        "these files wait for a file in a `while` loop of their own in test code; use \
+         HeldCommand::interrupt_during or platform::process::cancel_when_started:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Как страж читает циклы ожидания — на исходниках, где ответ известен заранее: файл
+/// спрашивают методом или функцией, в условии или в теле, в `while` или в `loop`, в тестовом
+/// модуле или в тестовом методе рабочего `impl`; цикл рабочего кода и цикл, который файла не
+/// спрашивает, стражу не интересны.
+#[test]
+fn the_file_polling_guard_reads_every_shape() {
+    let polls = |source: &str| test_code_polls_a_file(&syn::parse_str(source).expect("fixture"));
+
+    for caught in [
+        "#[cfg(test)] mod tests { fn wait(p: &Path) { while !p.exists() {} } }",
+        "#[cfg(test)] mod tests { fn wait(p: &Path) { while !p.try_exists().unwrap() {} } }",
+        "#[cfg(test)] mod tests { fn wait(p: &Path) { while !std::fs::exists(p).unwrap() {} } }",
+        "#[cfg(test)] mod tests { fn wait(p: &Path) { loop { if Path::exists(p) { break; } } } }",
+        "#[cfg(test)] mod tests { fn wait(p: &Path, d: Instant) { while Instant::now() < d { if p.exists() { break; } } } }",
+        "struct Probe; impl Probe { #[cfg(test)] fn wait(p: &Path) { while !p.exists() {} } }",
+    ] {
+        assert!(polls(caught), "the guard missed: {caught}");
+    }
+    for passed in [
+        "fn wait(p: &Path) { while !p.exists() {} }",
+        "#[cfg(test)] mod tests { fn count() { let mut n = 0; while n < 3 { n += 1; } } }",
+        "#[cfg(test)] mod tests { fn check(p: &Path) { assert!(p.exists()); } }",
+    ] {
+        assert!(!polls(passed), "the guard flagged: {passed}");
+    }
+}
+
+/// Есть ли в тестовом коде файла — под `#[cfg(test)]`, в том числе внутри модулей и `impl`
+/// — цикл `while` или `loop`, который спрашивает `exists` или `try_exists`: методом, как
+/// `path.exists()`, или функцией, как `std::fs::exists(&path)` и `Path::exists(&path)`.
+fn test_code_polls_a_file(file: &syn::File) -> bool {
+    const ASKS: &[&str] = &["exists", "try_exists"];
+    #[derive(Default)]
+    struct AsksForAFile(bool);
+    impl<'ast> syn::visit::Visit<'ast> for AsksForAFile {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            self.0 |= ASKS.iter().any(|name| node.method == name);
+            syn::visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = &*node.func {
+                self.0 |= path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| ASKS.iter().any(|name| segment.ident == name));
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    #[derive(Default)]
+    struct Loops {
+        in_test: bool,
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Loops {
+        fn visit_item(&mut self, node: &'ast syn::Item) {
+            let outer = self.in_test;
+            self.in_test |= item_has_cfg_test(node);
+            syn::visit::visit_item(self, node);
+            self.in_test = outer;
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let outer = self.in_test;
+            self.in_test |= has_cfg_test(&node.attrs);
+            syn::visit::visit_impl_item_fn(self, node);
+            self.in_test = outer;
+        }
+
+        fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+            if self.in_test {
+                let mut asks = AsksForAFile::default();
+                syn::visit::Visit::visit_expr_while(&mut asks, node);
+                self.found |= asks.0;
+            }
+            syn::visit::visit_expr_while(self, node);
+        }
+
+        fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+            if self.in_test {
+                let mut asks = AsksForAFile::default();
+                syn::visit::Visit::visit_expr_loop(&mut asks, node);
+                self.found |= asks.0;
+            }
+            syn::visit::visit_expr_loop(self, node);
+        }
+    }
+    let mut loops = Loops::default();
+    syn::visit::Visit::visit_file(&mut loops, file);
+    loops.found
+}
+
+/// Вызовы учёта, которые называют отложенную отмену.
+const DEFERRAL_OWNER_CALLS: &[&str] = &[
+    "note_result",
+    "note_outcome",
+    "record_deferral",
+    "deferred_process_interruption",
+    "run_critical",
+    "with_session",
+];
+
+/// Что страж знает о теле функции: объявляет ли оно критическую фазу, называет ли
+/// отсрочку и кого зовёт — свободные функции и методы по имени.
+#[derive(Default)]
+struct PhaseFacts {
+    module: Vec<String>,
+    /// Имя функции или `Тип::метод`.
+    context: String,
+    critical: bool,
+    names_deferral: bool,
+    function_calls: std::collections::BTreeSet<String>,
+    method_calls: std::collections::BTreeSet<String>,
+}
+
+impl PhaseFacts {
+    /// Тело объявляет критическую фазу, а её отсрочку само не называет.
+    fn unnamed(&self) -> bool {
+        self.critical && !self.names_deferral
+    }
+
+    /// Зовёт ли это тело функцию или метод `callee` из своего модуля. Свободную функцию
+    /// зовут по пути, метод — и по пути, и через приёмник.
+    fn calls(&self, callee: &PhaseFacts) -> bool {
+        self.module == callee.module
+            && match callee.context.rsplit_once("::") {
+                Some((_, method)) => {
+                    self.method_calls.contains(method) || self.function_calls.contains(method)
+                }
+                None => self.function_calls.contains(&callee.context),
+            }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for PhaseFacts {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if !item_has_cfg_test(node) {
+            syn::visit::visit_item(self, node);
+        }
+    }
+
+    /// Образец в `match` фазы не объявляет.
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if !matches!(node, syn::Pat::Path(_)) {
+            syn::visit::visit_pat(self, node);
+        }
+    }
+
+    /// Путь к функции — вызов или ссылка на неё, как `let make = build_dsl;`, — ребро.
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(last) = node.path.segments.last() {
+            self.function_calls.insert(last.ident.to_string());
+        }
+        let mut segments = node.path.segments.iter().rev();
+        if let (Some(variant), Some(class)) = (segments.next(), segments.next()) {
+            self.critical |= class.ident == "InterruptionSafetyClass"
+                && (variant.ident == "CriticalNonAbortable"
+                    || variant.ident == "NoExternalProcess");
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*node.func {
+            self.names_deferral |= path.path.segments.last().is_some_and(|segment| {
+                DEFERRAL_OWNER_CALLS.contains(&segment.ident.to_string().as_str())
+            });
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.critical |= node.method == "critical" && node.args.is_empty();
+        let name = node.method.to_string();
+        self.names_deferral |= DEFERRAL_OWNER_CALLS.contains(&name.as_str());
+        self.method_calls.insert(name);
+        syn::visit::visit_expr_method_call(self, node);
+    }
+}
+
+/// Итог стража: есть ли критические фазы, какие из них без названной отсрочки и какие
+/// строки `DELEGATED` устарели.
+struct PhaseReport {
+    any_critical: bool,
+    unnamed: Vec<String>,
+    stale: Vec<String>,
+}
+
+/// Тела сценариев, кроме самого учёта, по полному пути — модуль и функция или
+/// `Тип::метод` — и что о каждом знает страж; дальше — фазы без названной отсрочки.
+fn deferral_report(index: &SourceIndex, delegated: &[(&str, &str)]) -> PhaseReport {
+    let scenarios = path_of("crate::use_cases");
+    let ledger = path_of("crate::use_cases::interruption");
+    let mut facts: std::collections::BTreeMap<String, PhaseFacts> = Default::default();
+    for body in production_bodies(index) {
+        if !body.module.starts_with(&scenarios) || body.module == ledger {
+            continue;
+        }
+        let entry = facts
+            .entry(format!("{}::{}", body.module.join("::"), body.context))
+            .or_default();
+        syn::visit::Visit::visit_block(entry, body.block);
+        entry.module = body.module;
+        entry.context = body.context;
+    }
+
+    let valid = |(builder, owner): &(&str, &str)| match (facts.get(*builder), facts.get(*owner)) {
+        (Some(built), Some(named)) => {
+            built.unnamed() && named.names_deferral && built.module == named.module
+        }
+        _ => false,
+    };
+    let unnamed = facts
+        .iter()
+        .filter(|(_, body)| body.unnamed())
+        .filter_map(|(path, _)| {
+            let owners: Vec<&str> = delegated
+                .iter()
+                .filter(|row| valid(row) && row.0 == path)
+                .map(|(_, owner)| *owner)
+                .collect();
+            if owners.is_empty() {
+                Some(path.clone())
+            } else if owners
+                .iter()
+                .any(|owner| reaches_owner(&facts, path, owner))
+            {
+                None
+            } else {
+                Some(format!(
+                    "{path} (not every call reaches {})",
+                    owners.join(", ")
+                ))
+            }
+        })
+        .collect();
+    let stale = delegated
+        .iter()
+        .filter(|row| !valid(row))
+        .map(|(builder, owner)| format!("{builder} → {owner}"))
+        .collect();
+    PhaseReport {
+        any_critical: facts.values().any(|body| body.critical),
+        unnamed,
+        stale,
+    }
+}
+
+/// Хозяин ниже строителя, или каждая цепочка вызовов над строителем доходит до хозяина.
+fn reaches_owner(
+    facts: &std::collections::BTreeMap<String, PhaseFacts>,
+    builder: &str,
+    owner: &str,
+) -> bool {
+    let Some(named) = facts.get(owner) else {
+        return false;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut below = vec![builder];
+    while let Some(path) = below.pop() {
+        if !seen.insert(path) {
+            continue;
+        }
+        let Some(caller) = facts.get(path) else {
+            continue;
+        };
+        if caller.calls(named) {
+            return true;
+        }
+        below.extend(
+            facts
+                .iter()
+                .filter(|(_, callee)| caller.calls(callee))
+                .map(|(callee, _)| callee.as_str()),
+        );
+    }
+    covered_above(facts, builder, owner, true, &mut Default::default())
+}
+
+/// Каждая цепочка вызовов над `path` в его модуле доходит до хозяина `owner`; прямой
+/// вызывающий строителя (`direct`) может и сам отдать итог хозяину. Выше хозяина отдача
+/// ничего не значит: там итог строителя уже не в руках. Функция без вызывающих и цикл не
+/// покрыты; вызов самой себя по совпавшему имени не считается.
+fn covered_above(
+    facts: &std::collections::BTreeMap<String, PhaseFacts>,
+    path: &str,
+    owner: &str,
+    direct: bool,
+    visiting: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let (Some(callee), Some(named)) = (facts.get(path), facts.get(owner)) else {
+        return false;
+    };
+    if !visiting.insert(path.to_owned()) {
+        return false;
+    }
+    let callers: Vec<(&String, &PhaseFacts)> = facts
+        .iter()
+        .filter(|(caller_path, caller)| caller_path.as_str() != path && caller.calls(callee))
+        .collect();
+    let covered = !callers.is_empty()
+        && callers.iter().all(|(caller_path, caller)| {
+            caller_path.as_str() == owner
+                || (direct && caller.calls(named))
+                || covered_above(facts, caller_path, owner, false, visiting)
+        });
+    visiting.remove(path);
+    covered
 }
 
 /// Токены вызова `.<call>` в том виде, в каком их печатает `syn`, без приёмника.
@@ -1932,7 +3601,6 @@ fn every_staged_publication_rechecks_its_target_first() {
         "validate_platform_target(",
         "validate_publish_target(",
         "revalidate_before_publish(",
-        "output.recheck(",
     ];
     // Проверки исхода исполнителя: перепроверка, поставленная раньше них, сверяла бы цель до
     // работы исполнителя.
@@ -1944,17 +3612,14 @@ fn every_staged_publication_rechecks_its_target_first() {
     // Места публикации названы: вызов, ушедший туда, где страж его не видит, не пройдёт
     // молча, а новое место попадёт в перечень осознанно.
     const SITES: &[&str] = &[
-        "crate::use_cases::artifacts::agent::run_agent_export",
-        "crate::use_cases::artifacts::agent::run_external_agent_export",
-        "crate::use_cases::artifacts::run_designer_export",
-        "crate::use_cases::artifacts::run_external_designer_export",
-        "crate::use_cases::dump_config::agent::publish_full",
+        "crate::use_cases::artifacts::build_external_in",
+        "crate::use_cases::artifacts::build_package_in",
+        "crate::use_cases::convert_sources::package::build_package",
+        "crate::use_cases::convert_sources::package::export_package",
         "crate::use_cases::dump_config::finalize_edt_dump",
-        "crate::use_cases::dump_config::run_full_dump_designer",
-        "crate::use_cases::dump_config::run_full_dump_ibcmd",
-        "crate::use_cases::infobase_export::execute_configuration_export",
-        "crate::use_cases::infobase_export::execute_infobase_snapshot",
-        "crate::use_cases::run_tests::publish_junit_output",
+        "crate::use_cases::dump_config::publish_full_dump",
+        "crate::use_cases::infobase_export::run_configuration_export",
+        "crate::use_cases::infobase_export::run_infobase_snapshot",
     ];
 
     let index = SourceIndex::of_src();
@@ -2002,6 +3667,102 @@ fn every_staged_publication_rechecks_its_target_first() {
         sites, SITES,
         "the staged publications changed; name each one here after it re-checks its target"
     );
+}
+
+#[test]
+fn a_full_pull_records_the_staged_tree_it_publishes() {
+    // Корень #53: полная выгрузка заменяла дерево, не обновляя хеши, и следующая отправка
+    // грузила то же дерево обратно. Владелец записи памяти после полной выгрузки один —
+    // `publish_full_dump`: хеши считаются по запечатанной копии до публикации и
+    // записываются после неё, опубликованное дерево заново не обходится (правка,
+    // сделанная после публикации, должна остаться изменением). Выгрузка в каталог
+    // исходников в обход этого владельца снова оставила бы память старой.
+    const OWNER: &str = "crate::use_cases::dump_config::publish_full_dump";
+    const EDT: &str = "crate::use_cases::dump_config::finalize_edt_dump";
+
+    let index = SourceIndex::of_src();
+    let scenarios = path_of("crate::use_cases");
+    let mut publishers = Vec::new();
+    let mut owner_tokens = None;
+    for body in production_bodies(&index) {
+        if !body.module.starts_with(&scenarios) {
+            continue;
+        }
+        let tokens = normalize_tokens(body.block);
+        let site = format!("{}::{}", body.module.join("::"), body.context);
+        if tokens.contains("DUMP_BACKUP_PREFIX") && tokens.contains(".publish_dir(") {
+            publishers.push(site.clone());
+        }
+        if site == OWNER {
+            owner_tokens = Some(tokens);
+        }
+    }
+    publishers.sort();
+    assert_eq!(
+        publishers,
+        [EDT, OWNER],
+        "a source dump is published outside `publish_full_dump`, which records its memory"
+    );
+    let tokens = owner_tokens.expect("publish_full_dump is indexed");
+    assert!(
+        full_dump_memory_follows_each_publication(&tokens),
+        "publish_full_dump must prepare staging, then acknowledge external or finish native publication, then record that branch's memory"
+    );
+    let native_memory = tokens
+        .rfind("commit_full_snapshot(")
+        .expect("native memory");
+    let native_publication = tokens.find(".publish_dir(").expect("native publication");
+    assert!(
+        tokens[native_publication..native_memory]
+            .contains("BackupRemoval::AfterMemory(&mutprevious_tree)"),
+        "native publication must defer the replaced tree's removal"
+    );
+    let backup_cleanup = tokens
+        .find("finish_background_removal(previous_tree)")
+        .expect("full pull finishes deferred cleanup");
+    assert!(
+        native_memory < backup_cleanup,
+        "the replaced tree must not be removed while git refreshes the published tree"
+    );
+    for rescan in ["rescan_and_commit_full(", "scanner::", "analyze_context("] {
+        assert!(
+            !tokens.contains(rescan),
+            "publish_full_dump must not scan the published tree again: `{rescan}`"
+        );
+    }
+}
+
+fn full_dump_memory_follows_each_publication(tokens: &str) -> bool {
+    let Some(prepared) = tokens.find("prepare_full_snapshot(") else {
+        return false;
+    };
+    let Some(external) = tokens.find("external.publish(") else {
+        return false;
+    };
+    let Some(native) = tokens.find(".publish_dir(") else {
+        return false;
+    };
+    let commits: Vec<_> = tokens
+        .match_indices("commit_full_snapshot(")
+        .map(|(offset, _)| offset)
+        .collect();
+    matches!(commits.as_slice(), [external_commit, native_commit]
+        if prepared < external && external < *external_commit
+            && *external_commit < native && native < *native_commit)
+}
+
+#[test]
+fn the_full_dump_memory_guard_rejects_writes_before_either_publication() {
+    let valid = "prepare_full_snapshot( external.publish( commit_full_snapshot( .publish_dir( commit_full_snapshot(";
+    assert!(full_dump_memory_follows_each_publication(valid));
+    for invalid in [
+        "prepare_full_snapshot( commit_full_snapshot( external.publish( .publish_dir( commit_full_snapshot(",
+        "prepare_full_snapshot( external.publish( commit_full_snapshot( commit_full_snapshot( .publish_dir(",
+        "external.publish( prepare_full_snapshot( commit_full_snapshot( .publish_dir( commit_full_snapshot(",
+        "prepare_full_snapshot( external.publish( commit_full_snapshot( commit_full_snapshot(",
+    ] {
+        assert!(!full_dump_memory_follows_each_publication(invalid), "{invalid}");
+    }
 }
 
 /// Вызовы публикации и подготовки у владельца промежуточной копии — в виде, в котором их
@@ -2054,9 +3815,17 @@ fn staged_publication_methods(index: &SourceIndex, owner: &[String]) -> (Vec<Str
 fn change_detection_has_no_background_watcher() {
     // Изменения ищет та команда, которой нужен ответ; фонового наблюдателя нет. Наблюдатель —
     // это поток рядом с командой или крейт слежения за файловой системой: слой анализа
-    // потоков не заводит, а раннер такого крейта не тянет.
+    // потоков вне команды не заводит, а раннер такого крейта не тянет. Чтение файлов набора в
+    // потоках `std::thread::scope` (#556) фоном не является: все они заканчиваются раньше, чем
+    // анализ отвечает, — поэтому разрешены только эти потоки и вопросы о числе ядер и панике.
     const WATCHER_CRATES: &[&str] = &["notify", "notify-debouncer-mini", "hotwatch"];
     const BACKGROUND_WORK: &[&str] = &["spawn", "thread::"];
+    const SCOPED_WORK: &[&str] = &[
+        "std::thread::scope(",
+        "scope.spawn(",
+        "std::thread::available_parallelism(",
+        "std::thread::panicking(",
+    ];
 
     let manifest = read("Cargo.toml");
     let watchers: Vec<&str> = manifest
@@ -2075,7 +3844,10 @@ fn change_detection_has_no_background_watcher() {
     let mut offenders = Vec::new();
     for file in collect_rust_files(&repo_path("src/change_detection")) {
         let relative = file.strip_prefix(repo_root).expect("relative path");
-        let production = without_doc_attributes(&production_tokens(&file));
+        let production = SCOPED_WORK.iter().fold(
+            without_doc_attributes(&production_tokens(&file)),
+            |tokens, scoped| tokens.replace(scoped, ""),
+        );
         for marker in BACKGROUND_WORK {
             if production.contains(marker) {
                 offenders.push(format!("{} names `{marker}`", relative.display()));
@@ -2648,36 +4420,12 @@ impl<'ast> syn::visit::Visit<'ast> for DispatchUse {
             .last()
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default();
-        if matches!(
-            name.as_str(),
-            "matches" | "assert_matches" | "debug_assert_matches"
-        ) {
-            let parts = node.parse_body_with(|input: syn::parse::ParseStream| {
-                let scrutinee: syn::Expr = input.parse()?;
-                input.parse::<syn::Token![,]>()?;
-                syn::Pat::parse_multi_with_leading_vert(input)?;
-                let guard = if input.peek(syn::Token![if]) {
-                    input.parse::<syn::Token![if]>()?;
-                    Some(input.parse::<syn::Expr>()?)
-                } else {
-                    None
-                };
-                input.step(|cursor| {
-                    let mut rest = *cursor;
-                    while let Some((_, next)) = rest.token_tree() {
-                        rest = next;
-                    }
-                    Ok(((), rest))
-                })?;
-                Ok((scrutinee, guard))
-            });
-            if let Ok((scrutinee, guard)) = parts {
-                syn::visit::Visit::visit_expr(self, &scrutinee);
-                if let Some(guard) = &guard {
-                    syn::visit::Visit::visit_expr(self, guard);
-                }
-                return;
+        if let Some((scrutinee, guard)) = match_macro_expressions(node) {
+            syn::visit::Visit::visit_expr(self, &scrutinee);
+            if let Some(guard) = &guard {
+                syn::visit::Visit::visit_expr(self, guard);
             }
+            return;
         }
         let logging = matches!(
             name.as_str(),
@@ -2909,13 +4657,18 @@ fn dispatch_macros(index: &SourceIndex) -> Vec<String> {
 /// Формы, несущие признак: типы, перечисленные в единственном `carries_dispatch!`, по
 /// последнему сегменту пути.
 fn dispatch_forms(index: &SourceIndex) -> Vec<String> {
+    carried_forms(index, &carrier_types(index, "carries_dispatch"))
+}
+
+/// Единственный список форм каждого признака берём из макроса, который их реализует.
+fn carrier_types(index: &SourceIndex, macro_name: &str) -> Vec<syn::Path> {
     let invocations = index
         .units
         .iter()
         .flat_map(|unit| &unit.syntax.items)
         .filter(|item| !item_has_cfg_test(item))
         .filter_map(|item| match item {
-            syn::Item::Macro(item_macro) if item_macro.mac.path.is_ident("carries_dispatch") => {
+            syn::Item::Macro(item_macro) if item_macro.mac.path.is_ident(macro_name) => {
                 Some(&item_macro.mac)
             }
             _ => None,
@@ -2924,11 +4677,16 @@ fn dispatch_forms(index: &SourceIndex) -> Vec<String> {
     assert_eq!(
         invocations.len(),
         1,
-        "the forms that carry the flag are listed once, in carries_dispatch!"
+        "the forms are listed once, in {macro_name}!"
     );
-    let types = invocations[0]
+    invocations[0]
         .parse_body_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
-        .expect("carries_dispatch! lists type paths");
+        .expect("the carrier macro lists type paths")
+        .into_iter()
+        .collect()
+}
+
+fn carried_forms(index: &SourceIndex, types: &[syn::Path]) -> Vec<String> {
     let mut forms = types
         .iter()
         .filter_map(|path| path.segments.last())
@@ -2936,14 +4694,20 @@ fn dispatch_forms(index: &SourceIndex) -> Vec<String> {
         .collect::<Vec<_>>();
     // Псевдоним, чьё определение называет форму, — тоже форма: вход, отвечающий
     // `Result<_, SyntaxExecutionFailure>`, несёт признак так же.
-    let aliases = index
+    let file_modules = index
         .units
         .iter()
-        .flat_map(|unit| &unit.syntax.items)
-        .filter(|item| !item_has_cfg_test(item))
-        .filter_map(|item| match item {
-            syn::Item::Type(alias) => Some((alias.ident.to_string(), normalize_tokens(&alias.ty))),
-            _ => None,
+        .map(|unit| unit.module.as_slice())
+        .collect::<std::collections::BTreeSet<_>>();
+    let aliases = index
+        .type_aliases
+        .iter()
+        .filter_map(|(path, definition)| {
+            let (name, module) = path.split_last()?;
+            // Как и прежний обход файлов, здесь учитываем их верхний уровень.
+            file_modules
+                .contains(module)
+                .then(|| (name.clone(), normalize_tokens(definition)))
         })
         .collect::<Vec<_>>();
     loop {
@@ -2971,6 +4735,15 @@ fn names_a_form(text: &str, forms: &[String]) -> bool {
 /// возвращают такую форму и могут дать работу: берут контекст команды или заводят свою
 /// отметку. Выводятся из типов, а не перечнем: вход, забывший штамп, не ускользнёт.
 fn dispatch_entries(index: &SourceIndex, forms: &[String]) -> Vec<String> {
+    scenario_entries(index, |function| {
+        names_a_form(&normalize_tokens(&function.item.sig.output), forms)
+    })
+}
+
+fn scenario_entries(
+    index: &SourceIndex,
+    carries_form: impl Fn(&IndexedFunction) -> bool,
+) -> Vec<String> {
     let scenarios = path_of("crate::use_cases");
     let mcp = path_of("crate::mcp");
     let mut entries = index
@@ -2986,7 +4759,7 @@ fn dispatch_entries(index: &SourceIndex, forms: &[String]) -> Vec<String> {
             }
             syn::Visibility::Inherited => false,
         })
-        .filter(|(_, function)| names_a_form(&normalize_tokens(&function.item.sig.output), forms))
+        .filter(|(_, function)| carries_form(function))
         .filter(|(_, function)| {
             let inputs = normalize_tokens(&function.item.sig.inputs);
             inputs.contains("ExecutionContext")
@@ -3017,7 +4790,7 @@ fn provider_dispatched_takes_its_value_only_from_the_work_mark() {
     let platform = path_of("crate::platform");
     let result = path_of("crate::use_cases::result");
     let context = path_of("crate::use_cases::context");
-    let owners_of_command_work = [context.clone(), path_of("crate::mcp::edt_syntax")];
+    let owners_of_command_work = [context.clone()];
 
     let mut violations = Vec::new();
     let mut stamping = Vec::new();
@@ -3696,4 +5469,1661 @@ fn the_cancellation_guard_sees_every_bypass() {
             || line.contains("AppError::cancellation")),
         "the guard flags a legitimate place: {found:?}"
     );
+}
+
+/// Хвосты путей, по которым страж узнаёт остановку отменой: запись `cancelled` и ошибку.
+const CANCELLED_RECORD: &[&str] = &["ExecutionInterruptionKind", "Cancelled"];
+const EXECUTION_ERROR_NEW: &[&str] = &["ExecutionError", "new"];
+const CANCELLED_ERROR_CODE: &str = "CANCELLED_ERROR_CODE";
+
+fn path_ends_with(path: &[String], tail: &[&str]) -> bool {
+    path.len() >= tail.len()
+        && path[path.len() - tail.len()..]
+            .iter()
+            .zip(tail)
+            .all(|(segment, expected)| segment == expected)
+}
+
+/// Код ошибки — `"cancelled"` или константа владельца, как бы его ни превращали в строку:
+/// `.to_owned()`, `.into()`, `String::from(..)`, ссылка, скобки.
+fn is_cancelled_code(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) => literal.value() == "cancelled",
+        syn::Expr::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == CANCELLED_ERROR_CODE),
+        syn::Expr::MethodCall(call) => is_cancelled_code(&call.receiver),
+        syn::Expr::Call(call) => call.args.first().is_some_and(is_cancelled_code),
+        syn::Expr::Reference(reference) => is_cancelled_code(&reference.expr),
+        syn::Expr::Paren(paren) => is_cancelled_code(&paren.expr),
+        syn::Expr::Group(group) => is_cancelled_code(&group.expr),
+        _ => false,
+    }
+}
+
+/// Места производственного кода вне `use_cases::interruption`, где остановку отменой
+/// записывают в итог исполнения в обход владельца: строят запись
+/// `ExecutionInterruptionKind::Cancelled` или ошибку с кодом `cancelled`. Образец — чтение
+/// записи в `match` или `matches!` — не построение и не считается.
+fn cancellation_stop_bypasses(index: &SourceIndex) -> Vec<String> {
+    struct Scan<'a, 'b> {
+        index: &'a SourceIndex,
+        body: &'a Body<'b>,
+        local_uses: std::collections::HashMap<String, Vec<String>>,
+        found: Vec<String>,
+    }
+
+    impl Scan<'_, '_> {
+        fn note(&mut self, what: impl std::fmt::Display) {
+            self.found.push(format!(
+                "{} ({}): {what}",
+                self.body.unit.file.display(),
+                self.body.context
+            ));
+        }
+
+        /// Полные пути выражения: через `use`, `Self` и звёздочки модуля; неразрешённый —
+        /// как написан.
+        fn paths(&self, path: &syn::Path) -> Vec<Vec<String>> {
+            let written = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>();
+            let mut paths = vec![self
+                .index
+                .resolve(&self.body.module, &self.local_uses, path)
+                .unwrap_or_else(|| written.clone())];
+            if let [name] = written.as_slice() {
+                paths.extend(
+                    self.body
+                        .globs
+                        .iter()
+                        .map(|glob| [glob.as_slice(), std::slice::from_ref(name)].concat()),
+                );
+            }
+            paths
+        }
+
+        fn names(&self, path: &syn::Path, tail: &[&str]) -> bool {
+            self.paths(path)
+                .iter()
+                .any(|full| path_ends_with(full, tail))
+        }
+
+        /// Тело макроса, которое не разбирается как выражения, проверяется по словам.
+        fn scan_tokens(&mut self, tokens: &impl std::fmt::Display) {
+            let text = tokens.to_string().replace(' ', "");
+            if text.contains("ExecutionInterruptionKind::Cancelled") {
+                self.note("builds ExecutionInterruptionKind::Cancelled in a macro");
+            }
+            if text.contains(CANCELLED_ERROR_CODE) {
+                self.note("names CANCELLED_ERROR_CODE in a macro");
+            }
+        }
+    }
+
+    impl<'ast> syn::visit::Visit<'ast> for Scan<'_, '_> {
+        /// Образец читает запись, а не строит её.
+        fn visit_pat(&mut self, _node: &'ast syn::Pat) {}
+
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if self.names(&node.path, CANCELLED_RECORD) {
+                self.note("builds ExecutionInterruptionKind::Cancelled");
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(function) = node.func.as_ref() {
+                if self.names(&function.path, EXECUTION_ERROR_NEW)
+                    && node.args.first().is_some_and(is_cancelled_code)
+                {
+                    self.note("builds an ExecutionError with the cancelled code");
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+
+        fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+            let builds_the_error = self.names(&node.path, &EXECUTION_ERROR_NEW[..1])
+                && node.fields.iter().any(|field| {
+                    matches!(&field.member, syn::Member::Named(name) if name == "code")
+                        && is_cancelled_code(&field.expr)
+                });
+            if builds_the_error {
+                self.note("builds an ExecutionError with the cancelled code");
+            }
+            syn::visit::visit_expr_struct(self, node);
+        }
+
+        /// `matches!` — образец; тело прочих макросов — выражения через запятую, а что так
+        /// не разбирается, проверяется по словам.
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if node
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "matches")
+            {
+                return;
+            }
+            let parsed = node.parse_body_with(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            );
+            match parsed {
+                Ok(exprs) => {
+                    for expr in &exprs {
+                        syn::visit::Visit::visit_expr(self, expr);
+                    }
+                }
+                Err(_) => self.scan_tokens(&node.tokens),
+            }
+        }
+    }
+
+    let owner = path_of("crate::use_cases::interruption");
+    let mut found = Vec::new();
+    for body in production_bodies(index) {
+        if body.module == owner {
+            continue;
+        }
+        let mut scan = Scan {
+            index,
+            body: &body,
+            local_uses: body.local_uses(index),
+            found: Vec::new(),
+        };
+        syn::visit::Visit::visit_block(&mut scan, body.block);
+        found.extend(scan.found);
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Остановку отменой в итоге исполнения ставит один владелец —
+/// `use_cases::interruption::record_cancellation` (#319). Корень прежней ошибки: формы
+/// собирали статус `cancelled` и запись о прерывании каждая сама, и одни забывали ошибку
+/// `cancelled`, а другие писали свой код. Страж ловит возвращение под любым именем: вне
+/// владельца производственный код не строит запись `ExecutionInterruptionKind::Cancelled` и
+/// ошибку с кодом `cancelled` — ни литералом, ни константой, ни в макросе. Отложенную отмену
+/// пишет тот же модуль, истёкший срок — `timed_out_record`.
+///
+/// Чего страж не видит: код, пришедший в `ExecutionError::new` через переменную или
+/// функцию, — как `UseCaseErrorKind::execution_step_code`, — поэтому такой разбор сначала отдаёт
+/// отмену владельцу.
+#[test]
+fn a_cancellation_stop_is_recorded_only_by_its_owner() {
+    let bypasses = cancellation_stop_bypasses(&SourceIndex::of_src());
+    assert!(
+        bypasses.is_empty(),
+        "a cancellation stop is recorded around its owner; call \
+         `crate::use_cases::interruption::record_cancellation` (or `cancelled_outcome`, \
+         `SafePointCancel::record_into`):\n{}",
+        bypasses.join("\n")
+    );
+}
+
+/// Страж видит построение в каждом виде и не видит чтения, чужого кода, владельца и тестов.
+#[test]
+fn the_cancellation_stop_guard_sees_every_bypass() {
+    let index = SourceIndex::from_sources(&[
+        (
+            "crate::use_cases::sample",
+            "use crate::domain::execution::{\n\
+                 ExecutionError, ExecutionInterruptionDetails, ExecutionInterruptionKind,\n\
+             };\n\
+             use crate::use_cases::interruption::CANCELLED_ERROR_CODE;\n\
+             fn by_record() -> ExecutionInterruptionDetails {\n\
+                 ExecutionInterruptionDetails::new(ExecutionInterruptionKind::Cancelled, false)\n\
+             }\n\
+             fn by_qualified() -> ExecutionInterruptionKind {\n\
+                 crate::domain::execution::ExecutionInterruptionKind::Cancelled\n\
+             }\n\
+             fn by_literal(message: String) -> ExecutionError {\n\
+                 ExecutionError::new(\"cancelled\", message)\n\
+             }\n\
+             fn by_constant(message: String) -> ExecutionError {\n\
+                 ExecutionError::new(CANCELLED_ERROR_CODE, message)\n\
+             }\n\
+             fn by_owned(message: String) -> ExecutionError {\n\
+                 ExecutionError::new(\"cancelled\".to_owned(), message)\n\
+             }\n\
+             fn by_struct(message: String) -> ExecutionError {\n\
+                 ExecutionError { code: \"cancelled\".into(), message, details: Vec::new(), \
+                     artifact: None, retryable: false }\n\
+             }\n\
+             fn in_macro() -> Vec<ExecutionInterruptionDetails> {\n\
+                 vec![ExecutionInterruptionDetails::new(ExecutionInterruptionKind::Cancelled, false)]\n\
+             }\n\
+             fn in_macro_error(message: String) -> Vec<ExecutionError> {\n\
+                 vec![ExecutionError::new(CANCELLED_ERROR_CODE, message)]\n\
+             }\n\
+             fn by_reading(kind: ExecutionInterruptionKind) -> &'static str {\n\
+                 match kind { ExecutionInterruptionKind::Cancelled => \"cancelled\", _ => \"other\" }\n\
+             }\n\
+             fn by_matching(kind: ExecutionInterruptionKind) -> bool {\n\
+                 matches!(kind, ExecutionInterruptionKind::Cancelled)\n\
+             }\n\
+             fn by_other_code(message: String) -> ExecutionError {\n\
+                 ExecutionError::new(\"timed_out\", message)\n\
+             }\n\
+             fn by_timeout() -> ExecutionInterruptionKind {\n\
+                 ExecutionInterruptionKind::TimedOut\n\
+             }\n\
+             fn by_code_name() -> &'static str {\n\
+                 CANCELLED_ERROR_CODE\n\
+             }\n\
+             #[cfg(test)]\n\
+             mod tests {\n\
+                 fn in_a_test(message: String) -> ExecutionError {\n\
+                     ExecutionError::new(\"cancelled\", message)\n\
+                 }\n\
+             }",
+        ),
+        (
+            "crate::use_cases::globbed",
+            "use crate::domain::execution::ExecutionInterruptionKind::*;\n\
+             fn by_glob() -> crate::domain::execution::ExecutionInterruptionKind {\n\
+                 Cancelled\n\
+             }",
+        ),
+        (
+            "crate::use_cases::interruption",
+            "use crate::domain::execution::{ExecutionError, ExecutionInterruptionKind};\n\
+             pub(crate) const CANCELLED_ERROR_CODE: &str = \"cancelled\";\n\
+             fn the_owner(message: String) -> (ExecutionError, ExecutionInterruptionKind) {\n\
+                 (ExecutionError::new(CANCELLED_ERROR_CODE, message), \
+                  ExecutionInterruptionKind::Cancelled)\n\
+             }",
+        ),
+    ]);
+
+    let found = cancellation_stop_bypasses(&index);
+
+    for (context, what) in [
+        ("by_record", "builds ExecutionInterruptionKind::Cancelled"),
+        (
+            "by_qualified",
+            "builds ExecutionInterruptionKind::Cancelled",
+        ),
+        ("by_literal", "the cancelled code"),
+        ("by_constant", "the cancelled code"),
+        ("by_owned", "the cancelled code"),
+        ("by_struct", "the cancelled code"),
+        ("in_macro", "builds ExecutionInterruptionKind::Cancelled"),
+        ("in_macro_error", "the cancelled code"),
+        ("by_glob", "builds ExecutionInterruptionKind::Cancelled"),
+    ] {
+        assert!(
+            found
+                .iter()
+                .any(|line| line.contains(&format!("({context})")) && line.contains(what)),
+            "the guard misses {context}: {found:?}"
+        );
+    }
+    for legitimate in [
+        "by_reading",
+        "by_matching",
+        "by_other_code",
+        "by_timeout",
+        "by_code_name",
+        "in_a_test",
+        "the_owner",
+    ] {
+        assert!(
+            !found
+                .iter()
+                .any(|line| line.contains(&format!("({legitimate})"))),
+            "the guard flags a legitimate place {legitimate}: {found:?}"
+        );
+    }
+}
+
+/// Функции production-кода, где путь разрешён вручную: проверка `is_absolute()` или
+/// `is_relative()` и следом `.join(` в той же функции. Пары — файл и имя функции (у метода
+/// — его имя); на вход — файлы и их production-токены.
+fn hand_resolved_paths<'a>(
+    sources: impl IntoIterator<Item = (String, &'a str)>,
+) -> Vec<(String, String)> {
+    static HAND_RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\.is_(?:absolute|relative)\(\)[^\n]*?\.join\(").expect("regex")
+    });
+    static ITEM_NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"fn([A-Za-z_]\w*)[<(]").expect("regex"));
+    sources
+        .into_iter()
+        .flat_map(|(file, tokens)| {
+            tokens
+                .lines()
+                .filter(|item| HAND_RESOLUTION.is_match(item))
+                .map(move |item| {
+                    let name = ITEM_NAME
+                        .captures(item)
+                        .map(|captures| captures[1].to_owned())
+                        .unwrap_or_default();
+                    (file.clone(), name)
+                })
+        })
+        .collect()
+}
+
+/// Путь из настроек разрешается одним правилом — `support::path::resolve_from` (#4).
+///
+/// Корень проблемы: «абсолютный оставить, относительный присоединить к базе» было написано
+/// заново в каждом модуле, который брал путь, и голое `join` оставляло в argv `ibcmd` путь
+/// вида `E:\proj\./src/cf`. Признак повтора — сама форма, а не имена: проверка
+/// `is_absolute()` или `is_relative()` и следом `.join(` в той же функции production-кода.
+/// Найденное место переводится на `resolve_from` или попадает в список ниже с причиной;
+/// запись списка, чья функция формы больше не содержит, — ошибка: список не копит
+/// разрешений впрок.
+#[test]
+fn config_paths_are_resolved_only_by_their_owner() {
+    /// Файл и функция (у метода — его имя), где форма оставлена намеренно, и почему.
+    const ALLOWED: &[(&str, &str, &str)] = &[];
+    let owner = repo_path("src/support/path.rs");
+    let sources = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| *file != owner)
+        .map(|file| {
+            let relative = file
+                .strip_prefix(repo_path(""))
+                .expect("source under the repository")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (relative, production_tokens(&file))
+        })
+        .collect::<Vec<_>>();
+    let found = hand_resolved_paths(
+        sources
+            .iter()
+            .map(|(file, tokens)| (file.clone(), tokens.as_str())),
+    );
+
+    let offenders = found
+        .iter()
+        .filter(|(file, name)| {
+            !ALLOWED
+                .iter()
+                .any(|(path, item_name, _)| path == file && item_name == name)
+        })
+        .map(|(file, name)| format!("{file}: {name}"))
+        .collect::<Vec<_>>();
+    assert!(
+        offenders.is_empty(),
+        "these items keep an absolute path and join a relative one by hand instead of calling \
+         support::path::resolve_from (or SourceSetConfig::root_in):\n{}",
+        offenders.join("\n")
+    );
+    let stale = ALLOWED
+        .iter()
+        .filter(|(path, item_name, _)| {
+            !found
+                .iter()
+                .any(|(file, name)| file == path && name == item_name)
+        })
+        .map(|(path, item_name, _)| format!("{path}: {item_name}"))
+        .collect::<Vec<_>>();
+    assert!(
+        stale.is_empty(),
+        "these allowlist entries name no hand resolution any more; remove them:\n{}",
+        stale.join("\n")
+    );
+}
+
+/// Страж ручного разрешения видит форму в каждом виде и не видит законных мест.
+#[test]
+fn the_config_path_guard_sees_every_hand_resolution() {
+    let sample = production_tokens_of(
+        "fn by_absolute(base: &Path, path: &Path) -> PathBuf {\n\
+             if path.is_absolute() { path.to_path_buf() } else { base.join(path) }\n\
+         }\n\
+         fn by_relative(base: &Path, path: &Path) -> PathBuf {\n\
+             if path.is_relative() { base.join(path) } else { path.to_path_buf() }\n\
+         }\n\
+         struct Paths;\n\
+         impl Paths {\n\
+             fn by_method(base: &Path, path: &Path) -> PathBuf {\n\
+                 let joined = base.join(path);\n\
+                 if path.is_absolute() { path.into() } else { base.join(path) }\n\
+             }\n\
+         }\n\
+         fn by_owner(base: &Path, path: &Path) -> PathBuf {\n\
+             crate::support::path::resolve_from(base, path)\n\
+         }\n\
+         fn only_checks(path: &Path) -> bool { path.is_absolute() }\n\
+         fn only_joins(base: &Path) -> PathBuf { base.join(\"x\") }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             fn in_tests(base: &Path, path: &Path) -> PathBuf {\n\
+                 if path.is_absolute() { path.into() } else { base.join(path) }\n\
+             }\n\
+         }",
+    );
+    let found = hand_resolved_paths([("src/sample.rs".to_owned(), sample.as_str())])
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
+    assert_eq!(found, ["by_absolute", "by_relative", "by_method"]);
+}
+
+/// Раскладка выгрузки платформе не называется: она одна, и это платформенное умолчание.
+///
+/// `INV.PLATFORM.THE-RUNNER-NEVER-NAMES-A-DUMP-FORMAT`. Появившийся аргумент раскладки
+/// означает либо вторую поддержанную раскладку, либо зависимость от того, что умолчание не
+/// изменится, — оба случая решает владелец, а не правка аргументов.
+#[test]
+fn the_runner_never_names_a_dump_format() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let named: Vec<String> = collect_rust_files(&root)
+        .into_iter()
+        .flat_map(|file| {
+            dump_format_arguments(&parse_rust_file(&file))
+                .into_iter()
+                .map(move |literal| format!("{}: {literal}", file.display()))
+        })
+        .collect();
+
+    assert!(
+        named.is_empty(),
+        "the dump layout is not named to the platform; one layout is supported and it is the platform default:\n{}",
+        named.join("\n")
+    );
+}
+
+/// Страж видит ключ раскладки в любом написании и в строке команды агента, а прозу,
+/// тесты и `--output-format` не трогает.
+#[test]
+fn the_dump_format_guard_sees_every_spelling() {
+    let caught = |source: &str| {
+        !dump_format_arguments(&syn::parse_file(source).expect("sample parses")).is_empty()
+    };
+    for bypass in [
+        r#"fn f(a: &mut Vec<String>) { a.push("-Format".to_owned()); }"#,
+        r#"fn f(a: &mut Vec<String>) { a.push("-format".to_owned()); }"#,
+        r#"fn f(a: &mut Vec<String>) { a.push("--format".to_owned()); }"#,
+        r#"fn f(d: &str) -> String { format!("config dump-config-to-files --dir={d} --format=plain") }"#,
+        r#"fn f(a: &mut Vec<String>) { a.push("-FORMAT".into()); }"#,
+        r##"fn f(d: &str) -> String { format!(r#"config "--format=plain" --dir={d}"#) }"##,
+        r##"fn f() -> String { format!("{}", vec![r#"-Format"#]) }"##,
+    ] {
+        assert!(caught(bypass), "the guard must catch: {bypass}");
+    }
+    for allowed in [
+        r#"/// We never pass `--format` or `-Format`.
+fn f(a: &mut Vec<String>) { a.push("/DumpConfigToFiles".to_owned()); }"#,
+        r#"fn f() -> &'static str { "agent --output-format=json" }"#,
+        r#"fn f() -> &'static str { "Source-format and Designer-format differ" }"#,
+        r#"fn f() -> &'static str { "check supports only format=DESIGNER" }"#,
+        r#"#[cfg(test)] mod tests { fn f(a: &mut Vec<String>) { a.push("-Format".to_owned()); } }"#,
+    ] {
+        assert!(!caught(allowed), "the guard must allow: {allowed}");
+    }
+}
+
+/// Строковые литералы рабочего кода, которые называют ключ раскладки (`-Format`,
+/// `--format` в любом регистре) отдельным словом. Doc-комментарии и тесты не в счёт;
+/// строки внутри макросов (`format!`) — в счёт: так собираются команды агента.
+fn dump_format_arguments(file: &syn::File) -> Vec<String> {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(^|[\s\x22'=])--?format\b").expect("dump format key regex")
+    });
+
+    production_string_literals(file)
+        .into_iter()
+        .filter(|literal| {
+            let cleaned = literal.to_lowercase().replace("--output-format", "");
+            KEY.is_match(&cleaned)
+        })
+        .collect()
+}
+
+/// Строковые литералы рабочего кода: в выражениях, в аргументах макросов (`format!`) и
+/// атрибутов (`#[error(…)]`, справка `clap`). Doc-комментарии и тесты не в счёт.
+fn production_string_literals(file: &syn::File) -> Vec<String> {
+    use quote::ToTokens;
+
+    struct Literals(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Literals {
+        fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+            if !attribute.path().is_ident("doc") {
+                let buffer = syn::buffer::TokenBuffer::new2(attribute.meta.to_token_stream());
+                collect_cursor_strings(buffer.begin(), &mut self.0);
+            }
+        }
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if !item_has_cfg_test(item) {
+                syn::visit::visit_item(self, item);
+            }
+        }
+        fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+            if !has_cfg_test(&function.attrs) {
+                syn::visit::visit_impl_item_fn(self, function);
+            }
+        }
+        fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+            self.0.push(literal.value());
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // Аргументы макроса для syn — сырые токены: строковые литералы, сырые тоже,
+            // достаются из них разбором, а не по тексту.
+            let buffer = syn::buffer::TokenBuffer::new2(mac.tokens.clone());
+            collect_cursor_strings(buffer.begin(), &mut self.0);
+        }
+    }
+
+    fn collect_cursor_strings(mut cursor: syn::buffer::Cursor<'_>, out: &mut Vec<String>) {
+        while !cursor.eof() {
+            if let Some((literal, next)) = cursor.literal() {
+                if let Ok(text) = syn::parse_str::<syn::LitStr>(&literal.to_string()) {
+                    out.push(text.value());
+                }
+                cursor = next;
+            } else if let Some((inside, _, _, next)) = cursor.any_group() {
+                collect_cursor_strings(inside, out);
+                cursor = next;
+            } else if let Some((_, next)) = cursor.token_tree() {
+                cursor = next;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut literals = Literals(Vec::new());
+    syn::visit::visit_file(&mut literals, file);
+    literals.0
+}
+
+/// Совет без набора: `pull --force` или `push --full` сразу за именем команды. Выполненный
+/// буквально, он бьёт в набор по умолчанию или во все наборы, а не в тот, о котором отказ.
+fn bare_set_advice(file: &syn::File) -> Vec<String> {
+    static BARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bpull\s+--force\b|\bpush\s+--full\b").expect("bare advice regex")
+    });
+    production_string_literals(file)
+        .into_iter()
+        .filter(|literal| BARE.is_match(literal))
+        .collect()
+}
+
+/// Тексты отказов и справки в `src/` не советуют голый `pull --force` или `push --full`.
+///
+/// `INV.USE-CASES.A-REFUSAL-ADVICE-REPEATS-THE-TARGET`. Корень: совет собирали из имени
+/// команды, и набор пропадал. Владелец набора в совете — тот, кто его разрешил (отказ
+/// сторожа берёт его из разрешённой цели, отказ чужой памяти — из контекста набора).
+#[test]
+fn no_production_text_advises_a_bare_pull_force_or_push_full() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let found: Vec<String> = collect_rust_files(&root)
+        .into_iter()
+        .flat_map(|file| {
+            bare_set_advice(&parse_rust_file(&file))
+                .into_iter()
+                .map(move |literal| format!("{}: {literal}", file.display()))
+        })
+        .collect();
+
+    assert!(
+        found.is_empty(),
+        "advice must name the source set (`pull <SET> --force`, `push <SET> --full`):\n{}",
+        found.join("\n")
+    );
+}
+
+/// Страж видит голый совет в выражении, в `format!`, в `#[error]` и в справке `clap`, а
+/// совет с набором, doc-комментарии и тесты не трогает.
+#[test]
+fn the_bare_advice_guard_sees_every_place_a_message_is_written() {
+    let caught = |source: &str| {
+        !bare_set_advice(&syn::parse_file(source).expect("sample parses")).is_empty()
+    };
+    for bypass in [
+        r#"fn f() -> &'static str { "run `pull --force` to record it" }"#,
+        r#"fn f(s: &str) -> String { format!("{s}: run `push --full`") }"#,
+        r#"fn f() -> String { format!("{}", "v8-runner pull --force") }"#,
+        r#"#[derive(Error)] enum E { #[error("memory of '{set}' is foreign; run `pull --force`")] Foreign { set: String } }"#,
+        r#"#[derive(Args)] #[command(after_help = "or run `push --full`")] struct A;"#,
+        r##"fn f() -> String { format!(r#"run "pull --force""#) }"##,
+    ] {
+        assert!(caught(bypass), "the guard must catch: {bypass}");
+    }
+    for allowed in [
+        r#"/// A bare `pull --force` loses the set.
+fn f(set: &str) -> String { format!("run `pull {set} --force`") }"#,
+        r#"fn f() -> &'static str { "`pull [SET] --force` replaces the set" }"#,
+        r#"fn f() -> &'static str { "run `push main --full`" }"#,
+        r#"#[cfg(test)] mod tests { fn f() -> &'static str { "`pull --force`" } }"#,
+    ] {
+        assert!(!caught(allowed), "the guard must allow: {allowed}");
+    }
+}
+
+/// Корзины наборов по назначению — то, из чего собирают свой порядок обхода: арм `match`
+/// по `SourceSetPurpose`, кладущий набор в отдельный список. Так был написан второй порядок
+/// в `init_project`, рядом с `SourceSetInventory::ordered_source_sets`.
+static PURPOSE_BUCKET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"SourceSetPurpose::[A-Za-z]+=>[A-Za-z_][A-Za-z0-9_]*\.push\(")
+        .expect("purpose bucket pattern")
+});
+
+fn sorts_source_sets_into_purpose_buckets(production: &str) -> bool {
+    PURPOSE_BUCKET.is_match(production)
+}
+
+/// Порядок наборов по назначению — основная конфигурация, расширения, внешние файлы —
+/// решает `source_inventory::ordered_by_purpose`, и обходы без набора идут им: `pull --all`
+/// и `download` — через `SourceSetInventory::configuration_packages`, `make` — через
+/// `SourceSetInventory::ordered_source_sets`. Корень прежней проблемы — второй
+/// порядок, собранный корзинами в другом сценарии; страж ловит такие корзины под любым
+/// именем функции.
+#[test]
+fn the_order_of_source_sets_is_decided_in_one_place() {
+    let owner = repo_path("src/use_cases/source_inventory.rs");
+    let owner_tokens = production_tokens(&owner);
+    assert!(
+        owner_tokens.contains("fnconfiguration_packages(")
+            && owner_tokens.contains("ordered_by_purpose(&self.config.source_sets)"),
+        "the walk of configuration packages must go through ordered_by_purpose"
+    );
+    // Обходы без набора идут порядком инвентаря: `pull --all` и `download` — по пакетам
+    // конфигурации, `make` — по всем наборам тем же порядком.
+    for walk in [
+        "src/use_cases/dump_config/all.rs",
+        "src/use_cases/infobase_export/all.rs",
+    ] {
+        let tokens = production_tokens(&repo_path(walk));
+        assert!(
+            tokens.contains(".configuration_packages()")
+                && !tokens.contains("ordered_source_sets("),
+            "{walk} must walk the packages through SourceSetInventory::configuration_packages"
+        );
+    }
+    let make = production_tokens(&repo_path("src/use_cases/artifacts/all.rs"));
+    assert!(
+        make.contains(".ordered_source_sets()") && !make.contains("source_sets_with_purpose("),
+        "make without a set must walk the sets through SourceSetInventory::ordered_source_sets"
+    );
+
+    let offenders = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| *file != owner)
+        .filter(|file| sorts_source_sets_into_purpose_buckets(&production_tokens(file)))
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        offenders.is_empty(),
+        "these modules order source-sets by purpose on their own instead of calling \
+         source_inventory::ordered_by_purpose:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Наборы с составом базы сопоставляет одно место —
+/// `SourceSetInventory::installed_packages`, со сторожем #218 (`source_extension_name`), и
+/// состав базы читает один читатель — `installed_extensions::read_installed_extensions`.
+/// Корень прежней проблемы — второй сопоставитель в `download` без набора, который потерял
+/// сторож и разошёлся с `pull --all`; страж ловит сверку имён из исходников и чтение состава
+/// в обходе под любым именем функции.
+#[test]
+fn installed_extensions_are_matched_in_one_place() {
+    let owner = repo_path("src/use_cases/source_inventory.rs");
+    let reader = repo_path("src/use_cases/installed_extensions.rs");
+    let definition = repo_path("src/use_cases/extension_identity.rs");
+    for walk in [
+        "src/use_cases/dump_config/all.rs",
+        "src/use_cases/infobase_export/all.rs",
+        "src/use_cases/apply.rs",
+        "src/use_cases/reset.rs",
+    ] {
+        let tokens = production_tokens(&repo_path(walk));
+        assert!(
+            tokens.contains(".installed_packages(")
+                && tokens.contains("installed_extensions::read_installed_extensions("),
+            "{walk} must match through installed_packages and read through the shared reader"
+        );
+    }
+    let offenders = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| *file != owner && *file != definition)
+        .filter(|file| production_tokens(file).contains("source_extension_name("))
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        offenders.is_empty(),
+        "these modules match source-sets with the installed extensions on their own:\n{}",
+        offenders.join("\n")
+    );
+    let readers = collect_rust_files(&repo_path("src/use_cases"))
+        .into_iter()
+        .filter(|file| *file != reader)
+        .filter(|file| production_tokens(file).contains("dump_db_cfg_list_all_extensions("))
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        readers.is_empty(),
+        "these modules read the installed extensions on their own:\n{}",
+        readers.join("\n")
+    );
+}
+
+/// Откат непринятого делает один владелец — `reset::act`: точка безопасности, критическая
+/// фаза и учёт отложенной отмены (#235). Корень, от которого он стережёт, — тот же, что у
+/// применения (#210): копия записи в базу у каждого исполнителя расходится в защите от
+/// отмены. Страж ловит вызов `/RollbackCfg` и `config reset` вне владельца под любым
+/// именем функции в любом слое; сами команды строят `designer.rs` и `ibcmd.rs`.
+#[test]
+fn the_rollback_act_has_one_owner() {
+    let allowed = [
+        repo_path("src/use_cases/reset/act.rs"),
+        repo_path("src/platform/designer.rs"),
+        repo_path("src/platform/ibcmd.rs"),
+    ];
+    let offenders = collect_rust_files(&repo_path("src"))
+        .into_iter()
+        .filter(|file| !allowed.contains(file))
+        .filter(|file| {
+            let tokens = production_tokens(file);
+            tokens.contains(".rollback_cfg(") || tokens.contains(".config_reset(")
+        })
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        offenders.is_empty(),
+        "these modules roll the configuration back on their own instead of through reset::act:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Страж видит корзины, как бы ни назывались функция и списки.
+#[test]
+fn the_purpose_bucket_finder_sees_a_second_order_under_another_name() {
+    let second_order = production_tokens_of(
+        "fn walk(config: &AppConfig) -> Vec<&SourceSetConfig> {\n    let (mut first, mut rest) = (Vec::new(), Vec::new());\n    for set in &config.source_sets {\n        match set.purpose {\n            SourceSetPurpose::Configuration => first.push(set),\n            _ => rest.push(set),\n        }\n    }\n    first.extend(rest);\n    first\n}\n",
+    );
+    assert!(sorts_source_sets_into_purpose_buckets(&second_order));
+    let a_plain_match = production_tokens_of(
+        "fn kind(purpose: SourceSetPurpose) -> u8 {\n    match purpose {\n        SourceSetPurpose::Configuration => 0,\n        _ => 1,\n    }\n}\n",
+    );
+    assert!(!sorts_source_sets_into_purpose_buckets(&a_plain_match));
+}
+
+/// Применение к конфигурации базы данных делает один владелец — `apply::act`: точка
+/// безопасности, критическая фаза и учёт отложенной отмены у `push`, расширения-инструмента
+/// и `apply` одни (#210). Прежняя проблема — по копии применения в каждом исполнителе
+/// `push` и в расширении-инструменте; страж ловит новую копию под любым именем функции.
+/// Исключения названы в `act.rs`: `upload` применяет в своей грамматике шагов, а
+/// `infobase create` собирает ничью ещё базу.
+#[test]
+fn the_apply_act_has_one_owner() {
+    let allowed = [
+        repo_path("src/use_cases/apply/act.rs"),
+        repo_path("src/use_cases/load_artifact.rs"),
+        repo_path("src/use_cases/init_project.rs"),
+    ];
+    let offenders = collect_rust_files(&repo_path("src/use_cases"))
+        .into_iter()
+        .filter(|file| !allowed.contains(file))
+        .filter(|file| {
+            let tokens = production_tokens(file);
+            tokens.contains(".update_db_cfg(")
+                || tokens.contains(".config_apply(")
+                || tokens.contains("configupdate-db-cfg")
+        })
+        .map(|file| file.display().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        offenders.is_empty(),
+        "these modules apply the configuration on their own instead of through apply::act:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Где в токенах [`production_tokens`] называется режим динамического обновления, который
+/// его не запрещает. Пробелы выброшены и внутри строк, поэтому `"--dynamic auto"` видно как
+/// `--dynamicauto`. Допустимы только запреты: `-Dynamic-`, `--dynamic-disable`,
+/// `--dynamic=disable`; всё прочее после `--dynamic` или `-Dynamic` — нарушение, в том числе
+/// значение, подставленное в `format!`.
+fn dynamic_update_allowances(tokens: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (key, forbidding) in [
+        ("--dynamic", &["=disable", "-disable"][..]),
+        ("-Dynamic", &["-"][..]),
+    ] {
+        for (at, _) in tokens.match_indices(key) {
+            let rest = &tokens[at + key.len()..];
+            if !forbidding.iter().any(|tail| rest.starts_with(tail)) {
+                found.push(format!(
+                    "{key}{}",
+                    rest.chars().take(12).collect::<String>()
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// Страж `INV.USE-CASES.A-DB-UPDATE-NEVER-GOES-DYNAMIC`. Команду обновления конфигурации базы
+/// данных строят три владельца — `platform/designer.rs` (`/UpdateDBCfg`), `platform/ibcmd.rs`
+/// (`config apply`) и `use_cases/apply/act.rs` (`config update-db-cfg` агента); каждый из них
+/// ставит запрет динамического обновления, и ни один производственный модуль не называет
+/// режим, который его разрешает. Корень: без ключа платформа динамическое обновление
+/// разрешает, поэтому новая командная строка обновления в обход владельцев тихо его вернёт.
+#[test]
+fn no_db_update_allows_dynamic_update() {
+    let owners = [
+        (
+            repo_path("src/platform/designer.rs"),
+            "\"/UpdateDBCfg\"",
+            "-Dynamic-",
+        ),
+        (
+            repo_path("src/platform/ibcmd.rs"),
+            "\"config\",\"apply\"",
+            "--dynamic=disable",
+        ),
+        (
+            repo_path("src/use_cases/apply/act.rs"),
+            "\"configupdate-db-cfg",
+            "--dynamic-disable",
+        ),
+    ];
+    let mut offenders = Vec::new();
+    for file in collect_rust_files(&repo_path("src")) {
+        let tokens = production_tokens(&file);
+        let allowances = dynamic_update_allowances(&tokens);
+        if !allowances.is_empty() {
+            offenders.push(format!(
+                "{}: allows dynamic update {allowances:?}",
+                file.display()
+            ));
+        }
+        for (owner, command, forbidding) in &owners {
+            if !tokens.contains(command) {
+                continue;
+            }
+            if &file != owner {
+                offenders.push(format!(
+                    "{}: builds {command} outside its owner {}",
+                    file.display(),
+                    owner.display()
+                ));
+            } else if !tokens.contains(forbidding) {
+                offenders.push(format!(
+                    "{}: {command} without {forbidding}",
+                    file.display()
+                ));
+            }
+        }
+    }
+    for (owner, command, _) in &owners {
+        assert!(
+            production_tokens(owner).contains(command),
+            "the owner {} no longer builds {command}: update the guard",
+            owner.display()
+        );
+    }
+    assert!(
+        offenders.is_empty(),
+        "database configuration update must forbid dynamic update:
+{}",
+        offenders.join(
+            "
+"
+        )
+    );
+}
+
+/// Страж динамического обновления видит разрешение под любой записью: подставленное
+/// значение, значение через пробел, ключ отдельным аргументом и `-Dynamic+`; запреты
+/// пропускает.
+#[test]
+fn the_dynamic_update_guard_sees_an_allowance_in_any_spelling() {
+    for sample in [
+        "fn f(m: &str) -> String { format!(\"--dynamic={}\", m) }
+",
+        "fn f() -> &'static str { \"--dynamic auto\" }
+",
+        "fn f(a: &mut Vec<String>) { a.push(\"--dynamic\".into()); a.push(\"auto\".into()); }
+",
+        "fn f() -> &'static str { \"-Dynamic+\" }
+",
+        "fn f() -> &'static str { \"--dynamic-enable\" }
+",
+    ] {
+        assert!(
+            !dynamic_update_allowances(&production_tokens_of(sample)).is_empty(),
+            "{sample}"
+        );
+    }
+    let forbidding = production_tokens_of(
+        "fn f(a: &mut Vec<String>) { a.push(\"-Dynamic-\".into()); a.push(\"--dynamic=disable\".into()); a.push(\" --dynamic-disable\".into()); }
+",
+    );
+    assert!(
+        dynamic_update_allowances(&forbidding).is_empty(),
+        "{forbidding}"
+    );
+}
+
+/// Корень #383: подключение запоминало адрес, но новый вход мог вернуть квитанцию без
+/// штампа. Подключением владеет agent_session::connect, переносом в квитанцию — только
+/// provider_selection::stamp_session. Страж выводит входы из carries_receipt!, а пути —
+/// из AST, включая ссылки на функции, импорты и типы с методами подключения. Имена
+/// сценариев и посредников не перечисляются: переименование не скрывает обход.
+/// Граф консервативен по значениям аргументов: например, init копирует только через
+/// Designer, но зовёт общий исполнитель снимка. Его штамп без сессии ничего не добавляет.
+#[test]
+fn every_agent_receipt_passes_through_the_session_stamp() {
+    let missing = unstamped_session_entries(&SourceIndex::of_src());
+    assert!(
+        missing.is_empty(),
+        "agent receipts bypass stamp_session:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn the_session_stamp_guard_sees_indirection_and_return_bypasses() {
+    let check = |body: &str| {
+        unstamped_session_entries(&SourceIndex::from_sources(&[
+            ("crate::use_cases::agent_session", "pub fn connect() {} pub fn with_session() { connect() }"),
+            ("crate::use_cases::provider_selection", "carries_receipt!(Receipt); pub fn stamp_session(x: R, c: &ExecutionContext) -> R { x }"),
+            ("crate::use_cases::result", "pub fn stamp_dispatch(x: R, w: W) -> R { x }"),
+            ("crate::use_cases::bridge", "pub use crate::use_cases::agent_session::connect as open; pub struct Link; impl Link { pub fn new() -> Self { Self } fn hidden(&self) { open() } } pub trait Dial { fn dial(&self) { open() } } pub struct DefaultLink; impl Dial for DefaultLink {} pub fn renamed() { open() }"),
+            ("crate::use_cases::alias", "pub use crate::use_cases::bridge::Link as Loader; pub use crate::use_cases::bridge::DefaultLink as DefaultLoader; pub use crate::use_cases::bridge::renamed as run;"),
+            ("crate::use_cases::sample", body),
+        ]))
+    };
+    for body in [
+        "crate::use_cases::agent_session::connect(); Ok(Receipt)",
+        "use crate::use_cases::agent_session::with_session as go; go(); Ok(Receipt)",
+        "use crate::use_cases::alias::run as go; let f = go; f(); Ok(Receipt)",
+        "use crate::use_cases::alias::Loader; let _ = Loader::new(); Ok(Receipt)",
+        "use crate::use_cases::alias::Loader; let _ = Loader {}; Ok(Receipt)",
+        "let _: Option<crate::use_cases::bridge::Link> = None; Ok(Receipt)",
+        "use crate::use_cases::bridge::{DefaultLink, Dial}; let link = DefaultLink; link.dial(); Ok(Receipt)",
+        "use crate::use_cases::alias::DefaultLoader; use crate::use_cases::bridge::Dial; let link = DefaultLoader; link.dial(); Ok(Receipt)",
+        "crate::use_cases::bridge::renamed(); let _ = crate::use_cases::provider_selection::stamp_session(Ok(Receipt), c); Ok(Receipt)",
+        "crate::use_cases::bridge::renamed(); if flag { return Ok(Receipt); } crate::use_cases::provider_selection::stamp_session(Ok(Receipt), c)",
+        "crate::use_cases::bridge::renamed(); fallible()?; crate::use_cases::provider_selection::stamp_session(Ok(Receipt), c)",
+        "crate::use_cases::bridge::renamed(); stamp_session(Ok(Receipt), c)",
+        "let _ = inner(c); Ok(Receipt)",
+    ] {
+        let source = format!("fn stamp_session(x: R, c: &ExecutionContext) -> R {{ x }} fn inner(c: &ExecutionContext) -> UseCaseResult<Receipt> {{ crate::use_cases::provider_selection::stamp_session({{ crate::use_cases::bridge::renamed(); Ok(Receipt) }}, c) }} pub fn renamed_entry(c: &ExecutionContext) -> UseCaseResult<Receipt> {{ {body} }}");
+        assert_eq!(check(&source), ["crate::use_cases::sample::renamed_entry"], "missed bypass: {body}");
+    }
+    for body in [
+        "crate::use_cases::provider_selection::stamp_session({ crate::use_cases::bridge::renamed(); Ok(Receipt) }, c)",
+        "use crate::use_cases::provider_selection::stamp_session as stamp; crate::use_cases::result::stamp_dispatch(stamp({ crate::use_cases::bridge::renamed(); Ok(Receipt) }, c), c.work())",
+        "Ok(Receipt)",
+    ] {
+        let source = format!("pub fn execute(c: &ExecutionContext) -> UseCaseResult<Receipt> {{ {body} }}");
+        assert!(check(&source).is_empty(), "flagged valid entry: {body}");
+    }
+
+    let scoped = SourceIndex::from_sources(&[
+        ("crate::domain::build", "pub struct BuildResult;"),
+        ("crate::use_cases::agent_session", "pub fn connect() {} pub fn with_session() { connect() }"),
+        ("crate::use_cases::provider_selection", "carries_receipt!(crate::domain::build::BuildResult);"),
+        ("crate::use_cases::bridge", "pub struct Link; pub struct Other; impl Other { pub fn attach() { crate::use_cases::agent_session::connect(); } }"),
+        ("crate::use_cases::adapters", "use crate::use_cases::agent_session; impl crate::use_cases::bridge::Link { pub fn attach() { agent_session::connect(); } }"),
+        ("crate::use_cases::alias", "pub use crate::domain::build::BuildResult as Receipt; pub type Loader = crate::use_cases::bridge::Other;"),
+        ("crate::use_cases::sample", "
+            use crate::domain::build::BuildResult;
+            use crate::use_cases::alias::{Loader, Receipt as Answer};
+            type Wrapped = UseCaseResult<Answer>;
+            pub fn impl_elsewhere(c: &ExecutionContext) -> UseCaseResult<BuildResult> { crate::use_cases::bridge::Link::attach(); Ok(BuildResult) }
+            pub fn renamed_receipt(c: &ExecutionContext) -> UseCaseResult<Answer> { crate::use_cases::agent_session::connect(); Ok(Answer) }
+            pub fn type_alias(c: &ExecutionContext) -> UseCaseResult<BuildResult> { Loader::attach(); Ok(BuildResult) }
+            pub fn wrapped_alias(c: &ExecutionContext) -> Wrapped { crate::use_cases::agent_session::connect(); Ok(Answer) }
+        "),
+        ("crate::use_cases::unrelated", "pub struct Answer; pub fn execute(c: &ExecutionContext) -> UseCaseResult<Answer> { crate::use_cases::agent_session::connect(); Ok(Answer) }"),
+    ]);
+    assert_eq!(
+        unstamped_session_entries(&scoped),
+        [
+            "crate::use_cases::sample::impl_elsewhere",
+            "crate::use_cases::sample::renamed_receipt",
+            "crate::use_cases::sample::type_alias",
+            "crate::use_cases::sample::wrapped_alias",
+        ]
+    );
+}
+
+/// Импортированное имя формы проверяем в модуле сигнатуры. Реэкспорт ведёт к полному
+/// пути из `carries_receipt!` и не добавляет новое имя в общий список форм.
+fn receipt_entries(index: &SourceIndex) -> Vec<String> {
+    let types = carrier_types(index, "carries_receipt");
+    let forms = carried_forms(index, &types);
+    let mut paths: std::collections::BTreeSet<Vec<String>> = types
+        .iter()
+        .map(|path| {
+            path.segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .collect()
+        })
+        .collect();
+    // У `type Reply = UseCaseResult<Renamed>` форма внутри аргумента, а `Renamed`
+    // разрешается там, где объявлен Reply. Замыкание множества также покрывает цепочки.
+    loop {
+        let aliases = index
+            .type_aliases
+            .iter()
+            .filter(|(path, _)| !paths.contains(*path))
+            .filter_map(|(path, definition)| {
+                let (_, module) = path.split_last()?;
+                let mut references = SessionReferences::for_module(index, module, &paths);
+                syn::visit::Visit::visit_type(&mut references, definition);
+                (!references.found.is_empty()).then(|| path.clone())
+            })
+            .collect::<Vec<_>>();
+        if aliases.is_empty() {
+            break;
+        }
+        paths.extend(aliases);
+    }
+    scenario_entries(index, |function| {
+        let output = &function.item.sig.output;
+        if names_a_form(&normalize_tokens(output), &forms) {
+            return true;
+        }
+        let mut references = SessionReferences::for_module(index, &function.module, &paths);
+        syn::visit::Visit::visit_return_type(&mut references, output);
+        !references.found.is_empty()
+    })
+}
+
+/// Отбирает входы с квитанцией, которые могут открыть сессию, затем проверяет их выход.
+fn unstamped_session_entries(index: &SourceIndex) -> Vec<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let bodies = production_bodies(index);
+    // Все методы типа — один консервативный узел: создание загрузчика учитывает и
+    // подключение в его trait-методе, без попытки угадать тип приёмника `.load()`.
+    let mut nodes = BTreeSet::new();
+    let mut edges: BTreeMap<Vec<String>, BTreeSet<Vec<String>>> = BTreeMap::new();
+    // Пустой impl наследует тела trait по умолчанию: у него нет собственного Body,
+    // но создание его типа всё равно может привести к подключению. Связываем тип с
+    // trait, а trait — с прежними узлами его методов, не сопоставляя имена `.method()`.
+    let mut items = index
+        .units
+        .iter()
+        .map(|unit| (unit.module.clone(), unit.syntax.items.as_slice()))
+        .collect::<Vec<_>>();
+    let mut implementations = Vec::new();
+    while let Some((module, declarations)) = items.pop() {
+        if !is_scenario_module(&module) {
+            continue;
+        }
+        for item in declarations.iter().filter(|item| !item_has_cfg_test(item)) {
+            match item {
+                syn::Item::Struct(item) => {
+                    nodes.insert([module.clone(), vec![item.ident.to_string()]].concat());
+                }
+                syn::Item::Enum(item) => {
+                    nodes.insert([module.clone(), vec![item.ident.to_string()]].concat());
+                }
+                syn::Item::Trait(item) => {
+                    let owner = [module.clone(), vec![item.ident.to_string()]].concat();
+                    nodes.insert(owner.clone());
+                    for member in &item.items {
+                        if let syn::TraitItem::Fn(method) = member {
+                            if method.default.is_some() && !has_cfg_test(&method.attrs) {
+                                edges.entry(owner.clone()).or_default().insert(
+                                    [owner.clone(), vec![method.sig.ident.to_string()]].concat(),
+                                );
+                            }
+                        }
+                    }
+                }
+                syn::Item::Impl(item) => {
+                    if let (syn::Type::Path(self_type), Some((_, trait_path, _))) =
+                        (item.self_ty.as_ref(), &item.trait_)
+                    {
+                        implementations.push((module.clone(), &self_type.path, trait_path));
+                    }
+                }
+                syn::Item::Mod(item) => {
+                    if let Some((_, nested)) = &item.content {
+                        items.push((
+                            [module.clone(), vec![item.ident.to_string()]].concat(),
+                            nested.as_slice(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Для impl в соседнем модуле узел берём от объявления типа. Если имя не
+    // разрешилось, сохраняем прежний узел, построенный от лексического модуля.
+    let body_nodes = bodies
+        .iter()
+        .filter(|body| is_scenario_module(&body.module))
+        .map(|body| {
+            let node = if let Some(path) = &body.impl_self {
+                SessionReferences::node(index, &nodes, path.clone()).unwrap_or_else(|| path.clone())
+            } else if let Some(owner) = &body.owner {
+                [body.module.as_slice(), std::slice::from_ref(owner)].concat()
+            } else {
+                body.enclosing
+                    .clone()
+                    .unwrap_or_else(|| [body.module.clone(), path_of(&body.context)].concat())
+            };
+            (body, node)
+        })
+        .collect::<Vec<_>>();
+    nodes.extend(body_nodes.iter().map(|(_, node)| node.clone()));
+    for (module, self_type, trait_path) in implementations {
+        let resolve = |path| {
+            index
+                .resolve(&module, &Default::default(), path)
+                .and_then(|path| SessionReferences::node(index, &nodes, path))
+        };
+        if let (Some(owner), Some(defaults)) = (resolve(self_type), resolve(trait_path)) {
+            edges.entry(owner).or_default().insert(defaults);
+        }
+    }
+    for (body, node) in body_nodes {
+        let mut references = SessionReferences::for_body(index, body, &nodes);
+        syn::visit::Visit::visit_block(&mut references, body.block);
+        if let Some(function) = body.enclosing.as_ref().and_then(|p| index.functions.get(p)) {
+            syn::visit::Visit::visit_signature(&mut references, &function.item.sig);
+        }
+        edges.entry(node).or_default().extend(references.found);
+    }
+    let mut reaching: BTreeSet<_> = [
+        path_of("crate::use_cases::agent_session::connect"),
+        path_of("crate::use_cases::agent_session::with_session"),
+    ]
+    .into_iter()
+    .collect();
+    for seed in &reaching {
+        assert!(
+            nodes.contains(seed),
+            "session owner disappeared: {}",
+            seed.join("::")
+        );
+    }
+    loop {
+        let before = reaching.len();
+        for (caller, callees) in &edges {
+            if callees.iter().any(|callee| reaching.contains(callee)) {
+                reaching.insert(caller.clone());
+            }
+        }
+        if reaching.len() == before {
+            break;
+        }
+    }
+    receipt_entries(index)
+        .into_iter()
+        .filter(|entry| is_scenario_module(&path_of(entry)))
+        .filter(|entry| reaching.contains(&path_of(entry)))
+        .filter(|entry| {
+            let body = bodies
+                .iter()
+                .find(|body| body.enclosing.as_ref() == Some(&path_of(entry)))
+                .expect("indexed entry has a body");
+            let references = SessionReferences::for_body(index, body, &nodes);
+            !session_stamped_exit(&references, body.block)
+        })
+        .collect()
+}
+
+/// Общий SourceIndex разрешает импорты; здесь выбирается узел графа, в том числе тип
+/// перед `::new`, и прослеживается его реэкспорт теми же таблицами `use`.
+struct SessionReferences<'a> {
+    index: &'a SourceIndex,
+    module: &'a [String],
+    nodes: &'a std::collections::BTreeSet<Vec<String>>,
+    local_uses: std::collections::HashMap<String, Vec<String>>,
+    globs: Vec<Vec<String>>,
+    found: std::collections::BTreeSet<Vec<String>>,
+}
+
+impl<'a> SessionReferences<'a> {
+    fn for_module(
+        index: &'a SourceIndex,
+        module: &'a [String],
+        nodes: &'a std::collections::BTreeSet<Vec<String>>,
+    ) -> Self {
+        Self {
+            index,
+            module,
+            nodes,
+            local_uses: Default::default(),
+            globs: Vec::new(),
+            found: Default::default(),
+        }
+    }
+
+    /// Сохраняет область видимости тела, подставляя в `Self` путь из `impl`.
+    fn for_body(
+        index: &'a SourceIndex,
+        body: &'a Body<'_>,
+        nodes: &'a std::collections::BTreeSet<Vec<String>>,
+    ) -> Self {
+        let mut references = Self::for_module(index, &body.module, nodes);
+        references.local_uses = body.local_uses(index);
+        if let Some(path) = &body.impl_self {
+            references
+                .local_uses
+                .insert("Self".to_owned(), path.clone());
+        }
+        references.globs = body
+            .globs
+            .iter()
+            .cloned()
+            .chain(block_uses(index, &body.module, body.block).globs)
+            .collect();
+        references
+    }
+
+    fn targets(&self, path: &syn::Path) -> Vec<Vec<String>> {
+        let resolved = self.index.resolve(self.module, &self.local_uses, path);
+        let written = path
+            .segments
+            .iter()
+            .map(|part| part.ident.to_string())
+            .collect::<Vec<_>>();
+        resolved
+            .into_iter()
+            .chain(
+                self.globs
+                    .iter()
+                    .map(|glob| [glob.as_slice(), &written].concat()),
+            )
+            .filter_map(|candidate| Self::node(self.index, self.nodes, candidate))
+            .collect()
+    }
+
+    /// Раскрывает реэкспорты и `type` в модуле объявления, сохраняя хвост `::method`.
+    /// Узел типа заменяет узел отдельного метода, если тот не индексируется отдельно.
+    fn node(
+        index: &SourceIndex,
+        nodes: &std::collections::BTreeSet<Vec<String>>,
+        mut path: Vec<String>,
+    ) -> Option<Vec<String>> {
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(path.clone()) {
+            if nodes.contains(&path) {
+                return Some(path);
+            }
+            let mut next = None;
+            for end in (1..=path.len()).rev() {
+                let (name, module) = path[..end].split_last()?;
+                let target = index
+                    .uses
+                    .get(module)
+                    .and_then(|uses| uses.get(name))
+                    .cloned()
+                    .or_else(|| {
+                        let syn::Type::Path(alias) = index.type_aliases.get(&path[..end])? else {
+                            return None;
+                        };
+                        if alias.qself.is_some() {
+                            return None;
+                        }
+                        index.resolve(module, &Default::default(), &alias.path)
+                    });
+                if let Some(target) = target {
+                    next = Some([target.as_slice(), &path[end..]].concat());
+                    break;
+                }
+                if nodes.contains(&path[..end]) {
+                    return Some(path[..end].to_vec());
+                }
+            }
+            path = next?;
+        }
+        None
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SessionReferences<'_> {
+    fn visit_item_use(&mut self, _node: &'ast syn::ItemUse) {}
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.found.extend(self.targets(path));
+        syn::visit::visit_path(self, path);
+    }
+}
+
+/// Принимает штамп в хвосте функции и отбрасывает выходы, которые могут его обойти.
+fn session_stamped_exit(references: &SessionReferences<'_>, block: &syn::Block) -> bool {
+    fn stamped(references: &SessionReferences<'_>, expr: &syn::Expr) -> bool {
+        let syn::Expr::Call(call) = expr else {
+            return false;
+        };
+        let syn::Expr::Path(path) = call.func.as_ref() else {
+            return false;
+        };
+        references.targets(&path.path).iter().any(|target| {
+            target == &path_of("crate::use_cases::provider_selection::stamp_session")
+                || (target == &path_of("crate::use_cases::result::stamp_dispatch")
+                    && call
+                        .args
+                        .first()
+                        .is_some_and(|arg| stamped(references, arg)))
+        })
+    }
+    #[derive(Default)]
+    struct Bypasses(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Bypasses {
+        fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {}
+        fn visit_item(&mut self, _node: &'ast syn::Item) {}
+        fn visit_expr_return(&mut self, _node: &'ast syn::ExprReturn) {
+            self.0 = true;
+        }
+        fn visit_expr_try(&mut self, _node: &'ast syn::ExprTry) {
+            self.0 = true;
+        }
+    }
+    let mut bypasses = Bypasses::default();
+    syn::visit::Visit::visit_block(&mut bypasses, block);
+    !bypasses.0
+        && matches!(block.stmts.last(), Some(syn::Stmt::Expr(expr, None)) if stamped(references, expr))
+}
+
+/// Удаляем штамп каждого настоящего входа отдельно: граф должен довести до подключения
+/// и apply/reset, и обходы all. Мутанты живут только в памяти; дерево проекта не меняется.
+#[test]
+fn the_session_stamp_guard_rejects_each_real_entry_without_its_stamp() {
+    fn remove_stamp(expr: &mut syn::Expr) -> bool {
+        let syn::Expr::Call(call) = expr else {
+            return false;
+        };
+        if matches!(call.func.as_ref(), syn::Expr::Path(path) if path.path.is_ident("stamp_session"))
+        {
+            *expr = call.args.first().expect("stamp has an outcome").clone();
+            return true;
+        }
+        call.args.first_mut().is_some_and(remove_stamp)
+    }
+    let index = SourceIndex::of_src();
+    let mut checked = Vec::new();
+    for entry in receipt_entries(&index) {
+        let path = path_of(&entry);
+        if !is_scenario_module(&path) {
+            continue;
+        }
+        let function = &index.functions[&path];
+        let mut units = index
+            .units
+            .iter()
+            .map(|unit| SourceUnit {
+                file: unit.file.clone(),
+                module: unit.module.clone(),
+                syntax: unit.syntax.clone(),
+            })
+            .collect::<Vec<_>>();
+        let unit = units
+            .iter_mut()
+            .find(|unit| unit.module == function.module)
+            .expect("entry source");
+        let mut removed = false;
+        for item in &mut unit.syntax.items {
+            if let syn::Item::Fn(item) = item {
+                if item.sig.ident == function.item.sig.ident {
+                    if let Some(syn::Stmt::Expr(tail, None)) = item.block.stmts.last_mut() {
+                        removed = remove_stamp(tail);
+                    }
+                }
+            }
+        }
+        if removed {
+            assert_eq!(
+                unstamped_session_entries(&SourceIndex::build(units)).as_slice(),
+                std::slice::from_ref(&entry),
+                "missed real entry {entry}"
+            );
+            checked.push(entry);
+        }
+    }
+    assert_eq!(
+        checked.len(),
+        15,
+        "the stamped entry surface changed: {checked:?}"
+    );
+}
+
+/// Исходник без тел модулей `mod tests { … }` на любой глубине: тесты нарочно передают пути
+/// с приставкой. Скобки внутри тела считаются попарно, этого хватает для тестового кода.
+fn without_test_modules(source: &str) -> String {
+    let mut kept = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find("mod tests {") {
+        kept.push_str(&rest[..at]);
+        let body = &rest[at + "mod tests ".len()..];
+        let mut depth = 0usize;
+        let mut end = body.len();
+        for (index, ch) in body.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &body[end..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Защита от повторения #735 (`INV.PLATFORM.RUNNER-FILES-STAY-IN-THE-WORKING-COPY`): всё, что
+/// создаёт раннер, лежит в рабочей копии — в `workPath` или `localPath`. Причина #735 — живой
+/// агент держал `AgentBaseDir` в `%LOCALAPPDATA%`, где Конфигуратор не выгружает файлы за
+/// ссылкой; прежде так же уходили во временный каталог ОС опись выгрузки, индекс git и ключ
+/// хоста. Продуктовый код не берёт временный каталог ОС (`temp_dir()`, `tempfile()`,
+/// `tempdir()`, `NamedTempFile::new()`, `TempDir::new()`, `Builder` без `_in`) и не читает
+/// переменные и известные каталоги учётной записи (`LOCALAPPDATA`, `APPDATA`, `ProgramData`,
+/// `TEMP`, …, крейты `dirs`/`directories`, `SHGetKnownFolderPath`) нигде, кроме названных
+/// исключений правила. Новое место под другим именем валит проверку,
+/// пока его не назовут здесь с причиной — и в правиле.
+#[test]
+fn the_runner_creates_nothing_outside_the_working_copy() {
+    const FORBIDDEN: &[&str] = &[
+        "temp_dir()",
+        "env::temp_dir",
+        "tempfile()",
+        "spooled_tempfile(",
+        "with_prefix(",
+        "tempdir()",
+        "NamedTempFile::new()",
+        "TempDir::new()",
+        "\"LOCALAPPDATA\"",
+        "\"APPDATA\"",
+        "\"ProgramData\"",
+        "\"PROGRAMDATA\"",
+        "\"TEMP\"",
+        "\"TMP\"",
+        "\"TMPDIR\"",
+        "\"XDG_STATE_HOME\"",
+        "\"XDG_CACHE_HOME\"",
+        "\"XDG_RUNTIME_DIR\"",
+        "\"USERPROFILE\"",
+        "\"HOME\"",
+        "home_dir",
+        "dirs::",
+        "directories::",
+        "SHGetKnownFolderPath",
+        "FOLDERID_",
+    ];
+    // Файл, образец, сколько раз и почему — исключения правила.
+    const ALLOWED: &[(&str, &str, usize, &str)] = &[
+        (
+            "src/platform/agent.rs",
+            "temp_dir()",
+            1,
+            "ключ хоста агента, когда путь workPath не в ASCII: агент другого пути не прочтёт, и файл уходит после первой сессии",
+        ),
+        (
+            "src/support/machine.rs",
+            "\"LOCALAPPDATA\"",
+            1,
+            "общий читатель называет каталог состояния учётной записи и корни установок 1С, не создавая файлов в профиле",
+        ),
+        (
+            "src/platform/agent.rs",
+            "env::temp_dir",
+            1,
+            "тот же вызов временного каталога ОС для ключа хоста",
+        ),
+        (
+            "src/support/machine.rs",
+            "\"HOME\"",
+            1,
+            "каталог состояния на Unix без XDG_STATE_HOME: ~/.local/state, только где сокеты сторожей",
+        ),
+        (
+            "src/platform/git.rs",
+            "\"HOME\"",
+            1,
+            "git.rs только читает глобальный файл исключений git, ничего не создаёт",
+        ),
+        (
+            "src/platform/git.rs",
+            "\"USERPROFILE\"",
+            1,
+            "git.rs только читает глобальный файл исключений git, ничего не создаёт",
+        ),
+        (
+            "src/support/machine.rs",
+            "\"XDG_STATE_HOME\"",
+            1,
+            "каталог состояния на Unix: сокеты сторожей и замок реестра (путь сокета ограничен)",
+        ),
+    ];
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found: Vec<(String, &str, usize)> = Vec::new();
+    for file in collect_rust_files(&repo_path("src")) {
+        let relative = file
+            .strip_prefix(repo_root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let production: String = production_tokens(&file)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        for pattern in FORBIDDEN {
+            // Образец считается с начала имени: `runner_dirs::` — не крейт `dirs`.
+            let count = production
+                .match_indices(pattern)
+                .filter(|(at, _)| {
+                    production[..*at]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+                })
+                .count();
+            if count > 0 {
+                found.push((relative.clone(), pattern, count));
+            }
+        }
+    }
+    for (file, pattern, count) in &found {
+        let allowed = ALLOWED
+            .iter()
+            .find(|(allowed_file, allowed_pattern, _, _)| {
+                allowed_file == file && allowed_pattern == pattern
+            });
+        assert!(
+            allowed.is_some_and(|(_, _, allowed_count, _)| allowed_count == count),
+            "{file} reaches outside the working copy with `{pattern}` ({count}x): put it in \
+             workPath or localPath, or name it as an exception of \
+             INV.PLATFORM.RUNNER-FILES-STAY-IN-THE-WORKING-COPY"
+        );
+    }
+    for (file, pattern, _, _) in ALLOWED {
+        assert!(
+            found
+                .iter()
+                .any(|(seen, seen_pattern, _)| seen == file && seen_pattern == pattern),
+            "{file} no longer uses `{pattern}`: drop the exception here and in the rule"
+        );
+    }
+}
+
+/// Страж выше видит каждое написание: полный путь, импорт имени и строитель без `_in`; путь
+/// в каталог и тестовый модуль он не трогает.
+#[test]
+fn the_working_copy_guard_sees_every_spelling() {
+    let compact = |sample: &str| -> String {
+        production_tokens_of(sample)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    };
+    for (sample, pattern) in [
+        ("fn f() { let _ = std::env::temp_dir(); }", "temp_dir()"),
+        (
+            "use std::env::temp_dir; fn f() { let _ = temp_dir(); }",
+            "temp_dir()",
+        ),
+        ("fn f() { let _ = tempfile::tempfile(); }", "tempfile()"),
+        ("fn f() { let _ = dirs::data_local_dir(); }", "dirs::"),
+        ("fn f() { let temp = std::env::temp_dir; }", "env::temp_dir"),
+        (
+            "fn f() { let _ = tempfile::spooled_tempfile(1); }",
+            "spooled_tempfile(",
+        ),
+        (
+            "fn f() { let _ = tempfile::Builder::new().tempfile(); }",
+            "tempfile()",
+        ),
+        (
+            "fn f() { let _ = tempfile::TempDir::with_prefix(\"x\"); }",
+            "with_prefix(",
+        ),
+        (
+            "fn f() { let _ = std::env::var_os(\"USERPROFILE\"); }",
+            "\"USERPROFILE\"",
+        ),
+        ("fn f() { let _ = std::env::var(\"HOME\"); }", "\"HOME\""),
+        ("fn f() { let _ = std::env::home_dir(); }", "home_dir"),
+        (
+            "fn f() { let _ = tempfile::Builder::new().prefix(\"x\").tempdir(); }",
+            "tempdir()",
+        ),
+        (
+            "fn f() { let _ = tempfile::NamedTempFile::new(); }",
+            "NamedTempFile::new()",
+        ),
+        (
+            "fn f() { let _ = std::env::var_os(\"LOCALAPPDATA\"); }",
+            "\"LOCALAPPDATA\"",
+        ),
+    ] {
+        assert!(
+            compact(sample).contains(pattern),
+            "{sample} hides `{pattern}`"
+        );
+    }
+    for sample in [
+        "fn f(dir: &std::path::Path) { let _ = tempfile::tempdir_in(dir); }",
+        "fn f(dir: &std::path::Path) { let _ = tempfile::Builder::new().tempfile_in(dir); }",
+        "#[cfg(test)] mod tests { fn f() { let _ = tempfile::tempdir(); } }",
+    ] {
+        let production = compact(sample);
+        assert!(
+            !production.contains("tempdir()") && !production.contains("tempfile()"),
+            "{sample} is not a reach outside the working copy"
+        );
+    }
 }

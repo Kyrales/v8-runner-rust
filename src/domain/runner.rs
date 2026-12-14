@@ -18,10 +18,15 @@ pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    // Legacy internal name: applies to thin EPF or explicit typed /C launches.
     pub external_epf_wait: Option<ExternalEpfWaitOptions>,
+    /// Сервер отладки, к которому клиент подключается сразу после запуска (`launch --debug`):
+    /// `/DEBUG -http -attach /DEBUGGERURL <адрес>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debugger_url: Option<crate::domain::launch::DebuggerUrl>,
 }
 
-/// Opt-in bounded observation settings for a direct external EPF launch.
+/// Opt-in bounded observation settings for a direct thin-client launch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ExternalEpfWaitOptions {
     pub timeout_ms: u64,
@@ -123,7 +128,7 @@ pub struct ScenarioExecutionRequest {
     /// of the budget is reserved for future runner integrations.
     #[serde(default)]
     pub timeouts: ExecutionTimeouts,
-    /// Contract-level retention policy for future runner/package flows.
+    /// Controls retention of artifacts after the runner completes.
     /// The current test flow still decides retention in use-case code.
     #[serde(default)]
     pub policy: ExecutionPolicy,

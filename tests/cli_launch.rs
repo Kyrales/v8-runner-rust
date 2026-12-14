@@ -124,75 +124,157 @@ struct FakeHttpRequest {
     body: Option<Value>,
 }
 
-fn start_fake_mcp_server(tools: &[&str]) -> (u16, JoinHandle<()>) {
+#[derive(Default)]
+struct FakeMcpRequests {
+    initializes: usize,
+    tools_lists: usize,
+    deletes: usize,
+}
+
+struct FakeMcpServer {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<FakeMcpRequests>>,
+}
+
+impl FakeMcpServer {
+    fn finish(mut self) -> FakeMcpRequests {
+        self.shutdown.store(true, Ordering::Release);
+        self.thread
+            .take()
+            .expect("fake MCP thread")
+            .join()
+            .expect("fake MCP server exits")
+    }
+}
+
+impl Drop for FakeMcpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            // finish surfaces server panics; Drop also cleans up during test unwinding.
+            let result = thread.join();
+            if !thread::panicking() {
+                result.expect("fake MCP server exits");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FakeMcpScenario {
+    Normal,
+    Unavailable,
+    Empty,
+    LostInitializeReply,
+}
+
+fn start_fake_mcp_server(tools: &[&str]) -> (u16, FakeMcpServer) {
+    start_fake_mcp_server_with_scenario(tools, FakeMcpScenario::Normal)
+}
+
+fn start_fake_mcp_server_with_scenario(
+    tools: &[&str],
+    scenario: FakeMcpScenario,
+) -> (u16, FakeMcpServer) {
     let tools = tools
         .iter()
         .map(|tool| (*tool).to_owned())
         .collect::<Vec<_>>();
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake MCP server");
     let port = listener.local_addr().expect("fake MCP local addr").port();
+    listener
+        .set_nonblocking(true)
+        .expect("fake MCP nonblocking listener");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
     let handle = thread::spawn(move || {
-        listener
-            .set_nonblocking(true)
-            .expect("fake MCP nonblocking listener");
-        let started = Instant::now();
-        let mut initialize_count = 0;
+        let mut requests = FakeMcpRequests::default();
+        let mut session_id = None;
         let mut initialized_notification_seen = false;
-        let mut tools_list_seen = false;
-        loop {
-            let Ok((mut stream, _)) = listener.accept() else {
-                assert!(
-                    started.elapsed() <= Duration::from_millis(IDLE_WAIT_TIMEOUT_MS),
-                    "fake MCP server timed out waiting for requests"
-                );
-                thread::sleep(Duration::from_millis(10));
-                continue;
+        while !thread_shutdown.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("fake MCP accept: {error}"),
             };
+            if thread_shutdown.load(Ordering::Acquire) {
+                break;
+            }
             stream
                 .set_nonblocking(false)
                 .expect("fake MCP blocking stream");
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("fake MCP write timeout");
             let http_request = read_http_json_request(&mut stream);
             if http_request.method == "DELETE" {
-                assert_eq!(
-                    http_request.session_id.as_deref(),
-                    Some("fake-session"),
-                    "DELETE must reuse the initialized MCP session"
-                );
+                assert!(session_id.is_some(), "DELETE needs an active session");
+                assert_eq!(http_request.session_id, session_id);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
-                break;
+                requests.deletes += 1;
+                session_id = None;
+                initialized_notification_seen = false;
+                continue;
             }
+            assert_eq!(http_request.method, "POST");
             let request = http_request.body.expect("json rpc body");
-            let method = request["method"].as_str().unwrap_or_default();
+            let method = request["method"].as_str().expect("json rpc method");
+            if method != "initialize" {
+                assert!(session_id.is_some(), "request needs an active session");
+                assert_eq!(http_request.session_id, session_id);
+            }
             let result = match method {
                 "initialize" => {
-                    assert!(
-                        http_request.session_id.is_none(),
-                        "initialize must start without a previous MCP session"
-                    );
+                    assert!(http_request.session_id.is_none());
+                    requests.initializes += 1;
+                    session_id = Some(format!("fake-session-{}", requests.initializes));
+                    initialized_notification_seen = false;
+                    // A lost reply leaves the client without the session ID needed for DELETE.
+                    if requests.initializes == 1
+                        && matches!(scenario, FakeMcpScenario::LostInitializeReply)
+                    {
+                        continue;
+                    }
                     json!({
                         "protocolVersion": "2025-11-25",
                         "capabilities": {},
                         "serverInfo": { "name": "fake-client-mcp", "version": "1" }
                     })
                 }
-                "tools/list" => json!({
-                    "tools": tools.iter().map(|name| {
-                        json!({
-                            "name": name,
-                            "description": "",
-                            "inputSchema": { "type": "object" }
-                        })
-                    }).collect::<Vec<_>>()
-                }),
-                "notifications/initialized" => {
-                    assert_eq!(
-                        http_request.session_id.as_deref(),
-                        Some("fake-session"),
-                        "notifications/initialized must use the initialized MCP session"
+                "tools/list" => {
+                    assert!(
+                        initialized_notification_seen,
+                        "tools/list must follow this session's initialized notification"
                     );
+                    requests.tools_lists += 1;
+                    if requests.tools_lists == 1 && matches!(scenario, FakeMcpScenario::Unavailable)
+                    {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    json!({
+                        "tools": tools.iter().filter(|_| {
+                            requests.tools_lists != 1 || !matches!(scenario, FakeMcpScenario::Empty)
+                        }).map(|name| {
+                            json!({
+                                "name": name,
+                                "description": "",
+                                "inputSchema": { "type": "object" }
+                            })
+                        }).collect::<Vec<_>>()
+                    })
+                }
+                "notifications/initialized" => {
+                    assert!(!initialized_notification_seen);
                     initialized_notification_seen = true;
                     let _ = write!(
                         stream,
@@ -200,51 +282,33 @@ fn start_fake_mcp_server(tools: &[&str]) -> (u16, JoinHandle<()>) {
                     );
                     continue;
                 }
-                _ => json!({}),
+                _ => panic!("unexpected fake MCP method: {method}"),
             };
-            if method == "initialize" {
-                initialize_count += 1;
-            }
-            if method == "tools/list" {
-                assert_eq!(
-                    http_request.session_id.as_deref(),
-                    Some("fake-session"),
-                    "tools/list must use the initialized MCP session"
-                );
-                assert!(
-                    initialized_notification_seen,
-                    "tools/list must be requested after notifications/initialized"
-                );
-                tools_list_seen = true;
-            }
             let body = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": request["id"].clone(),
                 "result": result,
             }))
             .expect("response json");
-            if write!(
+            let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: fake-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                session_id.as_deref().expect("response session"),
                 body.len()
             )
-            .and_then(|_| stream.write_all(&body))
-            .is_err()
-            {
-                continue;
-            }
+            .and_then(|_| stream.write_all(&body));
         }
-        assert!(
-            initialized_notification_seen,
-            "fake MCP server expected notifications/initialized"
-        );
-        assert_eq!(
-            initialize_count, 1,
-            "readiness polling must reuse one MCP session"
-        );
-        assert!(tools_list_seen, "fake MCP server expected tools/list");
+        assert!(requests.initializes > 0, "expected initialize");
+        assert!(requests.tools_lists > 0, "expected tools/list");
+        requests
     });
-    (port, handle)
+    (
+        port,
+        FakeMcpServer {
+            shutdown,
+            thread: Some(handle),
+        },
+    )
 }
 
 struct UnresponsiveEndpoint {
@@ -303,12 +367,15 @@ impl Drop for UnresponsiveEndpoint {
 }
 
 fn read_http_json_request(stream: &mut TcpStream) -> FakeHttpRequest {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(IDLE_WAIT_TIMEOUT_MS)))
-        .expect("read timeout");
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut bytes = Vec::new();
     let mut buffer = [0; 1024];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "fake MCP request deadline");
+        stream
+            .set_read_timeout(Some(remaining))
+            .expect("read timeout");
         let read = stream.read(&mut buffer).expect("read request");
         assert!(read > 0, "request closed before body");
         bytes.extend_from_slice(&buffer[..read]);
@@ -386,7 +453,7 @@ fn write_config(
     platform_version: Option<&str>,
 ) {
     let mut config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{}'\n",
+        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{}'\n",
         work_path.display(),
         platform_path.display(),
     );
@@ -408,7 +475,7 @@ fn write_config_with_web_url(
     fs::write(
         path,
         format!(
-            "workPath: '{work}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\n  web:\n    url: '{url}'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{platform}'\n{extra}",
+            "workPath: '{work}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=ib'\n  web:\n    url: '{url}'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{platform}'\n{extra}",
             work = work_path.display(),
             platform = platform_path.display(),
         ),
@@ -478,6 +545,19 @@ fn setup_project_with_failing_thin_binary() -> (tempfile::TempDir, PathBuf, Path
     write_config(&config_path, &base_path, &work_path, &install_dir, None);
 
     (dir, config_path, install_dir, work_path)
+}
+
+/// The argv the runner gives a 1C client for one `/C` value on this host:
+/// quotes doubled; a value without an ASCII space framed by the runner, one
+/// with a space left for the platform to frame (Windows always frames, but
+/// these Unix-only tests never run there).
+fn encoded_launch_parameter(value: &str) -> String {
+    let escaped = value.replace('"', "\"\"");
+    if value.contains(' ') {
+        escaped
+    } else {
+        format!("\"{escaped}\"")
+    }
 }
 
 fn setup_project_with_thin_script(
@@ -575,7 +655,7 @@ fn setup_mcp_va_project_with_options(
         )
     };
     let config = format!(
-        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=/tmp/ib'\ntests:\n  va:\n    params_path: '{}'\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: '{}'\n        features_to_run:\n          - login\n        filter_tags:\n          - '@smoke'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  client_mcp:\n    port: 9874\n  va:\n    epf_path: '{}'\n  platform:\n    path: '{}'\n{}",
+        "workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File=ib'\ntests:\n  va:\n    params_path: '{}'\n    profile: smoke\n    profiles:\n      smoke:\n        feature_path: '{}'\n        features_to_run:\n          - login\n        filter_tags:\n          - '@smoke'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  client_mcp:\n    port: 9874\n  va:\n    epf_path: '{}'\n  platform:\n    path: '{}'\n{}",
         work_path.display(),
         va_params.display(),
         features_dir.display(),
@@ -586,6 +666,174 @@ fn setup_mcp_va_project_with_options(
     fs::write(&config_path, config).expect("config");
 
     (dir, config_path, install_dir, args_log)
+}
+
+#[test]
+fn launch_without_sources_previews_only_the_selected_client() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    for source_declaration in ["", "source-set: []\n", "source-set:\n  - name: unavailable\n    type: CONFIGURATION\n    path: missing-edt-project\n"] {
+        for mode in ["thin", "thick", "ordinary", "designer", "web", "mcp"] {
+            let dir = temp_workspace();
+            let work_path = dir.path().join("work");
+            let config_path = dir.path().join("v8project.yaml");
+            let install_dir = dir.path().join("platform");
+            let dispatch_log = dir.path().join("dispatch.log");
+            let action_log = dir.path().join("actions.log");
+            for executable in ["1cv8", "1cv8c"] {
+                write_logging_script(&install_dir.join("bin").join(executable), &dispatch_log);
+            }
+            let config = format!(
+                "workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File={tmp}/ib'\n  web:\n    url: http://localhost/demo\n{source_declaration}tools:\n  platform:\n    path: '{}'\n",
+                work_path.display(), install_dir.display(),
+            );
+            fs::write(&config_path, &config).expect("config");
+            let output = v8_runner_command()
+                .env("V8TR_ACTION_LOG_FILE", &action_log)
+                .args([
+                    "--config",
+                    &config_path.display().to_string(),
+                    "--json-message",
+                    "launch",
+                    mode,
+                    "--dry-run",
+                ])
+                .output()
+                .expect("preview without sources");
+            assert!(
+                output.status.success(),
+                "mode={mode}, sources={source_declaration:?}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let payload: Value = serde_json::from_slice(&output.stdout).expect("preview json");
+            assert_eq!(payload["ok"], true, "{payload}");
+            assert_eq!(payload["data"]["provider_dispatched"], false, "{payload}");
+            assert!(payload["data"]["pid"].is_null(), "{payload}");
+            assert!(!work_path.exists(), "preview created workPath for {mode}");
+            assert!(!dispatch_log.exists(), "preview dispatched {mode}");
+            assert!(!action_log.exists(), "preview wrote action log for {mode}");
+            assert_eq!(fs::read_to_string(&config_path).unwrap(), config);
+        }
+    }
+}
+
+#[test]
+fn launch_without_sources_dispatches_the_client_when_requested() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    for source_declaration in ["", "source-set: []\n"] {
+        let dir = temp_workspace();
+        let work_path = dir.path().join("work");
+        let config_path = dir.path().join("v8project.yaml");
+        let install_dir = dir.path().join("platform");
+        let dispatch_log = dir.path().join("dispatch.log");
+        write_logging_script(&install_dir.join("bin/1cv8c"), &dispatch_log);
+        fs::write(&config_path, format!("workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\n{source_declaration}tools:\n  platform:\n    path: '{}'\n", work_path.display(), install_dir.display())).unwrap();
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "launch",
+                "thin",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert!(payload["data"]["pid"].as_u64().unwrap() > 0);
+        assert!(
+            wait_for_file(&dispatch_log, Duration::from_secs(5)),
+            "client was not dispatched"
+        );
+        assert!(fs::read_to_string(dispatch_log)
+            .unwrap()
+            .contains("ENTERPRISE"));
+    }
+}
+
+#[test]
+fn launch_without_sources_does_not_admit_a_source_command() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    let dir = temp_workspace();
+    let config_path = dir.path().join("v8project.yaml");
+    let work_path = dir.path().join("work");
+    fs::write(&config_path, format!("workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set: []\n", work_path.display())).unwrap();
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "push",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("source-set must contain at least one supported entry"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!work_path.exists());
+    fs::write(&config_path, format!("workPath: '{}'\nformat: EDT\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set:\n  - name: unavailable\n    type: CONFIGURATION\n    path: missing-edt-project\n", work_path.display())).unwrap();
+    let output = v8_runner_command()
+        .args([
+            "--config",
+            &config_path.display().to_string(),
+            "--json-message",
+            "push",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["error"]["kind"], "validation", "{payload}");
+    assert!(!work_path.exists());
+}
+
+#[test]
+fn launch_without_sources_still_validates_client_settings() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
+    for settings in ["port: 0", "wait_ready_timeout_ms: 0"] {
+        let dir = temp_workspace();
+        let config_path = dir.path().join("v8project.yaml");
+        let work_path = dir.path().join("work");
+        fs::write(&config_path, format!("workPath: '{}'\nformat: DESIGNER\ninfobase:\n  connection: 'File={tmp}/ib'\nsource-set: []\ntools:\n  client_mcp:\n    {settings}\n", work_path.display())).unwrap();
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "launch",
+                "mcp",
+                "--dry-run",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["error"]["kind"], "validation", "{payload}");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("client_mcp"),
+            "{payload}"
+        );
+        assert!(!work_path.exists());
+    }
 }
 
 #[test]
@@ -659,7 +907,8 @@ fn launch_dry_run_json_returns_a_plan_without_dispatching_the_client() {
         .map(|arg| arg.as_str().expect("arg"))
         .collect();
     assert_eq!(planned.first(), Some(&"ENTERPRISE"));
-    assert!(planned.contains(&"/DisableStartupDialogs"));
+    // Интерактивный клиент может показать окно лицензии или входа (#784).
+    assert!(!planned.contains(&"/DisableStartupDialogs"));
     assert!(
         !wait_for_file(&args_log, Duration::from_millis(500)),
         "preview must not dispatch the client process"
@@ -683,8 +932,8 @@ fn launch_dry_run_text_masks_credentials_and_says_nothing_was_dispatched() {
     fs::write(
         &config_path,
         config.replace(
-            "infobase:\n  connection: 'File=/tmp/ib'\n",
-            "infobase:\n  connection: 'File=/tmp/ib'\n  user: Admin\n  password: s3cret\n",
+            "infobase:\n  connection: 'File=ib'\n",
+            "infobase:\n  connection: 'File=ib'\n  user: Admin\n  password: s3cret\n",
         ),
     )
     .expect("config with credentials");
@@ -746,6 +995,27 @@ fn launch_dry_run_json_names_the_program_and_the_arguments_it_would_run() {
         !args.is_empty(),
         "preview must name the arguments it would pass"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_interactive_thin_client_uses_bundle_from_selected_installation() {
+    let (_dir, config_path, install_dir, _work_path) = setup_project();
+    let executable = install_dir.join("1cv8c.app/Contents/MacOS/1cv8c");
+    write_script(&executable);
+    let executable = executable.canonicalize().expect("bundle executable path");
+
+    let preview = launch_json(&config_path, &["launch", "thin", "--dry-run"]);
+    assert_eq!(
+        preview["data"]["plan"]["program"],
+        executable.to_str().unwrap()
+    );
+    assert_eq!(preview["data"]["provider_dispatched"], false);
+    assert!(preview["data"]["pid"].is_null());
+
+    let launched = launch_json(&config_path, &["launch", "thin"]);
+    assert_eq!(launched["data"]["binary"], executable.to_str().unwrap());
+    assert!(launched["data"]["pid"].as_u64().is_some_and(|pid| pid > 0));
 }
 
 #[test]
@@ -896,7 +1166,7 @@ fn launch_failure_never_echoes_the_password_inside_the_connection_string() {
     fs::write(
         &config_path,
         config.replace(
-            "connection: 'File=/tmp/ib'",
+            "connection: 'File=ib'",
             "connection: 'Srvr=\"srv:1541\";Ref=ut;Usr=Admin;Pwd=s3cret'",
         ),
     )
@@ -1034,15 +1304,94 @@ fn launch_ordinary_supports_typed_keys_and_filters_reserved_raw_duplicates() {
     assert!(output.status.success());
     let args = read_args_log(&args_log);
     assert!(args.contains("ENTERPRISE"));
-    assert!(args.contains("/DisableStartupDialogs"));
+    assert!(!args.contains("/DisableStartupDialogs"));
     assert_eq!(args.matches("/RunModeOrdinaryApplication").count(), 1);
     assert!(args.contains("/UsePrivilegedMode"));
     assert!(args.contains("/Execute"));
     assert!(args.contains("/tmp/tool.epf"));
-    assert!(args.contains("/C\nDoWork\n"));
+    assert!(args.contains(&format!("/C\n{}\n", encoded_launch_parameter("DoWork"))));
     assert!(args.contains("/WA-"));
     assert!(args.contains("/tmp/user.out.log"));
     assert!(!args.contains("/tmp/ignored.out.log"));
+}
+
+#[test]
+fn launch_mcp_va_rejects_missing_inputs_before_preparation_or_dispatch() {
+    for missing in ["epf", "params", "feature-path", "feature-declaration"] {
+        for dry_run in [true, false] {
+            let (dir, config_path, install_dir, args_log) = setup_mcp_va_project();
+            let work_path = dir.path().join("work");
+            fs::remove_dir(&work_path).unwrap();
+            write_logging_script(&install_dir.join("bin/1cv8c"), &args_log);
+            let mut config = fs::read_to_string(&config_path).unwrap().replace(
+                "source-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\n",
+                "source-set: []\n",
+            );
+            match missing {
+                "epf" => fs::remove_file(dir.path().join("va/vanessa-automation.epf")).unwrap(),
+                "params" => fs::remove_file(dir.path().join("cfg/va-base.json")).unwrap(),
+                "feature-path" => fs::remove_dir_all(dir.path().join("features/smoke")).unwrap(),
+                "feature-declaration" => {
+                    config = config
+                        .lines()
+                        .filter(|line| !line.contains("feature_path:"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&config_path, &config).unwrap();
+            let mut command = v8_runner_command();
+            command.args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "launch",
+                "mcp",
+                "va",
+            ]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let output = command.output().unwrap();
+            let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                !output.status.success(),
+                "{missing}, dry_run={dry_run}: {payload}"
+            );
+            assert_eq!(payload["error"]["kind"], "validation", "{payload}");
+            assert!(!args_log.exists(), "invalid VA inputs dispatched a client");
+            assert!(
+                !work_path.join("temp/client-mcp").exists(),
+                "invalid VA inputs were materialized"
+            );
+            if dry_run {
+                assert!(!work_path.exists(), "invalid VA preview created workPath");
+            }
+
+            // The same unrelated VA settings must not block ordinary client use.
+            for mode in ["thin", "mcp"] {
+                let output = v8_runner_command()
+                    .args([
+                        "--config",
+                        &config_path.display().to_string(),
+                        "--json-message",
+                        "launch",
+                        mode,
+                        "--dry-run",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{missing}, {mode}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                assert!(!args_log.exists());
+                assert!(!work_path.join("temp/client-mcp").exists());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1155,14 +1504,17 @@ fn launch_mcp_va_builds_payload_from_configured_port_and_ordinary_mode() {
 #[test]
 fn launch_mcp_va_wait_ready_returns_registered_vanessa_tools() {
     let (_dir, config_path, install_dir, args_log) = setup_mcp_va_project();
-    let (port, server) = start_fake_mcp_server(&[
-        "infobase_info",
-        "load_features",
-        "open_feature_file",
-        "run_scenario",
-        "get_test_results",
-        "connect_test_client",
-    ]);
+    let (port, server) = start_fake_mcp_server_with_scenario(
+        &[
+            "infobase_info",
+            "load_features",
+            "open_feature_file",
+            "run_scenario",
+            "get_test_results",
+            "connect_test_client",
+        ],
+        FakeMcpScenario::Empty,
+    );
     write_bounded_logging_script(&install_dir.join("bin").join("1cv8"), &args_log);
     write_bounded_logging_script(&install_dir.join("bin").join("1cv8c"), &args_log);
 
@@ -1203,7 +1555,13 @@ fn launch_mcp_va_wait_ready_returns_registered_vanessa_tools() {
     assert!(tools.iter().any(|tool| tool == "load_features"));
     assert!(tools.iter().any(|tool| tool == "run_scenario"));
     assert!(tools.iter().any(|tool| tool == "get_test_results"));
-    server.join().expect("fake MCP server exits");
+    let requests = server.finish();
+    assert_eq!(
+        requests.initializes, 1,
+        "healthy polling reuses its session"
+    );
+    assert_eq!(requests.tools_lists, 2);
+    assert_eq!(requests.deletes, 1);
 }
 
 #[test]
@@ -1244,13 +1602,35 @@ fn launch_mcp_va_wait_ready_fails_when_vanessa_tools_are_missing() {
         error_message.contains("Vanessa MCP tools were not registered"),
         "unexpected error message: {error_message}; payload={payload}"
     );
-    server.join().expect("fake MCP server exits");
+    server.finish();
 }
 
 #[test]
 fn launch_mcp_wait_ready_returns_client_mcp_tools_without_vanessa_requirements() {
+    assert_client_mcp_ready(FakeMcpScenario::Normal);
+}
+
+#[test]
+fn launch_mcp_wait_ready_reinitializes_after_deleted_failed_session() {
+    let requests = assert_client_mcp_ready(FakeMcpScenario::Unavailable);
+    assert_eq!(requests.initializes, 2);
+    assert_eq!(requests.tools_lists, 2);
+    assert_eq!(requests.deletes, 2);
+}
+
+#[test]
+fn launch_mcp_wait_ready_retries_when_initialize_reply_is_lost() {
+    let requests = assert_client_mcp_ready(FakeMcpScenario::LostInitializeReply);
+    assert_eq!(requests.initializes, 2);
+    assert_eq!(requests.tools_lists, 1);
+    assert_eq!(requests.deletes, 1, "only the known session can be deleted");
+}
+
+fn assert_client_mcp_ready(scenario: FakeMcpScenario) -> FakeMcpRequests {
     let (_dir, config_path, _install_dir, _work_path) = setup_project();
-    let (port, server) = start_fake_mcp_server(&["infobase_info", "query_info"]);
+    insert_client_mcp_config(&config_path, "    wait_ready_timeout_ms: 5000\n");
+    let (port, server) =
+        start_fake_mcp_server_with_scenario(&["infobase_info", "query_info"], scenario);
 
     let output = v8_runner_command()
         .args([
@@ -1294,7 +1674,7 @@ fn launch_mcp_wait_ready_returns_client_mcp_tools_without_vanessa_requirements()
         .expect("tools");
     assert!(tools.iter().any(|tool| tool == "infobase_info"));
     assert!(tools.iter().any(|tool| tool == "query_info"));
-    server.join().expect("fake MCP server exits");
+    server.finish()
 }
 
 #[test]
@@ -1370,10 +1750,19 @@ fn launch_mcp_wait_ready_terminates_process_on_readiness_failure() {
     let marker = temp_workspace();
     let started = marker.path().join("started");
     let terminated = marker.path().join("terminated");
+    // Признак `terminated` пишет ловушка, а мягкого выхода раннер ждёт недолго (250 мс в
+    // `ManagedSpawnResult::terminate`), затем снимает группу SIGKILL. Ловушку нельзя
+    // держать за `sleep` переднего плана: оболочка откладывает её до конца команды, а
+    // `sleep`, уже разветвлённый, но не дошедший до `exec`, принимает групповой SIGTERM
+    // унаследованным обработчиком оболочки и теряет его на `exec` (dash и bash до 5.2 —
+    // в том числе /bin/sh macOS). Ловушка тогда ждёт целую секунду сна, SIGKILL приходит
+    // раньше, и признака нет. Встроенный `wait` перехваченный сигнал по POSIX прерывает
+    // сразу. Ловушка ставится до признака старта: появившийся `started` значит, что она
+    // уже ждёт.
     let script = format!(
-        "printf started > '{}'\ntrap 'printf terminated > \"{}\"; exit 0' TERM INT\nwhile true; do sleep 1; done",
-        started.display(),
-        terminated.display()
+        "trap 'printf terminated > \"{}\"; exit 0' TERM INT\nprintf started > '{}'\nwhile true; do sleep 1 & wait $!; done",
+        terminated.display(),
+        started.display()
     );
     let (_dir, config_path, _install_dir, _work_path) = setup_project_with_thin_script(&script);
     insert_client_mcp_config(
@@ -1448,6 +1837,57 @@ fn launch_mcp_wait_ready_uses_configured_wait_timeout() {
 }
 
 #[test]
+fn thin_application_parameter_wait_preserves_values_without_execute() {
+    for value in [
+        "",
+        "\"\"",
+        "Обновить базу \"точно\"",
+        "--execute=ignored",
+        "$(touch NEVER)",
+    ] {
+        let (_dir, config_path, _install_dir, work_path) =
+            setup_project_with_thin_script("printf '%s\\n' \"$@\" >&2\nexit 7");
+        let stderr = work_path.join("runtime.stderr");
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "launch",
+                "thin",
+                &format!("--c={value}"),
+                "--output",
+                &work_path.join("runtime.out").display().to_string(),
+                "--stderr-output",
+                &stderr.display().to_string(),
+                "--wait-for-exit",
+                "--wait-timeout-ms",
+                &IDLE_WAIT_TIMEOUT_MS.to_string(),
+            ])
+            .output()
+            .expect("launch");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let payload: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert!(payload["data"].get("external_epf_wait").is_none());
+        let wait = &payload["data"]["client_wait"];
+        assert_eq!(wait["exit_code"], 7);
+        assert_eq!(wait["timed_out"], false);
+        assert_eq!(wait["pid"], payload["data"]["pid"]);
+        assert!(wait.get("execute_path").is_none());
+        let actual = fs::read_to_string(stderr).expect("argv");
+        // This stub observes argv; the 1C decoding is proven by the platform
+        // model test and the live measurement.
+        let expected = encoded_launch_parameter(value);
+        assert!(actual.contains(&format!("/C\n{expected}\n")), "{actual:?}");
+        assert!(!actual.contains("/Execute\n"));
+    }
+}
+
+#[test]
 fn thin_external_epf_wait_returns_structured_exit_and_artifacts() {
     let (_dir, config_path, _install_dir, work_path) =
         setup_project_with_thin_script("printf client-stderr >&2\nexit 7");
@@ -1463,6 +1903,7 @@ fn thin_external_epf_wait_returns_structured_exit_and_artifacts() {
             "--json-message",
             "launch",
             "thin",
+            "--c=Обновить базу",
             "--execute",
             &epf.display().to_string(),
             "--output",
@@ -1486,6 +1927,7 @@ fn thin_external_epf_wait_returns_structured_exit_and_artifacts() {
     let payload: Value = serde_json::from_slice(&command_output.stdout).expect("json");
     // Клиент, которого ждали до выхода, — работа команды, каким бы ни был код выхода.
     assert_eq!(payload["data"]["provider_dispatched"], true, "{payload}");
+    assert!(payload["data"].get("client_wait").is_none());
     let wait = &payload["data"]["external_epf_wait"];
     assert!(wait["pid"].as_u64().is_some());
     assert_eq!(wait["execute_path"], epf.display().to_string());
@@ -1501,6 +1943,15 @@ fn thin_external_epf_wait_returns_structured_exit_and_artifacts() {
 
 #[test]
 fn thin_external_epf_wait_timeout_terminates_client_group() {
+    thin_external_epf_wait_timeout_terminates_client_group_case(true);
+}
+
+#[test]
+fn thin_application_parameter_wait_timeout_terminates_client_group() {
+    thin_external_epf_wait_timeout_terminates_client_group_case(false);
+}
+
+fn thin_external_epf_wait_timeout_terminates_client_group_case(with_epf: bool) {
     let marker = temp_workspace();
     let descendant_pid = marker.path().join("descendant.pid");
     let script = format!(
@@ -1520,7 +1971,7 @@ fn thin_external_epf_wait_timeout_terminates_client_group() {
             "--json-message",
             "launch",
             "thin",
-            "--execute",
+            if with_epf { "--execute" } else { "--c" },
             &epf.display().to_string(),
             "--output",
             &output.display().to_string(),
@@ -1548,7 +1999,14 @@ fn thin_external_epf_wait_timeout_terminates_client_group() {
     let payload: Value = serde_json::from_slice(&command_output.stdout).expect("json");
     assert_eq!(payload["ok"], false);
     assert_eq!(payload["error"]["kind"], "runtime");
-    assert_eq!(payload["data"]["external_epf_wait"]["timed_out"], true);
+    assert_eq!(
+        payload["data"][if with_epf {
+            "external_epf_wait"
+        } else {
+            "client_wait"
+        }]["timed_out"],
+        true
+    );
     // Группу убивают, а снимают её записи асинхронно, поэтому исчезновение потомка —
     // тоже условие, а не мгновенный снимок.
     wait_until(
@@ -1714,6 +2172,67 @@ fn thin_external_epf_wait_rejects_attached_c_alias_before_spawn() {
         !started.exists(),
         "validation must happen before client spawn"
     );
+}
+
+/// The bounded wait needs something the client was asked to do: a typed /C
+/// value or an external EPF. Without both it is refused before the client
+/// starts, and a non-EPF `--execute` next to `--c` is still refused.
+#[test]
+fn thin_wait_without_c_or_execute_and_with_a_non_epf_execute_are_refused_before_spawn() {
+    let marker = temp_workspace();
+    let started = marker.path().join("started");
+    let script = format!("printf started > '{}'\nsleep 1", started.display());
+    let (_dir, config_path, _install_dir, work_path) = setup_project_with_thin_script(&script);
+    let not_epf = work_path.join("runtime-check.txt");
+    fs::write(&not_epf, "txt").expect("txt");
+    let wait = [
+        "--output",
+        "/tmp/runtime.out",
+        "--stderr-output",
+        "/tmp/runtime.stderr",
+        "--wait-for-exit",
+        "--wait-timeout-ms",
+        "100",
+    ];
+    for (extra, expected) in [
+        (
+            vec![],
+            "--wait-for-exit requires an explicit --execute <external.epf> or --c=<value>",
+        ),
+        (
+            vec![
+                "--c=DoWork".to_owned(),
+                "--execute".to_owned(),
+                not_epf.display().to_string(),
+            ],
+            "--wait-for-exit requires --execute to name an external .epf file",
+        ),
+    ] {
+        let output = v8_runner_command()
+            .args([
+                "--config",
+                &config_path.display().to_string(),
+                "--json-message",
+                "launch",
+                "thin",
+            ])
+            .args(&extra)
+            .args(wait)
+            .output()
+            .expect("run command");
+
+        assert!(!output.status.success(), "{extra:?}");
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(reported.contains(expected), "{extra:?}: {reported}");
+        assert!(
+            !started.exists(),
+            "validation must happen before client spawn: {extra:?}"
+        );
+    }
 }
 
 #[test]
@@ -1989,8 +2508,8 @@ fn launch_web_dry_run_names_the_opener_and_the_address() {
     let (dir, config_path, _install_dir, _work_path) = setup_project();
     let yaml = fs::read_to_string(&config_path).expect("config");
     let yaml = yaml.replace(
-        "infobase:\n  connection: 'File=/tmp/ib'\n",
-        "infobase:\n  connection: 'File=/tmp/ib'\n  web:\n    url: http://localhost/demo\n",
+        "infobase:\n  connection: 'File=ib'\n",
+        "infobase:\n  connection: 'File=ib'\n  web:\n    url: http://localhost/demo\n",
     );
     fs::write(&config_path, yaml).expect("config");
     let _ = dir;
@@ -2215,9 +2734,11 @@ fn a_client_address_is_reported_without_its_userinfo_password() {
 /// раннер не теряет `/WS` и не падает, даже когда рядом положили второй адрес.
 #[test]
 fn additional_launch_keys_do_not_displace_the_web_address() {
+    let bases = support::temp_workspace();
+    let tmp = bases.path().display().to_string();
     let (_dir, config_path, _install) = setup_web_project(
         "http://localhost/base",
-        "  enterprise:\n    additional-launch-keys: ['/IBConnectionString', 'File=/tmp/other']\n",
+        &format!("  enterprise:\n    additional-launch-keys: ['/IBConnectionString', 'File={tmp}/other']\n"),
     );
 
     let payload = launch_json(
@@ -2238,52 +2759,297 @@ fn additional_launch_keys_do_not_displace_the_web_address() {
     assert!(ws < theirs, "наш адрес идёт первым: {args:?}");
 }
 
-/// У автономной цели `infobase.user` и `infobase.password` — учётные данные SSH-шлюза, а
-/// не базы. Тонкий клиент к ней идёт по вебу без всякого ключа и **без** `/N` и `/P`:
-/// иначе раннер отдал бы пароль шлюза в командную строку клиента.
-#[test]
-fn a_standalone_thin_client_carries_the_address_without_the_gate_credentials() {
+/// Строка прямого шлюза `Srvr=127.0.0.1:1541;Ref=demo` (замер #178) ключом `/S`, которым раннер отдаёт серверную строку платформе.
+const DIRECT_GATE_SWITCH: &str = "127.0.0.1:1541\\demo";
+
+/// Проект с автономной целью: `infobase` — тело секции базы с отступом в два пробела,
+/// `tools` — добавка к секции `tools`. Клиенты платформы пишут свои аргументы в журнал.
+fn setup_standalone_project(infobase: &str, tools: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = temp_workspace();
     let work_path = dir.path().join("work");
     let install_dir = dir.path().join("platform");
-    let exchange = dir.path().join("exchange");
     let config_path = dir.path().join("v8project.yaml");
+    let args_log = dir.path().join("client.args.log");
     fs::create_dir_all(dir.path().join("project")).expect("base");
     fs::create_dir_all(&work_path).expect("work");
-    fs::create_dir_all(&exchange).expect("exchange");
-    write_script(&install_dir.join("bin").join("1cv8c"));
+    fs::create_dir_all(dir.path().join("exchange")).expect("exchange");
+    for binary in ["1cv8", "1cv8c"] {
+        write_logging_script(&install_dir.join("bin").join(binary), &args_log);
+    }
     fs::write(
         &config_path,
         format!(
-            "workPath: '{work}'\nformat: DESIGNER\ninfobase:\n  user: gate-user\n  password: gate-secret\n  web:\n    url: 'http://localhost/standalone'\n  standalone:\n    gate: 127.0.0.1:1543\n    exchange:\n      dir: '{exchange}'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{platform}'\n",
+            "workPath: '{work}'\nformat: DESIGNER\ninfobase:\n{infobase}source-set:\n  - name: main\n    type: CONFIGURATION\n    path: project\ntools:\n  platform:\n    path: '{platform}'\n{tools}",
             work = work_path.display(),
-            exchange = exchange.display(),
             platform = install_dir.display(),
+            infobase = infobase.replace("{exchange}", &dir.path().join("exchange").display().to_string()),
         ),
     )
     .expect("config");
+    (dir, config_path, args_log)
+}
+
+/// Автономная цель с прямым шлюзом, пользователем базы и клиентским адресом.
+const STANDALONE_WITH_THE_DIRECT_GATE: &str = "  connection: 'Srvr=127.0.0.1:1541;Ref=demo'\n  user: Admin\n  password: s3cret\n  web:\n    url: 'http://localhost/standalone'\n  standalone: {}\n";
+
+/// Автономная цель только с SSH-шлюзом и клиентским адресом: строки подключения нет.
+const STANDALONE_WITHOUT_THE_DIRECT_GATE: &str = "  user: Admin\n  password: s3cret\n  web:\n    url: 'http://localhost/standalone'\n  standalone:\n    gate: 127.0.0.1:1543\n    exchange:\n      dir: '{exchange}'\n";
+
+/// Где в плане адрес и что за ним идёт: ключ адреса, значение и реквизиты.
+fn address_window<'a>(args: &'a [String], switch: &str) -> Vec<&'a str> {
+    let at = args
+        .iter()
+        .position(|arg| arg == switch)
+        .unwrap_or_else(|| panic!("no {switch} in {args:?}"));
+    args.get(at..at + 6)
+        .unwrap_or_else(|| {
+            panic!("{switch} is not followed by an address and credentials: {args:?}")
+        })
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
+/// У автономной цели с объявленной строкой прямого шлюза тонкий клиент без ключа и с
+/// `--via connection` идёт по ней, как в кластер: `/S host:port\name`, и объявленный
+/// клиентский адрес строку не подменяет.
+#[test]
+fn a_standalone_thin_client_goes_by_the_direct_gate_by_default() {
+    let (_dir, config_path, _log) = setup_standalone_project(STANDALONE_WITH_THE_DIRECT_GATE, "");
+
+    for arguments in [
+        vec!["launch", "thin", "--dry-run"],
+        vec!["launch", "thin", "--via", "connection", "--dry-run"],
+        vec!["launch", "mcp", "--dry-run"],
+    ] {
+        let payload = launch_json(&config_path, &arguments);
+
+        assert_eq!(payload["ok"], true, "{arguments:?}: {payload}");
+        assert_eq!(
+            payload["data"]["via"], "connection",
+            "{arguments:?}: {payload}"
+        );
+        assert!(payload["data"]["url"].is_null(), "{arguments:?}: {payload}");
+        let args = planned_args(&payload);
+        assert_eq!(args[0], "ENTERPRISE", "{arguments:?}: {args:?}");
+        assert_eq!(
+            address_window(&args, "/S")[..2],
+            ["/S", DIRECT_GATE_SWITCH],
+            "{arguments:?}: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "/WS"),
+            "{arguments:?}: {args:?}"
+        );
+    }
+}
+
+/// Без строки прямого шлюза тонкий клиент без ключа — и `launch thin`, и `launch mcp` —
+/// идёт по клиентскому адресу.
+#[test]
+fn a_standalone_thin_client_without_the_direct_gate_goes_by_the_web_address() {
+    let (_dir, config_path, _log) =
+        setup_standalone_project(STANDALONE_WITHOUT_THE_DIRECT_GATE, "");
+
+    for arguments in [
+        vec!["launch", "thin", "--dry-run"],
+        vec!["launch", "mcp", "--dry-run"],
+    ] {
+        let payload = launch_json(&config_path, &arguments);
+
+        assert_eq!(payload["ok"], true, "{arguments:?}: {payload}");
+        assert_eq!(payload["data"]["via"], "web", "{arguments:?}: {payload}");
+        assert_eq!(
+            payload["data"]["url"], "http://localhost/standalone",
+            "{arguments:?}: {payload}"
+        );
+        let args = planned_args(&payload);
+        let at = args
+            .iter()
+            .position(|arg| arg == "/WS")
+            .unwrap_or_else(|| panic!("no /WS in {args:?}"));
+        assert_eq!(args[at + 1], "http://localhost/standalone", "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "/S"), "{args:?}");
+    }
+}
+
+/// Конфигуратор против автономной цели идёт по строке прямого шлюза ключом `/S`.
+#[test]
+fn a_standalone_designer_goes_by_the_direct_gate() {
+    let (_dir, config_path, _log) = setup_standalone_project(STANDALONE_WITH_THE_DIRECT_GATE, "");
+
+    let payload = launch_json(&config_path, &["launch", "designer", "--dry-run"]);
+
+    assert_eq!(payload["ok"], true, "{payload}");
+    assert_eq!(payload["data"]["via"], "connection", "{payload}");
+    let args = planned_args(&payload);
+    assert_eq!(args[0], "DESIGNER", "{args:?}");
+    assert_eq!(
+        address_window(&args, "/S")[..2],
+        ["/S", DIRECT_GATE_SWITCH],
+        "{args:?}"
+    );
+}
+
+/// `infobase.user` и `infobase.password` автономной цели — пользователь базы, и по строке
+/// прямого шлюза Конфигуратор и тонкий клиент получают их ключами `/N` и `/P` сразу за
+/// адресом. В плане пароль скрыт.
+#[test]
+fn a_standalone_client_carries_the_infobase_credentials_by_the_direct_gate() {
+    for arguments in [
+        vec!["launch", "thin", "--dry-run"],
+        vec!["launch", "designer", "--dry-run"],
+    ] {
+        let (_dir, config_path, _log) =
+            setup_standalone_project(STANDALONE_WITH_THE_DIRECT_GATE, "");
+
+        let payload = launch_json(&config_path, &arguments);
+
+        assert_eq!(payload["ok"], true, "{arguments:?}: {payload}");
+        let args = planned_args(&payload);
+        assert_eq!(
+            address_window(&args, "/S"),
+            ["/S", DIRECT_GATE_SWITCH, "/N", "Admin", "/P", "***"],
+            "{arguments:?}: {args:?}"
+        );
+        assert!(
+            !payload.to_string().contains("s3cret"),
+            "{arguments:?} показал пароль: {payload}"
+        );
+    }
+}
+
+/// Тонкий клиент получает реквизиты ИБ при явном и при неявном выборе /WS.
+#[test]
+fn a_standalone_web_address_carries_the_infobase_credentials() {
+    for (infobase, arguments) in [
+        (
+            STANDALONE_WITH_THE_DIRECT_GATE,
+            vec!["launch", "thin", "--via", "web", "--dry-run"],
+        ),
+        (
+            STANDALONE_WITHOUT_THE_DIRECT_GATE,
+            vec!["launch", "thin", "--dry-run"],
+        ),
+    ] {
+        let (_dir, config_path, _log) = setup_standalone_project(infobase, "");
+
+        let payload = launch_json(&config_path, &arguments);
+
+        assert_eq!(payload["ok"], true, "{arguments:?}: {payload}");
+        assert_eq!(payload["data"]["via"], "web", "{arguments:?}: {payload}");
+        let args = planned_args(&payload);
+        assert_eq!(
+            address_window(&args, "/WS"),
+            [
+                "/WS",
+                "http://localhost/standalone",
+                "/N",
+                "Admin",
+                "/P",
+                "***"
+            ],
+            "{arguments:?}: {args:?}"
+        );
+        assert!(!payload.to_string().contains("s3cret"), "{payload}");
+
+        let (_dir, config_path, args_log) = setup_standalone_project(infobase, "");
+        let dispatched = launch_json(&config_path, &arguments[..arguments.len() - 1]);
+        assert_eq!(
+            dispatched["data"]["provider_dispatched"], true,
+            "{dispatched}"
+        );
+        assert!(!dispatched.to_string().contains("s3cret"), "{dispatched}");
+        let actual: Vec<String> = read_args_log(&args_log)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            address_window(&actual, "/WS"),
+            [
+                "/WS",
+                "http://localhost/standalone",
+                "/N",
+                "Admin",
+                "/P",
+                "s3cret"
+            ],
+            "{actual:?}"
+        );
+    }
+}
+
+/// У файловой цели клиентский адрес, как и прежде, несёт реквизиты базы.
+#[test]
+fn a_file_web_address_keeps_the_infobase_credentials() {
+    let (_dir, config_path, _log) = setup_standalone_project(
+        "  connection: 'File=ib'\n  user: Admin\n  password: s3cret\n  web:\n    url: 'http://localhost/base'\n",
+        "",
+    );
+
+    let payload = launch_json(
+        &config_path,
+        &["launch", "thin", "--via", "web", "--dry-run"],
+    );
+
+    assert_eq!(payload["ok"], true, "{payload}");
+    let args = planned_args(&payload);
+    assert_eq!(
+        address_window(&args, "/WS"),
+        ["/WS", "http://localhost/base", "/N", "Admin", "/P", "***"],
+        "{args:?}"
+    );
+}
+
+/// Маскируется отчёт, а не запуск: тонкий клиент автономной цели получает настоящий пароль
+/// базы, а ответ его не несёт.
+#[test]
+fn a_launched_standalone_client_receives_the_real_infobase_password() {
+    let (_dir, config_path, args_log) =
+        setup_standalone_project(STANDALONE_WITH_THE_DIRECT_GATE, "");
+
+    let payload = launch_json(&config_path, &["launch", "thin"]);
+
+    assert_eq!(payload["ok"], true, "{payload}");
+    assert_eq!(payload["data"]["provider_dispatched"], true, "{payload}");
+    assert!(
+        !payload.to_string().contains("s3cret"),
+        "ответ не должен нести пароль: {payload}"
+    );
+    let dispatched: Vec<String> = read_args_log(&args_log)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        address_window(&dispatched, "/S"),
+        ["/S", DIRECT_GATE_SWITCH, "/N", "Admin", "/P", "s3cret"],
+        "{dispatched:?}"
+    );
+}
+
+/// Известный предел порядка ключей: пользовательский `/IBConnectionString` из
+/// `tools.enterprise.additional-launch-keys` встаёт после нашего `/S`, а справка платформы
+/// требует, чтобы `/IBConnectionString` стоял раньше `/S`. Раннер порядок не чинит.
+#[test]
+fn a_user_connection_key_lands_after_the_direct_gate_address() {
+    let (_dir, config_path, _log) = setup_standalone_project(
+        STANDALONE_WITH_THE_DIRECT_GATE,
+        "  enterprise:\n    additional-launch-keys: ['/IBConnectionString', 'Srvr=other:1541;Ref=x']\n",
+    );
 
     let payload = launch_json(&config_path, &["launch", "thin", "--dry-run"]);
 
     assert_eq!(payload["ok"], true, "{payload}");
-    assert_eq!(
-        payload["data"]["via"], "web",
-        "умолчание автономной цели — веб: {payload}"
-    );
     let args = planned_args(&payload);
-    let at = args
+    let ours = args
         .iter()
-        .position(|arg| arg == "/WS")
-        .unwrap_or_else(|| panic!("no /WS in {args:?}"));
-    assert_eq!(args[at + 1], "http://localhost/standalone", "{args:?}");
-    assert!(
-        !args.iter().any(|arg| arg == "/N" || arg == "/P"),
-        "реквизиты шлюза клиенту не принадлежат: {args:?}"
-    );
-    assert!(
-        !args.iter().any(|arg| arg.contains("gate-secret")),
-        "пароль шлюза не должен попадать в командную строку: {args:?}"
-    );
+        .position(|arg| arg == "/S")
+        .unwrap_or_else(|| panic!("no /S in {args:?}"));
+    let theirs = args
+        .iter()
+        .position(|arg| arg == "/IBConnectionString")
+        .unwrap_or_else(|| panic!("user key dropped: {args:?}"));
+    assert!(ours < theirs, "наш адрес идёт первым: {args:?}");
 }
 
 /// Маскируется отчёт, а не запуск: в процесс уходит настоящий адрес, иначе клиент никуда
@@ -2332,6 +3098,15 @@ fn a_real_web_launch_passes_the_unmasked_address_to_the_client() {
 /// Выхода у клиента нет — ни кода, ни истёкшего срока.
 #[test]
 fn an_epf_wait_interrupted_after_the_client_started_answers_in_its_form() {
+    an_epf_wait_interrupted_after_the_client_started_answers_in_its_form_case(true);
+}
+
+#[test]
+fn an_application_parameter_wait_interrupted_after_start_answers_in_its_form() {
+    an_epf_wait_interrupted_after_the_client_started_answers_in_its_form_case(false);
+}
+
+fn an_epf_wait_interrupted_after_the_client_started_answers_in_its_form_case(with_epf: bool) {
     let (dir, config_path, install_dir, work_path) = setup_project_with_thin_script("exit 0");
     let started = dir.path().join("client-started");
     let release = dir.path().join("client-release");
@@ -2350,7 +3125,7 @@ fn an_epf_wait_interrupted_after_the_client_started_answers_in_its_form() {
                 "--json-message",
                 "launch",
                 "thin",
-                "--execute",
+                if with_epf { "--execute" } else { "--c" },
                 &epf.display().to_string(),
                 "--output",
                 &work_path.join("runtime.out").display().to_string(),
@@ -2394,7 +3169,11 @@ fn an_epf_wait_interrupted_after_the_client_started_answers_in_its_form() {
     assert_eq!(runner.0.wait().expect("exit status").code(), Some(4));
     assert_eq!(payload["data"]["ok"], false, "{payload}");
     assert_eq!(payload["data"]["provider_dispatched"], true, "{payload}");
-    let wait = &payload["data"]["external_epf_wait"];
+    let wait = &payload["data"][if with_epf {
+        "external_epf_wait"
+    } else {
+        "client_wait"
+    }];
     assert!(wait["exit_code"].is_null(), "{payload}");
     assert_eq!(wait["timed_out"], false, "{payload}");
     assert_data_matches_one_of(

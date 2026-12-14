@@ -1,13 +1,17 @@
 ---
 id: CTR.WIRE.TEST-DATA
-version: 4
+version: 9
 artifact: docs/schemas/command-data/test.schema.json
 check:
+  - tests/cli_infobase_cross_platform.rs::yaxunit_reports_owned_tags_and_reruns_the_exact_case_context
+  - tests/cli_infobase_cross_platform.rs::yaxunit_retains_the_native_junit_only_when_requested_on_success
   - src/command_data.rs::generated_command_data_schemas_are_current
   - tests/cli_test.rs::test_all_full_json_runs_build_first_and_returns_report
+  - tests/cli_test.rs::yaxunit_full_keeps_cases_and_suite_problems_on_a_red_run
+  - tests/cli_test.rs::yaxunit_distinguishes_an_empty_selection_from_unusable_junit
   - src/use_cases/run_tests/helpers.rs::a_build_prerequisite_stopped_by_a_cancellation_is_an_interruption
   - src/use_cases/run_tests/helpers.rs::a_cancelled_run_is_classified_by_where_it_stopped
-  - src/use_cases/run_tests/coordinator.rs::junit_export_failure_keeps_original_run_status_and_error
+  - src/use_cases/run_tests.rs::run_tests_reports_cancelled_execution_before_first_safe_point
 ---
 
 # `data` команды `test`
@@ -16,15 +20,60 @@ check:
 и пути удержанных артефактов. `error_kind` закрыт перечислением — по нему вызывающий
 отличает упавшие тесты от неподнявшейся базы, не разбирая текст.
 
-Живой проверки у формы пока нет: прогон требует настоящей платформы и установленного
-YaXUnit. Форму держит сверка с типом, который её сериализует.
+Форму проверяют прогоны CLI с фикстурой платформы и сверка с сериализуемым типом.
 
-**Что изменила версия 3.** Значение `export_or_publication` ушло из общего набора фаз;
-`test` его не давал. Сборка-предпосылка, остановленная отменой, отвечает прерыванием, а не
-отказом сборки: `status: cancelled` без ошибки `build_failed` и запись с фазой
-`command_boundary`, если сборку остановила безопасная точка, или `provider_command`, если снят
-её исполнитель. Прогон, который отмена не дала запустить, называется `command_boundary`, а не
-`run`: `run` — только прогон, снятый после запуска.
+Отмена отвечает `status: cancelled`, записью о прерывании и ошибкой `cancelled` в
+`execution.errors[]` с тем же текстом; `error_kind` ответа пуст, потому что отмена не вид
+ошибки теста. Сборка-предпосылка, остановленная отменой, отвечает прерыванием, а не отказом
+сборки: без ошибки `build_failed`, с записью фазы `command_boundary`, если сборку остановила
+безопасная точка, или `provider_command`, если снят её исполнитель. Прогон, который отмена не
+дала запустить, называется `command_boundary`, а не `run`: `run` — только прогон, снятый после
+запуска.
+
+Снятый прогон, конец которого не подтверждён, отвечает `error_kind:
+enterprise_end_unconfirmed` со статусом `failed`, а не отменой и не истёкшим пределом.
+
+**Что изменила версия 5.** В `error_kind` добавлено значение `enterprise_end_unconfirmed`.
+Отмена по-прежнему пишет в `execution.errors[]` ошибку с кодом `cancelled` — тем же, что
+отмена в конверте.
+
+**Что изменила версия 6.** У выбранного прогона YaXUnit `target` принимает также
+`{"procedure":{"module":"Модуль","name":"Процедура"}}` и
+`{"rerun":{"tests":["Модуль.Процедура"]}}`.
+После успешной подготовки выбранного набора `steps[]` содержит записи
+`prepare_source_set` в порядке зависимостей. `target` называет набор, `succeeded`
+означает применение, `skipped` — подтверждённую актуальность.
+Режим `--full` и запуск с `--source-set` передают все случаи в `report`, в том числе при красном результате.
+`report.suites[]` сохраняет имя, `package`, `class_name` из атрибута JUnit `classname`,
+нативный `context`, длительность в миллисекундах, случаи и ошибки набора в `problems`. Случаи различают
+статусы `FAILED` и `ERROR`, сохраняя имя, класс, время, сообщение и трассу.
+Валидный отчёт без выбранных тестов и без ошибок набора возвращает
+`error_kind: no_tests_selected` при нормальном завершении клиента. Отсутствующий,
+пустой и битый отчёты сохраняют отдельные коды `junit_not_produced`, `junit_empty`
+и `junit_malformed`. Для повтора YaXUnit используйте `cases[].class_name` как
+нативное `Модуль.Метод`. `name` может содержать пользовательский заголовок
+или параметры. Нативный фильтр повторяет метод в выбранном контексте со
+всеми его строками параметров.
+
+**Что изменила версия 7.** `test yaxunit --retain-junit` сохраняет каталог
+успешного прогона для всех областей запуска. `data.retained_paths.run_dir` и
+`data.retained_paths.junit_xml` доступны после итогового ответа, в том числе при
+`--events -`. XML остаётся в исходном виде. Вызывающая сторона может убрать
+только этот каталог после чтения отчёта. Остальные поля `retained_paths`
+называют обычные места артефактов и не гарантируют наличие каждого файла.
+Обычный успешный прогон по-прежнему удаляет свой каталог. Неуспешные прогоны
+сохраняют прежнее поведение.
+
+**Что изменила версия 8.** `report.suites[].tags` и `report.suites[].cases[].tags`
+сохраняют свои значения `property name="tag"` из JUnit в порядке отчёта.
+Пустые списки опускаются. `cases[].context` сохраняет атрибут `testcase/@context`.
+Для повтора допишите контекст теста через точку к `class_name`. Если контекста
+теста нет, используйте контекст набора, когда он указан.
+
+**Что изменила версия 9.** Если путь JUnit не принадлежит текущему прогону или
+недоступен для проверки, `retained_paths.junit_xml` опускается. Остальные пути
+для диагностики остаются доступны. Успешный `test yaxunit --retain-junit`
+по-прежнему возвращает путь своего отчёта.
 
 ## Пример
 

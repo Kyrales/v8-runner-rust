@@ -1,25 +1,33 @@
+use crate::use_cases::provider_selection::stamp_session;
 use std::io::ErrorKind;
 mod agent;
+mod all;
+
+pub use self::all::execute_configuration_export_all;
 
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::model::AppConfig;
-use crate::domain::capability::{Implementation, Provider, ProviderReceipt};
+use crate::domain::capability::{
+    database_configuration_exporters, exports_database_configuration, Operation, Provider,
+    ProviderPlan, ProviderReceipt, SkippedProvider,
+};
 use crate::domain::execution::{
     ExecutionError, ExecutionInterruptionPhase, ExecutionOutcome, ExecutionStatus, StepResult,
 };
 use crate::domain::infobase_export::{
     ConfigurationState, ConfigurationSubject, ExportConfigurationPackageRequest,
     ExportConfigurationPackageResult, ExportInfobaseSnapshotRequest, ExportInfobaseSnapshotResult,
-    ExportTargetState, InfobaseTransferPhase, RestoreInfobaseSnapshotRequest,
+    InfobaseTargetState, InfobaseTransferPhase, RestoreInfobaseSnapshotRequest,
     RestoreInfobaseSnapshotResult, RestoreTargetMode,
 };
 use crate::platform::designer::DesignerDsl;
-use crate::platform::ibcmd::{IbcmdConnection, IbcmdDsl};
+use crate::platform::extension_inventory::is_extension_identifier;
+use crate::platform::ibcmd::{dt_transfer_refusal, IbcmdConnection};
 use crate::platform::locator::UtilityType;
-use crate::platform::process::{ProcessError, ProcessInterruptionReason};
+use crate::platform::process::ProcessError;
 use crate::platform::result::PlatformCommandResult;
 use crate::platform::utilities::PlatformUtilities;
 use crate::support::error::AppError;
@@ -34,8 +42,8 @@ use crate::use_cases::result::{UseCaseError, UseCaseErrorKind};
 use crate::use_cases::result::{UseCaseFailure, UseCaseResult};
 
 use super::interruption::{
-    cancellation_record, deferred_command_interruption_details, deferred_process_interruption,
-    pending_interruption_error, process_interruption_details,
+    deferred_command_interruption_details, pending_interruption_error, record_cancellation,
+    record_deferral, timed_out_record, CommandFailure,
 };
 use super::staged_publication::{
     cleanup_owned_orphan_files, interruption_before_publish, PublicationFailureState,
@@ -51,6 +59,10 @@ pub struct PreparedTransferProvider {
     provider: Provider,
     /// `None` у исполнителя без утилиты на этой машине — чужого агента.
     executable: Option<PathBuf>,
+    /// Состояние конфигурации, под которое выбран исполнитель выгрузки пакета; `None` у
+    /// снимка и подъёма базы. Исполнение пакета сверяет с ним свой запрос: исполнителя,
+    /// выбранного для рабочего состояния, конфигурацией базы данных не нагружают.
+    configuration_state: Option<ConfigurationState>,
 }
 
 impl PreparedTransferProvider {
@@ -59,8 +71,22 @@ impl PreparedTransferProvider {
     }
 }
 
+/// Квитанция ответа называет точку входа сессии агента, если исполнение шло через неё.
 #[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
 pub fn execute_configuration_export(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    request: &ExportConfigurationPackageRequest,
+    prepared: &PreparedTransferProvider,
+) -> UseCaseResult<ExportConfigurationPackageResult> {
+    stamp_session(
+        run_configuration_export(context, config, request, prepared),
+        context,
+    )
+}
+
+#[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
+fn run_configuration_export(
     context: &ExecutionContext,
     config: &AppConfig,
     request: &ExportConfigurationPackageRequest,
@@ -69,6 +95,18 @@ pub fn execute_configuration_export(
     let mut result =
         ExportConfigurationPackageResult::new(request.clone(), Some(prepared.receipt.clone()));
     if let Err(error) = validate_configuration_request(request) {
+        return Err(configuration_failure(
+            context,
+            error,
+            result,
+            InfobaseTransferPhase::Validation,
+        ));
+    }
+    if prepared.configuration_state != Some(request.state) {
+        let error = AppError::Runtime(format!(
+            "the executor was selected for another configuration state than the requested {}",
+            request.state.as_str()
+        ));
         return Err(configuration_failure(
             context,
             error,
@@ -152,7 +190,7 @@ pub fn execute_configuration_export(
             ))
         }
     };
-    if let Err(error) = validate_platform_success(&platform_result) {
+    if let Err(error) = validate_platform_success(&platform_result, "export", &[]) {
         return Err(configuration_failure(
             context,
             publication.cleanup_failure(error),
@@ -176,9 +214,10 @@ pub fn execute_configuration_export(
             InfobaseTransferPhase::ValidateProviderOutput,
         ));
     }
-    record_deferred_process_interruption(
-        &platform_result,
+    record_deferral(
+        ExecutionInterruptionPhase::ProviderCommand,
         "configuration export",
+        platform_result.process.interruption,
         &mut result.execution,
         &mut result.warnings,
     );
@@ -222,9 +261,9 @@ pub fn execute_configuration_export(
     );
     result.published = true;
     result.target_state = if publication_outcome.previous_target_present {
-        ExportTargetState::Replaced
+        InfobaseTargetState::Replaced
     } else {
-        ExportTargetState::Created
+        InfobaseTargetState::Created
     };
     result.mark_succeeded();
     if let Some(warning) = publication_outcome.cleanup_warning {
@@ -245,8 +284,22 @@ pub fn execute_configuration_export(
     Ok(result)
 }
 
+/// Квитанция ответа называет точку входа сессии агента, если исполнение шло через неё.
 #[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
 pub fn execute_infobase_snapshot(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    request: &ExportInfobaseSnapshotRequest,
+    prepared: &PreparedTransferProvider,
+) -> UseCaseResult<ExportInfobaseSnapshotResult> {
+    stamp_session(
+        run_infobase_snapshot(context, config, request, prepared),
+        context,
+    )
+}
+
+#[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
+fn run_infobase_snapshot(
     context: &ExecutionContext,
     config: &AppConfig,
     request: &ExportInfobaseSnapshotRequest,
@@ -336,7 +389,11 @@ pub fn execute_infobase_snapshot(
             ))
         }
     };
-    if let Err(error) = validate_platform_success(&platform_result) {
+    if let Err(error) = validate_platform_success(
+        &platform_result,
+        "export",
+        config.infobase.password.as_deref().as_slice(),
+    ) {
         return Err(snapshot_failure(
             context,
             publication.cleanup_failure(error),
@@ -360,9 +417,10 @@ pub fn execute_infobase_snapshot(
             InfobaseTransferPhase::ValidateProviderOutput,
         ));
     }
-    record_deferred_process_interruption(
-        &platform_result,
+    record_deferral(
+        ExecutionInterruptionPhase::ProviderCommand,
         "infobase DT export",
+        platform_result.process.interruption,
         &mut result.execution,
         &mut result.warnings,
     );
@@ -406,9 +464,9 @@ pub fn execute_infobase_snapshot(
     );
     result.published = true;
     result.target_state = if publication_outcome.previous_target_present {
-        ExportTargetState::Replaced
+        InfobaseTargetState::Replaced
     } else {
-        ExportTargetState::Created
+        InfobaseTargetState::Created
     };
     result.mark_succeeded();
     if let Some(warning) = publication_outcome.cleanup_warning {
@@ -437,16 +495,20 @@ pub(crate) fn validate_restore_request(
     request: &RestoreInfobaseSnapshotRequest,
 ) -> Result<(), AppError> {
     validate_output_suffix(&request.input, "dt")?;
-    let metadata = std::fs::symlink_metadata(&request.input).map_err(|error| {
+    validate_transfer_input(&request.input)
+}
+
+pub(crate) fn validate_transfer_input(input: &Path) -> Result<(), AppError> {
+    let metadata = std::fs::symlink_metadata(input).map_err(|error| {
         AppError::Validation(format!(
             "--input '{}' is not readable: {error}",
-            request.input.display()
+            input.display()
         ))
     })?;
     if !metadata.file_type().is_file() || metadata.len() == 0 {
         return Err(AppError::Validation(format!(
             "--input '{}' is not a non-empty regular file",
-            request.input.display()
+            input.display()
         )));
     }
     Ok(())
@@ -533,7 +595,23 @@ pub fn preview_infobase_restore(
 /// There is no staging step here, unlike an export: the provider writes straight into
 /// the infobase, so the target mode checked during provider selection is the only
 /// protection the caller gets, and it is checked again after the workspace lock.
+///
+/// Квитанция ответа называет точку входа сессии агента, если исполнение шло через неё.
+#[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
 pub fn execute_infobase_restore(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    request: &RestoreInfobaseSnapshotRequest,
+    prepared: &PreparedTransferProvider,
+) -> UseCaseResult<RestoreInfobaseSnapshotResult> {
+    stamp_session(
+        run_infobase_restore(context, config, request, prepared),
+        context,
+    )
+}
+
+#[allow(clippy::result_large_err)] // Failure payload preserves the typed AI-facing result.
+fn run_infobase_restore(
     context: &ExecutionContext,
     config: &AppConfig,
     request: &RestoreInfobaseSnapshotRequest,
@@ -576,15 +654,24 @@ pub fn execute_infobase_restore(
         prepared.provider,
         prepared.executable.as_deref(),
         &request.input,
+        request.target_mode,
     ) {
         Ok(platform_result) => platform_result,
-        Err(error) => {
+        Err(failure) => {
             // Базу мог тронуть только исполнитель, получивший работу. Отказ до неё — отмена
             // до запуска, исполнитель, которого не собрать, — оставляет цель как была.
             if context.work().given() {
-                result.target_state = ExportTargetState::Uncertain;
+                result.target_state = InfobaseTargetState::Uncertain;
                 record_uncertain_target_warning(&mut result.warnings, result.target_state);
             }
+            // Отмена, отложенная до конца критической фазы, названа и у неудачи — как на
+            // пути Конфигуратора ниже, в том же порядке предупреждений.
+            let error = failure.record_into(
+                ExecutionInterruptionPhase::ProviderCommand,
+                "infobase DT restore",
+                &mut result.execution,
+                &mut result.warnings,
+            );
             return Err(restore_failure(
                 context,
                 error,
@@ -593,16 +680,24 @@ pub fn execute_infobase_restore(
             ));
         }
     };
-    if let Err(error) = validate_platform_success(&platform_result) {
+    let credentials: Vec<_> = [
+        config.infobase.user.as_deref(),
+        config.infobase.password.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Err(error) = validate_platform_success(&platform_result, "restore", &credentials) {
         // The provider may have replaced part of the data before failing, and nothing
         // here can tell how much, so the target state is reported as uncertain.
-        result.target_state = ExportTargetState::Uncertain;
+        result.target_state = InfobaseTargetState::Uncertain;
         record_uncertain_target_warning(&mut result.warnings, result.target_state);
         // Отмена, отложенная до конца критической фазы, названа и у неудачной загрузки:
         // оператор просил остановить, и ответ говорит, почему его не послушали.
-        record_deferred_process_interruption(
-            &platform_result,
+        record_deferral(
+            ExecutionInterruptionPhase::ProviderCommand,
             "infobase DT restore",
+            platform_result.process.interruption,
             &mut result.execution,
             &mut result.warnings,
         );
@@ -621,17 +716,18 @@ pub fn execute_infobase_restore(
         )
         .with_target(request.input.display().to_string()),
     );
-    record_deferred_process_interruption(
-        &platform_result,
+    record_deferral(
+        ExecutionInterruptionPhase::ProviderCommand,
         "infobase DT restore",
+        platform_result.process.interruption,
         &mut result.execution,
         &mut result.warnings,
     );
     result.restored = true;
     result.target_state = if target_present {
-        ExportTargetState::Replaced
+        InfobaseTargetState::Replaced
     } else {
-        ExportTargetState::Created
+        InfobaseTargetState::Created
     };
     result.mark_succeeded();
     Ok(result)
@@ -649,43 +745,108 @@ fn observe_target_infobase(config: &AppConfig) -> Result<bool, AppError> {
     Ok(Path::new(file_path).join("1Cv8.1CD").is_file())
 }
 
-fn run_restore_provider(
+pub(crate) fn run_restore_provider(
     context: &ExecutionContext,
     config: &AppConfig,
     provider: Provider,
     executable: Option<&Path>,
     source_file: &Path,
-) -> Result<PlatformCommandResult, AppError> {
+    target_mode: RestoreTargetMode,
+) -> Result<PlatformCommandResult, CommandFailure> {
     match provider {
         // Исполнитель без адаптера: отказ, а не паника — строка матрицы опередила код.
-        other @ (Provider::IbcmdRs | Provider::Webinst) => {
-            Err(crate::use_cases::unimplemented_provider(
+        other @ (Provider::IbcmdRs | Provider::Webinst) => Err(CommandFailure::without_deferral(
+            crate::use_cases::unimplemented_provider(
                 crate::domain::capability::Operation::InfobaseRestore,
                 other,
-            ))
-        }
+            ),
+        )),
         Provider::Agent => agent::restore_snapshot(context, config, executable, source_file),
         Provider::Designer => {
-            let executable = executable_of(executable)?;
-            let runner = crate::platform::process::ProcessExecutor;
-            let log = provider_log_path(config, "infobase-restore")?;
-            // Загрузка снимка подменяет базу целиком: фаза критическая, как у `restore-ib`
-            // агента. Снятый посреди записи Конфигуратор оставил бы базу в состоянии,
-            // которое не назовёт никто.
-            DesignerDsl::new(
-                executable.to_path_buf(),
-                config.v8_connection(),
-                &runner,
-                Some(log),
+            let executable = executable_of(executable).map_err(CommandFailure::without_deferral)?;
+            let (connection, window) =
+                if context.command() == crate::use_cases::context::CommandName::InfobaseRestore {
+                    designer_transfer_connection(context, config)
+                        .map_err(CommandFailure::without_deferral)?
+                } else {
+                    (config.v8_connection(), None)
+                };
+            if let Some(window) = &window {
+                window
+                    .start_restore()
+                    .map_err(CommandFailure::without_deferral)?;
+            }
+            let result = run_designer_restore(
+                config,
+                connection,
+                executable,
+                source_file,
+                target_mode,
                 context.process_policy(InterruptionSafetyClass::CriticalNonAbortable, None),
-            )
-            .restore_infobase(source_file)
-            .map_err(AppError::from)
+            );
+            let confirmed = result
+                .as_ref()
+                .is_ok_and(|result| result.process.outcome().is_ok());
+            if let Some(window) = window.filter(|_| confirmed || !context.work().given()) {
+                if let Err(error) = window.confirm_restore_finished() {
+                    if result.is_ok() {
+                        return Err(CommandFailure::without_deferral(error));
+                    }
+                    tracing::warn!(%error, "could not clear the restore recovery record");
+                }
+            }
+            result
         }
-        Provider::Ibcmd => Err(AppError::capability(
-            "IBCMD DT restore is experimental and cannot be dispatched".to_owned(),
-        )),
+        Provider::Ibcmd => {
+            let executable = executable_of(executable).map_err(CommandFailure::without_deferral)?;
+            let runner = crate::platform::process::ProcessExecutor;
+            crate::use_cases::dump_config::helpers::build_ibcmd_dsl(
+                context,
+                config,
+                executable,
+                &runner,
+                InterruptionSafetyClass::CriticalNonAbortable,
+            )
+            .and_then(|dsl| {
+                dsl.restore_infobase(source_file, target_mode)
+                    .map_err(AppError::from)
+            })
+            .map_err(CommandFailure::without_deferral)
+        }
     }
+}
+
+pub(crate) fn run_designer_restore(
+    config: &AppConfig,
+    mut connection: crate::platform::connection::V8Connection,
+    executable: &Path,
+    source_file: &Path,
+    target_mode: RestoreTargetMode,
+    policy: crate::platform::process::ProcessExecutionPolicy,
+) -> Result<PlatformCommandResult, CommandFailure> {
+    let runner = crate::platform::process::ProcessExecutor;
+    let log =
+        provider_log_path(config, "infobase-restore").map_err(CommandFailure::without_deferral)?;
+    // При создании файловой ИБ пользователи появятся только после загрузки DT.
+    if target_mode == RestoreTargetMode::Create && connection.file_path().is_some() {
+        connection.user = None;
+        connection.password = None;
+        connection.use_file_arg_for_spaced_path();
+    }
+    // Загрузка снимка подменяет базу целиком: фаза критическая, как у `restore-ib`
+    // агента. Снятый посреди записи Конфигуратор оставил бы базу в состоянии,
+    // которое не назовёт никто.
+    DesignerDsl::new(
+        executable.to_path_buf(),
+        connection,
+        &runner,
+        Some(log),
+        policy,
+    )
+    .restore_infobase(source_file)
+    // Отказ раннера фактом отсрочки не владеет: процесс, отложивший отмену,
+    // отвечает результатом, а не ошибкой.
+    .map_err(|error| CommandFailure::without_deferral(AppError::from(error)))
 }
 
 fn restore_failure(
@@ -706,7 +867,19 @@ pub(crate) fn validate_configuration_output(
     validate_output_suffix(output, subject.artifact_kind().file_extension())
 }
 
+/// Снимок базы пишется только в `.dt`. Пакет конфигурации — работа соседней команды, и
+/// отказ называет её, а не одно лишь ожидаемое расширение.
 pub(crate) fn validate_snapshot_output(output: &Path) -> Result<(), AppError> {
+    let package = output
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| value.eq_ignore_ascii_case("cf") || value.eq_ignore_ascii_case("cfe"));
+    if let Some(suffix) = package {
+        return Err(AppError::Validation(format!(
+            "output '{}' must have .dt suffix: infobase dump writes a transfer file of the whole infobase, a .{suffix} configuration package is taken by `download`",
+            output.display()
+        )));
+    }
     validate_output_suffix(output, "dt")
 }
 
@@ -714,9 +887,10 @@ pub(crate) fn validate_configuration_request(
     request: &ExportConfigurationPackageRequest,
 ) -> Result<(), AppError> {
     if let ConfigurationSubject::Extension { name } = &request.subject {
-        if !valid_platform_identifier(name) {
+        if !name.split('.').all(is_extension_identifier) {
             return Err(AppError::Validation(
-                "--extension must be a non-empty 1C identifier".to_owned(),
+                "--extension must be a 1C identifier or a dot-separated sequence of 1C identifiers"
+                    .to_owned(),
             ));
         }
     }
@@ -734,28 +908,20 @@ fn validate_output_suffix(output: &Path, expected: &str) -> Result<(), AppError>
     )))
 }
 
-fn export_failure_state(state: PublicationFailureState) -> ExportTargetState {
+fn export_failure_state(state: PublicationFailureState) -> InfobaseTargetState {
     match state {
-        PublicationFailureState::Unchanged => ExportTargetState::Unchanged,
-        PublicationFailureState::Restored => ExportTargetState::Restored,
-        PublicationFailureState::Uncertain => ExportTargetState::Uncertain,
+        PublicationFailureState::Unchanged => InfobaseTargetState::Unchanged,
+        PublicationFailureState::Restored => InfobaseTargetState::Restored,
+        PublicationFailureState::Uncertain => InfobaseTargetState::Uncertain,
     }
 }
 
-fn record_uncertain_target_warning(warnings: &mut Vec<String>, state: ExportTargetState) {
-    if state == ExportTargetState::Uncertain {
+fn record_uncertain_target_warning(warnings: &mut Vec<String>, state: InfobaseTargetState) {
+    if state == InfobaseTargetState::Uncertain {
         warnings.push(
             "publication rollback failed; the output target requires manual inspection".to_owned(),
         );
     }
-}
-
-fn valid_platform_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_alphabetic())
-        && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
 }
 
 pub fn prepare_configuration_export(
@@ -773,7 +939,10 @@ pub fn prepare_configuration_export(
         ));
     }
 
-    match select_provider(context, config, InfobaseTransferIntent::Configuration) {
+    let intent = InfobaseTransferIntent::Configuration {
+        state: request.state,
+    };
+    match select_provider(context, config, intent) {
         Ok(prepared) => Ok(prepared),
         Err((error, receipt)) => {
             let result = ExportConfigurationPackageResult::new(request.clone(), Some(receipt));
@@ -862,18 +1031,24 @@ pub fn preview_infobase_snapshot(
 
 #[derive(Debug, Clone, Copy)]
 enum InfobaseTransferIntent {
-    Configuration,
+    Configuration { state: ConfigurationState },
     Snapshot,
     SnapshotRestore { expects_absent_target: bool },
 }
 
 impl InfobaseTransferIntent {
-    const fn operation(self) -> crate::domain::capability::Operation {
-        use crate::domain::capability::Operation;
+    const fn operation(self) -> Operation {
         match self {
-            Self::Configuration => Operation::ConfigurationExport,
+            Self::Configuration { .. } => Operation::ConfigurationExport,
             Self::Snapshot => Operation::InfobaseDump,
             Self::SnapshotRestore { .. } => Operation::InfobaseRestore,
+        }
+    }
+
+    const fn configuration_state(self) -> Option<ConfigurationState> {
+        match self {
+            Self::Configuration { state } => Some(state),
+            Self::Snapshot | Self::SnapshotRestore { .. } => None,
         }
     }
 }
@@ -883,158 +1058,193 @@ fn select_provider(
     config: &AppConfig,
     intent: InfobaseTransferIntent,
 ) -> Result<PreparedTransferProvider, (AppError, ProviderReceipt)> {
-    use crate::domain::capability::SkippedProvider;
+    use crate::use_cases::provider_selection::{
+        no_adapter, no_executor, nobody_ready, utilities_of, without_a_way, UtilityRefusal,
+    };
 
     // Кандидаты приходят из матрицы: переопределение — один исполнитель без отката,
-    // умолчание — цепочка, из которой берётся первый готовый.
-    let plan = config.provider_plan(intent.operation());
-    if plan.candidates().is_empty() {
+    // умолчание — цепочка, из которой берётся первый готовый. Исполнителя вне матрицы
+    // сюда не пускает проверка настроек, а реализованность каждого держит
+    // `domain::capability`: второго мнения о ней здесь нет.
+    let operation = intent.operation();
+    let plan = config.provider_plan(operation);
+    let maintenance = maintenance_code(context).is_some();
+    if maintenance
+        && (config.target_kind() != crate::domain::capability::TargetKind::Cluster
+            || matches!(
+                intent,
+                InfobaseTransferIntent::SnapshotRestore {
+                    expects_absent_target: true
+                }
+            ))
+    {
         return Err((
-            AppError::capability(format!(
-                "no executor implements {} on a {} target",
-                intent.operation(),
-                config.target_kind().as_str()
-            )),
+            AppError::Validation(
+                "maintenance transfers require an existing cluster infobase".to_owned(),
+            ),
             plan.receipt_for_nobody(Vec::new()),
         ));
     }
+    let (plan, mut skipped) = match intent {
+        InfobaseTransferIntent::Configuration {
+            state: ConfigurationState::Database,
+        } => database_configuration_plan(config, plan)?,
+        InfobaseTransferIntent::Configuration {
+            state: ConfigurationState::Working,
+        }
+        | InfobaseTransferIntent::Snapshot
+        | InfobaseTransferIntent::SnapshotRestore { .. } => (plan, Vec::new()),
+    };
+    if plan.candidates().is_empty() {
+        return Err((
+            no_executor(config, operation),
+            plan.receipt_for_nobody(skipped),
+        ));
+    }
     let mut utilities = PlatformUtilities::from_config(config);
-    let mut skipped: Vec<SkippedProvider> = Vec::new();
-    let mut has_implemented = false;
+    let mut refused = UtilityRefusal::default();
 
     for provider in plan.candidates() {
         if let Some(error) = pending_interruption_error(context, "during provider selection") {
             let receipt = plan.receipt_for_nobody(skipped);
             return Err((error, receipt));
         }
-        let (implementation, implementation_reason) = capability(intent, provider);
-        // Экспериментальный адаптер доступен только переопределением: в цепочку умолчаний
-        // он не входит, а названный явно — пробуется, потому что за этим и назвали.
-        let named_explicitly = matches!(
-            plan,
-            crate::domain::capability::ProviderPlan::Override { .. }
-        );
-        // У автономного сервера шлюз — единственный исполнитель: он не эксперимент, а
-        // строка матрицы (`GATE_ONLY`), и в цепочку входит сам.
-        let gate_only = provider == Provider::Agent && config.infobase.standalone.is_some();
-        // Развилка недостижима и оставлена поясом: цепочка умолчаний отфильтрована по
-        // `Implemented`, а названный ключом исполнитель проходит по `named_explicitly`.
-        // Настоящий отказ по неверному ключу даёт проверка настроек — у экспортного
-        // семейства её нет, и это разбирается в #272.
-        if implementation == Implementation::Experimental && !named_explicitly && !gate_only {
+        if maintenance && provider != Provider::Designer {
             skipped.push(SkippedProvider {
                 provider,
-                reason: implementation_reason.to_owned(),
+                reason: "maintenance transfers require the one-shot Designer provider".to_owned(),
             });
             continue;
         }
-        has_implemented = true;
-
-        let utility = provider_utility(config, provider);
-        match readiness(config, &mut utilities, intent, provider, utility) {
+        if let Some(skip) = without_a_way(config, operation, provider) {
+            skipped.push(skip);
+            continue;
+        }
+        let Some(needed) = utilities_of(provider, config) else {
+            skipped.push(no_adapter(provider, operation));
+            continue;
+        };
+        // Исполнителю переноса нужна не больше чем одна утилита: первая из его списка.
+        debug_assert!(
+            needed.len() <= 1,
+            "a transfer executor needs at most one utility, {provider} needs {needed:?}"
+        );
+        let utility = needed.first().copied();
+        match readiness(
+            config,
+            &mut utilities,
+            &mut refused,
+            intent,
+            provider,
+            utility,
+        ) {
             Ok(executable) => {
+                // IBCMD для DT доступен только по явному ключу, без запасного исполнителя.
+                if provider == Provider::Ibcmd
+                    && matches!(
+                        intent,
+                        InfobaseTransferIntent::Snapshot
+                            | InfobaseTransferIntent::SnapshotRestore { .. }
+                    )
+                {
+                    if let Some(error) = dt_transfer_refusal() {
+                        skipped.push(SkippedProvider {
+                            provider,
+                            reason: error.to_string(),
+                        });
+                        return Err((AppError::from(error), plan.receipt_for_nobody(skipped)));
+                    }
+                }
+                crate::use_cases::provider_selection::release_for_another_executor(
+                    config, operation, provider,
+                );
                 let receipt = plan.receipt_for(provider, skipped);
                 return Ok(PreparedTransferProvider {
                     receipt,
                     provider,
                     executable,
+                    configuration_state: intent.configuration_state(),
                 });
             }
-            Err(reason) => skipped.push(SkippedProvider {
-                provider,
-                reason: format!("{implementation_reason}; {reason}"),
-            }),
+            Err(reason) => skipped.push(SkippedProvider { provider, reason }),
         }
     }
 
-    let reason = skipped
+    let error = nobody_ready(config, &plan, &skipped, refused);
+    Err((error, plan.receipt_for_nobody(skipped)))
+}
+
+/// План `download --state db`: из цепочки умолчаний остаются те, кто выгружает
+/// конфигурацию базы данных (`domain::capability::exports_database_configuration`), в её
+/// порядке; прочие сразу попадают в пропущенные с причиной. Ключ `providers.download`,
+/// назначивший того, кто её не выгружает, и цель, у которой в цепочке таких нет,
+/// отказывают до выбора — до запуска платформы и до сессии агента.
+fn database_configuration_plan(
+    config: &AppConfig,
+    plan: ProviderPlan,
+) -> Result<(ProviderPlan, Vec<SkippedProvider>), (AppError, ProviderReceipt)> {
+    let operation = Operation::ConfigurationExport;
+    let (exporters, unable): (Vec<Provider>, Vec<Provider>) = plan
+        .candidates()
+        .into_iter()
+        .partition(|provider| exports_database_configuration(*provider));
+    let skipped = unable
+        .into_iter()
+        .map(|provider| SkippedProvider {
+            provider,
+            reason: format!(
+                "{provider} has no command for the database configuration that {operation} --state db takes"
+            ),
+        })
+        .collect::<Vec<_>>();
+    if !exporters.is_empty() {
+        let plan = match plan {
+            ProviderPlan::Override { .. } => plan,
+            ProviderPlan::Default { .. } => ProviderPlan::Default { chain: exporters },
+        };
+        return Ok((plan, skipped));
+    }
+    let unable = skipped
         .iter()
-        .map(|entry| format!("{}: {}", entry.provider.as_str(), entry.reason))
+        .map(|entry| entry.provider.as_str())
         .collect::<Vec<_>>()
-        .join("; ");
-    let receipt = plan.receipt_for_nobody(skipped);
-    let error = if has_implemented {
-        AppError::EnvironmentUnavailable(reason)
-    } else {
-        AppError::capability(reason)
+        .join(" and ");
+    let named = database_configuration_exporters()
+        .map(Provider::as_str)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let verb = if skipped.len() == 1 { "has" } else { "have" };
+    let reason = format!(
+        "{operation} --state db takes the database configuration, which only {named} exports: {unable} {verb} no command for it"
+    );
+    let refusal = match &plan {
+        ProviderPlan::Override { provider, file } => format!(
+            "{reason}; providers.{operation} in {file} assigns {provider}: remove the key or assign {named}"
+        ),
+        // Цепочка без экспортёров бывает только у автономного сервера, которому прямой шлюз
+        // не объявлен: выход — объявить его или выгрузить рабочую конфигурацию.
+        ProviderPlan::Default { .. } => {
+            let declare = database_configuration_exporters()
+                .find_map(|provider| {
+                    config
+                        .missing_way(Operation::ConfigurationExport, provider)
+                        .map(|way| format!("{}, or ", way.undeclared(provider)))
+                })
+                .unwrap_or_default();
+            format!(
+                "{reason}; a {} target as declared serves {operation} only through the agent: {declare}omit --state db to export the working configuration",
+                config.target_kind().as_str()
+            )
+        }
     };
-    Err((error, receipt))
-}
-
-/// Есть ли у переноса адаптер под этого исполнителя, и словами — почему.
-///
-/// Улику эта таблица не называет: её держит `domain::capability`, и второго мнения о ней
-/// здесь быть не должно. Прежде называла — и расходилась с доменом в пяти строках из
-/// девяти, а читателя у значения не было ни одного. Сама таблица уходит в #272 вместе с
-/// проверкой настроек, которой у экспортного семейства нет.
-fn capability(
-    intent: InfobaseTransferIntent,
-    provider: Provider,
-) -> (Implementation, &'static str) {
-    match (intent, provider) {
-        (InfobaseTransferIntent::Configuration, Provider::Designer) => (
-            Implementation::Implemented,
-            "Designer CF/CFE adapter is implemented from the documented batch contract",
-        ),
-        (InfobaseTransferIntent::Configuration, Provider::Ibcmd) => (
-            Implementation::Implemented,
-            "IBCMD CF/CFE adapter is implemented from the documented config-save contract",
-        ),
-        (InfobaseTransferIntent::Snapshot, Provider::Designer) => (
-            Implementation::Implemented,
-            "Designer DT adapter is implemented from the documented batch contract",
-        ),
-        (InfobaseTransferIntent::Snapshot, Provider::Ibcmd) => (
-            Implementation::Experimental,
-            "IBCMD DT export is disabled until an exclusive-access preflight is implemented",
-        ),
-        (InfobaseTransferIntent::SnapshotRestore { .. }, Provider::Designer) => (
-            Implementation::Implemented,
-            "Designer DT restore is implemented and was verified against a live 8.3.27 file infobase",
-        ),
-        (InfobaseTransferIntent::SnapshotRestore { .. }, Provider::Ibcmd) => (
-            Implementation::Experimental,
-            "IBCMD DT restore runs but stays experimental until an exclusive-access preflight is implemented",
-        ),
-        (InfobaseTransferIntent::Configuration, Provider::Agent) => (
-            Implementation::Experimental,
-            "agent CF/CFE export runs `config dump-cfg` in the agent session; named by providers.* only",
-        ),
-        (InfobaseTransferIntent::Snapshot, Provider::Agent) => (
-            Implementation::Experimental,
-            "agent DT export runs `infobase-tools dump-ib`; named by providers.* only",
-        ),
-        (InfobaseTransferIntent::SnapshotRestore { .. }, Provider::Agent) => (
-            Implementation::Experimental,
-            "agent DT restore runs `infobase-tools restore-ib`; the agent drops the session afterwards",
-        ),
-        // Строка матрицы, опередившая код: исполнитель назван, адаптера у него нет.
-        (_, _) => (
-            Implementation::Experimental,
-            "no export adapter is implemented for this provider in this build of the runner",
-        ),
-    }
-}
-
-/// Утилита исполнителя; `None` — исполнителю на этой машине утилита не нужна.
-fn provider_utility(config: &AppConfig, provider: Provider) -> Option<UtilityType> {
-    match provider {
-        Provider::Designer => Some(UtilityType::V8),
-        // Управляемому агенту нужна платформа, чужому и шлюзу автономного сервера — ничего.
-        Provider::Agent if config.infobase.standalone.is_some() => None,
-        Provider::Agent => match config.tools.designer_agent.mode() {
-            Ok(crate::config::model::DesignerAgentMode::Attached { .. }) => None,
-            _ => Some(UtilityType::V8),
-        },
-        // Только Designer, Agent и ibcmd имеют адаптер. Остальных сюда не пускает
-        // проверка настроек, отвергающая ключ без строки в матрице.
-        _ => Some(UtilityType::Ibcmd),
-    }
+    let receipt = plan.receipt_for_nobody(skipped);
+    Err((AppError::capability(refusal), receipt))
 }
 
 fn readiness(
     config: &AppConfig,
     utilities: &mut PlatformUtilities,
+    refused: &mut crate::use_cases::provider_selection::UtilityRefusal,
     intent: InfobaseTransferIntent,
     provider: Provider,
     utility: Option<UtilityType>,
@@ -1055,6 +1265,16 @@ fn readiness(
         }
     } else {
         match intent {
+            // Сессия агента открывается к базе проекта, а `--create` ждёт, что базы ещё
+            // нет: агент такую цель не обслуживает, и цепочка идёт к следующему.
+            InfobaseTransferIntent::SnapshotRestore {
+                expects_absent_target: true,
+            } if provider == Provider::Agent => {
+                return Err(
+                    "the agent restores the infobase its session opens, and --create expects no infobase yet"
+                        .to_owned(),
+                );
+            }
             InfobaseTransferIntent::SnapshotRestore {
                 expects_absent_target: true,
             } => validate_restore_target_connection(config)?,
@@ -1065,13 +1285,20 @@ fn readiness(
         IbcmdConnection::from_infobase(&config.infobase)
             .map_err(|error| format!("connection is not ready for IBCMD: {error}"))?;
     }
-    match utility {
-        Some(utility) => utilities
-            .locate(utility)
-            .map(|location| Some(location.path))
-            .map_err(|error| format!("environment is not ready: {error}")),
-        None => Ok(None),
+    let Some(utility) = utility else {
+        return Ok(None);
+    };
+    let location = utilities
+        .locate(utility)
+        .map_err(|error| refused.not_ready(error))?;
+    if provider == Provider::Agent
+        && matches!(intent, InfobaseTransferIntent::SnapshotRestore { .. })
+    {
+        if let Some(reason) = agent::restore_blocked_by_a_question(&location) {
+            return Err(reason);
+        }
     }
+    Ok(Some(location.path))
 }
 
 fn validate_file_infobase_readiness(config: &AppConfig) -> Result<(), String> {
@@ -1175,48 +1402,27 @@ fn record_execution_failure(
     let message = error.to_string();
     // Отмену и её место называет ошибка: безопасная точка — `command_boundary`, где бы её
     // ни проверили, оборванная работа исполнителя — фаза шага.
-    if let Some(details) = cancellation_record(error, phase.interruption_phase(), &message) {
-        execution.status = ExecutionStatus::Cancelled;
-        execution
-            .errors
-            .push(ExecutionError::new("cancelled", message));
-        execution.interruptions.push(details);
+    if let Some(at) = error.cancellation() {
+        record_cancellation(execution, at, phase.interruption_phase(), message);
         return;
     }
     let mut interruption_details = None;
     let (status, code) = match process_error(error) {
         Some(ProcessError::TimedOut { .. }) => {
-            interruption_details = Some(process_interruption_details(
-                ProcessInterruptionReason::TimedOut,
-                phase.interruption_phase(),
-                false,
-                &message,
-            ));
+            interruption_details = Some(timed_out_record(phase.interruption_phase(), &message));
             (ExecutionStatus::TimedOut, "timed_out")
         }
-        _ => match error {
-            // Сюда `timed_out` приходит только от шага — например от завершения
-            // агентской сессии, у которого предел свой. Срок команды его дать не может,
-            // поэтому улика записывается как процессная, а не командная.
-            AppError::TimedOut(_) => {
-                interruption_details = Some(process_interruption_details(
-                    ProcessInterruptionReason::TimedOut,
-                    phase.interruption_phase(),
-                    false,
-                    &message,
-                ));
-                (ExecutionStatus::TimedOut, "timed_out")
+        // Сюда `timed_out` вне процесса приходит только от шага — например от завершения
+        // агентской сессии, у которого предел свой. Срок команды его дать не может, поэтому
+        // улика записывается как процессная, а не командная. Код шага и статус прочих
+        // отказов выводятся из рода отказа — единственного отображения `AppError` в код.
+        _ => {
+            let kind = UseCaseErrorKind::of(error);
+            if kind == UseCaseErrorKind::TimedOut {
+                interruption_details = Some(timed_out_record(phase.interruption_phase(), &message));
             }
-            AppError::CapabilityUnavailable(_) => {
-                (ExecutionStatus::Failed, "capability_unavailable")
-            }
-            AppError::EnvironmentUnavailable(_) => {
-                (ExecutionStatus::Failed, "environment_unavailable")
-            }
-            AppError::WorkspaceBusy(_) => (ExecutionStatus::Failed, "workspace_busy"),
-            AppError::InvalidOutput(_) => (ExecutionStatus::InvalidOutput, "invalid_output"),
-            _ => (ExecutionStatus::Failed, execution_error_code(error)),
-        },
+            (kind.execution_status(), kind.execution_step_code())
+        }
     };
     execution.status = status;
     execution.errors.push(ExecutionError::new(code, message));
@@ -1233,45 +1439,8 @@ fn process_error(error: &AppError) -> Option<&ProcessError> {
     }
 }
 
-fn execution_error_code(error: &AppError) -> &'static str {
-    match error {
-        AppError::Validation(_)
-        | AppError::ValidationIbcmd(_)
-        | AppError::ValidationIbcmdContext { .. }
-        | AppError::Config(_)
-        | AppError::ConfigContext { .. } => "invalid_argument",
-        AppError::CapabilityUnavailable(_) => "capability_unavailable",
-        AppError::EnvironmentUnavailable(_) => "environment_unavailable",
-        AppError::WorkspaceBusy(_) => "workspace_busy",
-        AppError::TimedOut(_) => "timed_out",
-        AppError::InvalidOutput(_) => "invalid_output",
-        AppError::Runtime(_) => "runtime_failure",
-        _ => "platform_failure",
-    }
-}
-
-fn record_deferred_process_interruption(
-    platform_result: &PlatformCommandResult,
-    completed_action: &str,
-    execution: &mut ExecutionOutcome<()>,
-    warnings: &mut Vec<String>,
-) {
-    if let Some((warning, details)) = deferred_process_interruption(
-        ExecutionInterruptionPhase::ProviderCommand,
-        completed_action,
-        platform_result,
-    ) {
-        execution.interruptions.push(details);
-        warnings.push(warning);
-    }
-}
-
 fn resolve_output(config: &AppConfig, requested: &Path) -> Result<ResolvedOutput, AppError> {
-    let requested = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        config.base_path.join(requested)
-    };
+    let requested = crate::support::path::resolve_from(&config.base_path, requested);
     let canonical = nearest_existing_canonical_path(&requested).map_err(|error| {
         AppError::Runtime(format!(
             "failed to canonicalize output '{}': {error}",
@@ -1495,17 +1664,19 @@ fn run_configuration_provider(
                 context,
                 config,
                 executable,
-                state,
                 extension,
                 staging_path,
-            );
+            )
+            // Выгрузка критических команд не ведёт, отложенной отмены у её сессии не бывает.
+            .map_err(|failure| failure.into_error("configuration export"));
         }
         Provider::Designer => {
             let executable = executable_of(executable)?;
             let log = provider_log_path(config, "configuration-export")?;
+            let (connection, _window) = designer_transfer_connection(context, config)?;
             let dsl = DesignerDsl::new(
                 executable.to_path_buf(),
-                config.v8_connection(),
+                connection,
                 &runner,
                 Some(log),
                 context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
@@ -1518,22 +1689,13 @@ fn run_configuration_provider(
         }
         Provider::Ibcmd => {
             let executable = executable_of(executable)?;
-            let connection =
-                IbcmdConnection::from_infobase(&config.infobase).map_err(AppError::from)?;
-            let data_path = config.work_path.join("ibcmd-data");
-            std::fs::create_dir_all(&data_path).map_err(|error| {
-                AppError::Runtime(format!(
-                    "failed to create IBCMD data directory '{}': {error}",
-                    data_path.display()
-                ))
-            })?;
-            IbcmdDsl::new(
-                executable.to_path_buf(),
-                connection,
+            crate::use_cases::dump_config::helpers::build_ibcmd_dsl(
+                context,
+                config,
+                executable,
                 &runner,
-                context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
-            )
-            .with_data_path(data_path)
+                InterruptionSafetyClass::GracefulThenKill,
+            )?
             .config_save(
                 staging_path,
                 state == ConfigurationState::Database,
@@ -1545,7 +1707,7 @@ fn run_configuration_provider(
     Ok(result)
 }
 
-fn run_snapshot_provider(
+pub(crate) fn run_snapshot_provider(
     context: &ExecutionContext,
     config: &AppConfig,
     provider: Provider,
@@ -1560,14 +1722,22 @@ fn run_snapshot_provider(
                 other,
             ))
         }
-        Provider::Agent => agent::export_snapshot(context, config, executable, staging_path),
+        // Выгрузка критических команд не ведёт, отложенной отмены у её сессии не бывает.
+        Provider::Agent => agent::export_snapshot(context, config, executable, staging_path)
+            .map_err(|failure| failure.into_error("infobase DT export")),
         Provider::Designer => {
             let executable = executable_of(executable)?;
             let runner = crate::platform::process::ProcessExecutor;
             let log = provider_log_path(config, "infobase-dump")?;
+            let (connection, _window) =
+                if context.command() == crate::use_cases::context::CommandName::InfobaseDump {
+                    designer_transfer_connection(context, config)?
+                } else {
+                    (config.v8_connection(), None)
+                };
             DesignerDsl::new(
                 executable.to_path_buf(),
-                config.v8_connection(),
+                connection,
                 &runner,
                 Some(log),
                 context.process_policy(InterruptionSafetyClass::GracefulThenKill, None),
@@ -1575,9 +1745,54 @@ fn run_snapshot_provider(
             .dump_infobase(staging_path)
             .map_err(AppError::from)
         }
-        Provider::Ibcmd => Err(AppError::capability(
-            "IBCMD DT export is experimental and cannot be dispatched".to_owned(),
-        )),
+        Provider::Ibcmd => {
+            let executable = executable_of(executable)?;
+            let runner = crate::platform::process::ProcessExecutor;
+            crate::use_cases::dump_config::helpers::build_ibcmd_dsl(
+                context,
+                config,
+                executable,
+                &runner,
+                InterruptionSafetyClass::GracefulThenKill,
+            )?
+            .dump_infobase(staging_path)
+            .map_err(AppError::from)
+        }
+    }
+}
+
+fn designer_transfer_connection(
+    context: &ExecutionContext,
+    config: &AppConfig,
+) -> Result<
+    (
+        crate::platform::connection::V8Connection,
+        Option<super::sessions::MaintenanceTransfer>,
+    ),
+    AppError,
+> {
+    let mut connection = config.v8_connection();
+    let Some(code) = maintenance_code(context) else {
+        return Ok((connection, None));
+    };
+    let code = code
+        .into_string()
+        .map_err(|_| AppError::Validation("invalid maintenance code encoding".to_owned()))?;
+    let window = super::sessions::verify_transfer_code(context, config, &code)?;
+    if !connection.add_designer_maintenance_code(code) {
+        return Err(AppError::Validation(
+            "maintenance transfers require a single server address without extra connection arguments"
+                .to_owned(),
+        ));
+    }
+    Ok((connection, Some(window)))
+}
+
+fn maintenance_code(context: &ExecutionContext) -> Option<std::ffi::OsString> {
+    if context.transport() == crate::use_cases::context::ExecutionTransport::Cli {
+        std::env::var_os(crate::platform::secrets::MAINTENANCE_CODE_ENV)
+    } else {
+        None
     }
 }
 
@@ -1594,16 +1809,26 @@ fn provider_log_path(config: &AppConfig, stem: &str) -> Result<PathBuf, AppError
         .map_err(|error| AppError::Runtime(format!("failed to create platform logs dir: {error}")))
 }
 
-fn validate_platform_success(result: &PlatformCommandResult) -> Result<(), AppError> {
-    if result.process.exit_code != 0 {
-        let mut details = vec![format!(
-            "platform export failed with exit code {}",
-            result.process.exit_code
-        )];
-        append_platform_diagnostic(&mut details, "stdout", &result.process.stdout);
-        append_platform_diagnostic(&mut details, "stderr", &result.process.stderr);
+/// Форматирует отказ, скрывая известные реквизиты в диагностике переноса базы.
+fn validate_platform_success(
+    result: &PlatformCommandResult,
+    operation: &str,
+    secrets: &[&str],
+) -> Result<(), AppError> {
+    if let Err(code) = result.process.outcome() {
+        let mut details = vec![format!("platform {operation} failed with exit code {code}")];
+        let mut append = |label, value: &str| {
+            if secrets.iter().any(|secret| !secret.is_empty()) {
+                let masked = crate::platform::secrets::mask_text(value, secrets);
+                append_platform_diagnostic(&mut details, label, &masked);
+            } else {
+                append_platform_diagnostic(&mut details, label, value);
+            }
+        };
+        append("stdout", &result.process.stdout);
+        append("stderr", &result.process.stderr);
         if let Some(log) = result.platform_log.as_deref() {
-            append_platform_diagnostic(&mut details, "platform log", log);
+            append("platform log", log);
         }
         if let Some(error) = result.platform_log_read_error.as_deref() {
             append_platform_diagnostic(&mut details, "platform log read error", error);
@@ -1623,7 +1848,7 @@ fn append_platform_diagnostic(details: &mut Vec<String>, label: &str, value: &st
     }
 }
 
-fn validate_platform_artifact(staging_path: &Path) -> Result<(), AppError> {
+pub(crate) fn validate_platform_artifact(staging_path: &Path) -> Result<(), AppError> {
     let metadata = std::fs::symlink_metadata(staging_path).map_err(|error| {
         AppError::InvalidOutput(format!(
             "provider did not produce export file '{}': {error}",
@@ -1641,32 +1866,36 @@ fn validate_platform_artifact(staging_path: &Path) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use crate::config::model::{
-        AppConfig, BuildConfig, InfobaseConfig, McpConfig, SourceFormat, TestsConfig, ToolsConfig,
+        AppConfig, InfobaseConfig, McpConfig, SourceFormat, TestsConfig, ToolsConfig,
     };
-    use crate::domain::capability::{Implementation, Provider};
+    use crate::domain::capability::Provider;
     use crate::domain::execution::{
         ExecutionInterruptionKind, ExecutionInterruptionPhase, ExecutionOutcome, ExecutionStatus,
     };
-    use crate::domain::infobase_export::ConfigurationSubject;
+    use crate::domain::infobase_export::{
+        ConfigurationSubject, ExportInfobaseSnapshotRequest, ExportInfobaseSnapshotResult,
+    };
+    use crate::platform::locator::{LocatorError, UtilityType};
     use crate::platform::process::ProcessError;
     use crate::support::error::AppError;
     use crate::use_cases::context::ExecutionContext;
-    use crate::use_cases::result::UseCaseErrorKind;
+    use crate::use_cases::result::{EnvironmentReason, UseCaseErrorKind};
 
     use super::{
-        acquire_target_lock, capability, cleanup_export_orphans, observe_locked_output,
+        acquire_target_lock, cleanup_export_orphans, observe_locked_output,
         record_execution_failure, resolve_output, revalidate_before_publish,
-        revalidate_output_observation, validate_configuration_output, validate_snapshot_output,
-        InfobaseTransferIntent, InfobaseTransferPhase, SNAPSHOT_COMMAND, TARGET_LOCK_WAIT,
+        revalidate_output_observation, snapshot_failure, validate_configuration_output,
+        validate_snapshot_output, InfobaseTransferPhase, SNAPSHOT_COMMAND, TARGET_LOCK_WAIT,
     };
 
     fn config(base: &Path, work: &Path) -> AppConfig {
         AppConfig {
+            local_path: base.join(".local"),
             base_path: base.to_path_buf(),
             work_path: work.to_path_buf(),
             format: SourceFormat::Designer,
@@ -1675,8 +1904,9 @@ mod tests {
             infobase: InfobaseConfig::file("File=/tmp/ib"),
             infobases: Default::default(),
             infobase_name: None,
+            working_copy: None,
+            project_file: crate::config::model::default_project_file(),
             source_sets: Vec::new(),
-            build: BuildConfig::default(),
             tools: ToolsConfig::default(),
             mcp: McpConfig::default(),
             tests: TestsConfig::default(),
@@ -1705,14 +1935,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_output_is_dt_and_ibcmd_remains_experimental() {
+    fn snapshot_output_is_dt() {
         assert!(validate_snapshot_output(Path::new("dist/base.dt")).is_ok());
         assert!(validate_snapshot_output(Path::new("dist/base.backup")).is_err());
-
-        let (designer, _) = capability(InfobaseTransferIntent::Snapshot, Provider::Designer);
-        assert_eq!(designer, Implementation::Implemented);
-        let (ibcmd, _) = capability(InfobaseTransferIntent::Snapshot, Provider::Ibcmd);
-        assert_eq!(ibcmd, Implementation::Experimental);
     }
 
     #[test]
@@ -1865,7 +2090,7 @@ mod tests {
         );
         let result = failure.payload.expect("typed payload");
         assert_eq!(result.execution.status, ExecutionStatus::Cancelled);
-        assert_eq!(result.execution.errors[0].code, "cancelled");
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&result.execution);
         // Прерывание замечено на безопасной точке команды; шаг выбора называет `steps[]`.
         let [interruption] = result.execution.interruptions.as_slice() else {
             panic!(
@@ -1882,6 +2107,123 @@ mod tests {
             failed.name,
             InfobaseTransferPhase::ProviderSelection.as_str()
         );
+    }
+
+    /// `download`, остановленный на безопасной точке выбора исполнителя, пишет остановку как
+    /// всякая форма: ошибка `cancelled` рядом с записью `command_boundary` (#319).
+    #[test]
+    fn a_download_stopped_at_provider_selection_names_the_cancellation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&base).expect("base");
+        let config = config(&base, &work);
+        let request = crate::domain::infobase_export::ExportConfigurationPackageRequest {
+            state: crate::domain::infobase_export::ConfigurationState::Working,
+            subject: crate::domain::infobase_export::ConfigurationSubject::Main,
+            output: base.join("main.cf"),
+        };
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let context = ExecutionContext::cli(
+            crate::use_cases::context::CommandName::InfobaseConfigurationExport,
+        )
+        .with_cancellation(cancellation);
+
+        let failure = super::prepare_configuration_export(&context, &config, &request)
+            .expect_err("an interrupted run must not pick a provider");
+
+        assert_eq!(
+            failure.error.kind(),
+            UseCaseErrorKind::Cancelled(crate::support::error::CancelledAt::Boundary)
+        );
+        let result = failure.payload.expect("typed payload");
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&result.execution);
+    }
+
+    #[test]
+    fn database_configuration_refusal_agrees_with_the_number_of_excluded_providers() {
+        use crate::domain::capability::{ProviderOrigin, ProviderPlan};
+
+        let config = config(Path::new("/project"), Path::new("/work"));
+        // IbcmdRs не входит в реальную цепочку download: синтетический план проверяет
+        // согласование отказа, не расширяя матрицу исполнителей.
+        for (chain, expected_reason) in [
+            (
+                vec![Provider::Agent],
+                "download --state db takes the database configuration, which only designer or ibcmd exports: agent has no command for it",
+            ),
+            (
+                vec![Provider::Agent, Provider::IbcmdRs],
+                "download --state db takes the database configuration, which only designer or ibcmd exports: agent and ibcmd-rs have no command for it",
+            ),
+        ] {
+            let (error, receipt) = super::database_configuration_plan(
+                &config,
+                ProviderPlan::Default { chain: chain.clone() },
+            )
+            .expect_err("a plan without database exporters must refuse");
+
+            let AppError::CapabilityUnavailable(refusal) = error else {
+                panic!("expected a capability refusal, got {error}");
+            };
+            assert!(refusal.message.starts_with(expected_reason), "{refusal}");
+            assert!(
+                refusal.message.ends_with("omit --state db to export the working configuration"),
+                "{refusal}"
+            );
+            assert_eq!(receipt.selected, None);
+            assert_eq!(receipt.origin, ProviderOrigin::Default);
+            assert_eq!(
+                receipt.skipped.iter().map(|skip| skip.provider).collect::<Vec<_>>(),
+                chain
+            );
+            assert!(receipt.skipped.iter().all(|skip| skip.reason.contains(
+                "has no command for the database configuration that download --state db takes"
+            )));
+        }
+    }
+
+    /// Исполнитель, выбранный под рабочее состояние, конфигурацию базы данных не исполняет:
+    /// несовпадение запросов отвергается до цели и до исполнителя, а отказ «у агента нет
+    /// такой команды» остаётся только у выбора.
+    #[test]
+    fn a_provider_prepared_for_another_state_is_not_dispatched() {
+        use crate::domain::capability::{ProviderOrigin, ProviderReceipt};
+        use crate::domain::infobase_export::ConfigurationState;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&base).expect("base");
+        let config = config(&base, &work);
+        let prepared = super::PreparedTransferProvider {
+            receipt: ProviderReceipt::new(Provider::Agent, ProviderOrigin::Default),
+            provider: Provider::Agent,
+            executable: None,
+            configuration_state: Some(ConfigurationState::Working),
+        };
+        let request = crate::domain::infobase_export::ExportConfigurationPackageRequest {
+            state: ConfigurationState::Database,
+            subject: ConfigurationSubject::Main,
+            output: base.join("main.cf"),
+        };
+        let context = ExecutionContext::cli(
+            crate::use_cases::context::CommandName::InfobaseConfigurationExport,
+        );
+
+        let failure = super::execute_configuration_export(&context, &config, &request, &prepared)
+            .expect_err("a mismatched state must not reach the executor");
+
+        assert!(
+            failure
+                .error
+                .to_string()
+                .contains("another configuration state"),
+            "{}",
+            failure.error
+        );
+        assert!(!base.join("main.cf").exists());
     }
 
     #[test]
@@ -1984,6 +2326,95 @@ mod tests {
         assert!(execution.interruptions.is_empty());
     }
 
+    /// `infobase dump` без утилиты: в `data.execution.errors[]` — `environment_unavailable`,
+    /// как и род конверта (`INV.WIRE.A-MISSING-TOOL-IS-AN-ENVIRONMENT-FAILURE`), а не
+    /// `platform_failure` прежнего запасного отображения.
+    #[test]
+    fn a_dump_without_its_utility_records_an_environment_step_code() {
+        let missing = || LocatorError::NotFound {
+            utility: UtilityType::V8,
+            detail: None,
+        };
+        for error in [
+            AppError::from(missing()),
+            AppError::from(missing()).with_context("failed to locate 1cv8"),
+        ] {
+            let context =
+                ExecutionContext::cli(crate::use_cases::context::CommandName::InfobaseDump);
+            let request = ExportInfobaseSnapshotRequest {
+                output: PathBuf::from("/tmp/main.dt"),
+            };
+            let failure = snapshot_failure(
+                &context,
+                error,
+                ExportInfobaseSnapshotResult::new(request, None),
+                InfobaseTransferPhase::ProviderCommand,
+            );
+
+            assert_eq!(
+                failure.error.kind(),
+                UseCaseErrorKind::Environment(EnvironmentReason::Unavailable)
+            );
+            let data = serde_json::to_value(failure.payload.expect("dump payload"))
+                .expect("serialize dump data");
+            assert_eq!(data["execution"]["status"], "failed", "{data}");
+            assert_eq!(
+                data["execution"]["errors"][0]["code"], "environment_unavailable",
+                "{data}"
+            );
+        }
+    }
+
+    /// Код шага не расходится с родом конверта: оба выводятся из одного отображения
+    /// `AppError` в род. Страж против второго владельца под любым именем.
+    #[test]
+    fn the_step_code_follows_the_envelope_kind_for_every_error() {
+        let cases = || {
+            vec![
+                AppError::capability("not here".to_owned()),
+                AppError::environment("no infobase"),
+                AppError::WorkspaceBusy("held".to_owned()),
+                AppError::TimedOut("agent session".to_owned()),
+                AppError::InvalidOutput("garbled".to_owned()),
+                AppError::Validation("bad".to_owned()),
+                AppError::Runtime("io".to_owned()),
+                AppError::Platform("designer said no".to_owned()),
+                AppError::from(LocatorError::NotFound {
+                    utility: UtilityType::Ibcmd,
+                    detail: None,
+                }),
+                AppError::from(LocatorError::NotFound {
+                    utility: UtilityType::Ibcmd,
+                    detail: None,
+                })
+                .with_context("failed to locate ibcmd"),
+                AppError::PlatformProcess(ProcessError::ExitedEarly {
+                    cmd: "1cv8 DESIGNER".to_owned(),
+                    exit_code: 1,
+                }),
+            ]
+        };
+        for (error, expected) in cases().into_iter().zip(cases()) {
+            let context =
+                ExecutionContext::cli(crate::use_cases::context::CommandName::InfobaseDump);
+            let mut execution = ExecutionOutcome::new(ExecutionStatus::Failed);
+            record_execution_failure(
+                &context,
+                &error,
+                InfobaseTransferPhase::ProviderCommand,
+                &mut execution,
+            );
+            let kind = crate::use_cases::result::UseCaseError::from(expected).kind();
+
+            assert_eq!(
+                execution.errors[0].code,
+                kind.execution_step_code(),
+                "{error}"
+            );
+            assert_eq!(execution.status, kind.execution_status(), "{error}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn publication_rejects_target_identity_change_after_provider_execution() {
@@ -2072,11 +2503,13 @@ mod tests {
     ///
     /// Он кладёт `started`, ждёт файла `release` (не дольше 30 с) и кладёт `finished`;
     /// сигнал снятия он записывает в `terminated`. Оператор отменяет команду, когда запись
-    /// уже идёт, и отпускает двойника на полсекунды позже: мягкое снятие за это время
-    /// дошло бы до процесса, а критическая фаза его не посылает.
+    /// уже идёт, и отпускает двойника, когда раннер уже отложил отмену: мягкое снятие дошло
+    /// бы до процесса раньше, а критическая фаза его не посылает.
     #[cfg(unix)]
+    #[track_caller]
     fn restore_cancelled_while_the_platform_writes(
         exit_code: i32,
+        provider: Provider,
     ) -> (
         tempfile::TempDir,
         crate::use_cases::result::UseCaseResult<
@@ -2126,38 +2559,22 @@ mod tests {
             target_mode: RestoreTargetMode::Replace,
         };
         let prepared = super::PreparedTransferProvider {
-            receipt: ProviderReceipt::new(Provider::Designer, ProviderOrigin::Default),
-            provider: Provider::Designer,
+            receipt: ProviderReceipt::new(provider, ProviderOrigin::Default),
+            provider,
             executable: Some(designer),
+            configuration_state: None,
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         let context = ExecutionContext::cli(CommandName::InfobaseRestore)
             .with_cancellation(cancellation.clone());
         // Конфигуратор отпускают, когда раннер уже отложил отмену, а не через отсчёт времени.
-        let watch = crate::platform::process::DeferralWatch::default();
-        let operator = {
-            let root = root.clone();
-            let watch = watch.clone();
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !root.join("started").exists() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                cancellation.cancel();
-                while !watch.observed() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                std::fs::write(root.join("release"), "").expect("release");
-                watch.observed()
-            })
-        };
-
-        let outcome = watch
-            .during(|| super::execute_infobase_restore(&context, &config, &request, &prepared));
-        assert!(
-            operator.join().expect("operator thread"),
-            "the runner never logged that it deferred the cancellation"
+        let held = crate::platform::process::HeldCommand::with_markers(
+            root.join("started"),
+            root.join("release"),
         );
+        let outcome = held.interrupt_during(cancellation, || {
+            super::execute_infobase_restore(&context, &config, &request, &prepared)
+        });
         (dir, outcome)
     }
 
@@ -2166,7 +2583,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cancelled_designer_restore_runs_to_its_end_and_names_the_deferral() {
-        let (dir, outcome) = restore_cancelled_while_the_platform_writes(0);
+        let (dir, outcome) = restore_cancelled_while_the_platform_writes(0, Provider::Designer);
 
         let result = outcome.expect("the restore finishes despite the cancellation");
         assert!(
@@ -2194,12 +2611,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_ibcmd_restore_defers_cancellation_until_its_terminal_outcome() {
+        for exit_code in [0, 255] {
+            let (dir, outcome) =
+                restore_cancelled_while_the_platform_writes(exit_code, Provider::Ibcmd);
+            assert!(!dir.path().join("terminated").exists());
+            assert!(dir.path().join("finished").exists());
+            let result = match outcome {
+                Ok(result) => {
+                    assert_eq!(exit_code, 0);
+                    result
+                }
+                Err(failure) => {
+                    assert_ne!(exit_code, 0);
+                    failure.payload.expect("restore payload")
+                }
+            };
+            assert_eq!(result.restored, exit_code == 0);
+            assert_eq!(result.execution.interruptions.len(), 1);
+            assert!(result.execution.interruptions[0].deferred);
+            assert_eq!(
+                result.execution.interruptions[0].kind,
+                ExecutionInterruptionKind::Cancelled
+            );
+        }
+    }
+
     /// Загрузка, неудачная уже после отложенной отмены, называет и отмену: оператор
     /// просил остановить, и отказ говорит, почему его не послушали.
     #[cfg(unix)]
     #[test]
     fn a_failed_restore_after_a_deferred_cancellation_still_names_it() {
-        let (dir, outcome) = restore_cancelled_while_the_platform_writes(1);
+        let (dir, outcome) = restore_cancelled_while_the_platform_writes(1, Provider::Designer);
 
         let failure = outcome.expect_err("the platform reported a failure");
         assert!(!dir.path().join("terminated").exists());
@@ -2274,6 +2719,7 @@ mod tests {
             receipt: ProviderReceipt::new(provider, ProviderOrigin::Default),
             provider,
             executable: Some(designer),
+            configuration_state: None,
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         if cancelled {
@@ -2300,6 +2746,7 @@ mod tests {
         assert!(!dir.path().join("ran").exists(), "the platform never ran");
         let result = failure.payload.expect("typed payload");
         assert_eq!(result.execution.status, ExecutionStatus::Cancelled);
+        crate::use_cases::interruption::assert_stopped_at_a_safe_point(&result.execution);
         let [interruption] = result.execution.interruptions.as_slice() else {
             panic!(
                 "one interruption expected: {:?}",
@@ -2313,7 +2760,7 @@ mod tests {
         );
         assert_eq!(
             result.target_state,
-            crate::domain::infobase_export::ExportTargetState::Unchanged
+            crate::domain::infobase_export::InfobaseTargetState::Unchanged
         );
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
@@ -2331,7 +2778,7 @@ mod tests {
         assert!(!result.restored);
         assert_eq!(
             result.target_state,
-            crate::domain::infobase_export::ExportTargetState::Unchanged
+            crate::domain::infobase_export::InfobaseTargetState::Unchanged
         );
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
