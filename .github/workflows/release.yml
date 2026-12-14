@@ -50,12 +50,15 @@ jobs:
       - name: Wait for CI on the release commit
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
           run_id=""
           for ((attempt = 0; attempt < 60; attempt++)); do
-            run_id="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml \
-              --branch develop --commit "${GITHUB_SHA}" --event push --limit 1 \
-              --json databaseId --jq '.[0].databaseId // empty')"
+            # GitHub's filtered endpoint can omit a run that is still queued.
+            run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?per_page=100" |
+              jq -r --arg sha "${GITHUB_SHA}" 'first(.workflow_runs[] |
+                select(.head_sha == $sha and .head_branch == "develop" and .event == "push") |
+                .id) // empty')"
             if [[ -n "${run_id}" ]]; then
               break
             fi

@@ -33,7 +33,7 @@ jobs:
   # молча убрало бы её из списка, и слияния встали бы.
   contract:
     name: Contract (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner_image || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -44,6 +44,7 @@ jobs:
           - os: windows-latest
             target_os: Windows
           - os: macos-latest
+            runner_image: macos-15
             target_os: Darwin
     env:
       V8TR_CI_TARGET_OS: ${{ matrix.target_os }}
