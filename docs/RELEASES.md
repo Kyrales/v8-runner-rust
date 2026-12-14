@@ -12,12 +12,10 @@
 | Архив | Система | Процессор |
 | --- | --- | --- |
 | `v8-runner-linux-x86_64-musl.tar.gz` | Linux, любой дистрибутив (статическая сборка musl) | Intel/AMD 64 |
-| `v8-runner-macos-aarch64.tar.gz` | macOS | Apple Silicon (M1 и новее) |
 | `v8-runner-windows-x86_64.zip` | Windows | Intel/AMD 64 |
 
-Mac на Intel не поддерживается с 0.17.2: архива `v8-runner-macos-x86_64.tar.gz` больше нет, соберите
-из исходников `cargo build --release`. Отличить Apple Silicon от Intel: `uname -m` отвечает
-`arm64` или `x86_64`.
+Начиная с `v0.19.14` форк выпускает архивы для Windows и Linux. Для macOS соберите
+из исходников командой `cargo build --release`.
 
 ## Манифест и аттестации
 

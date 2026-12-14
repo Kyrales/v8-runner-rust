@@ -94,8 +94,6 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    env:
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
     strategy:
       fail-fast: false
       matrix:
@@ -106,21 +104,12 @@ jobs:
             bin_suffix: ""
             archive_ext: tar.gz
             linux_deps: musl-tools
-            macos_deployment_target: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: v8-runner-windows-x86_64
             bin_suffix: ".exe"
             archive_ext: zip
             linux_deps: ""
-            macos_deployment_target: ""
-          - os: macos-15
-            target: aarch64-apple-darwin
-            artifact_name: v8-runner-macos-aarch64
-            bin_suffix: ""
-            archive_ext: tar.gz
-            linux_deps: ""
-            macos_deployment_target: "11.0"
 
     steps:
       - name: Checkout exact release tag
@@ -239,10 +228,9 @@ jobs:
             | Archive | Operating system | CPU |
             | --- | --- | --- |
             | `v8-runner-linux-x86_64-musl.tar.gz` | Linux, any distribution (static musl build) | Intel/AMD 64-bit |
-            | `v8-runner-macos-aarch64.tar.gz` | macOS | Apple Silicon (M1 and newer) |
             | `v8-runner-windows-x86_64.zip` | Windows | Intel/AMD 64-bit |
 
-            Intel Macs are not supported since v0.17.2: build from source with `cargo build --release`.
+            On macOS, build from source with `cargo build --release`.
 
             Every archive is built from the same verified source commit.
             v8-runner-assets.json binds the source tag and commit to SHA-256 metadata for every other release asset,
@@ -271,9 +259,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: v8-runner-windows-x86_64.zip
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset: v8-runner-macos-aarch64.tar.gz
     steps:
       - name: Checkout exact release tag
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

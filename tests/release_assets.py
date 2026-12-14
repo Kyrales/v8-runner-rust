@@ -42,12 +42,7 @@ class ReleaseAssetsTest(unittest.TestCase):
             binary[128:132] = b"PE\x00\x00"
             struct.pack_into("<H", binary, 132, 0x8664)
             return bytes(binary)
-        cpu = {
-            "aarch64-apple-darwin": 0x0100000C,
-        }[target]
-        binary = bytearray(b"\xcf\xfa\xed\xfe" + b"\x00" * 28)
-        struct.pack_into("<I", binary, 4, cpu)
-        return bytes(binary)
+        raise ValueError(f"unsupported test target: {target}")
 
     def populate_release(self, module, dist: Path, windows_crlf: bool = False) -> None:
         binaries = {
@@ -83,13 +78,12 @@ class ReleaseAssetsTest(unittest.TestCase):
 
         module.write_manifest(dist, "v0.7.0", "a" * 40)
 
-    def test_public_release_has_exactly_six_consolidated_assets(self) -> None:
+    def test_public_release_has_exactly_five_consolidated_assets(self) -> None:
         module = load_module()
         self.assertEqual(
             module.expected_release_files(),
             {
                 "v8-runner-linux-x86_64-musl.tar.gz",
-                "v8-runner-macos-aarch64.tar.gz",
                 "v8-runner-windows-x86_64.zip",
                 "license-v8-runner-AGPL-3.0-only.txt",
                 "notice-v8-runner-fork.txt",
@@ -106,7 +100,6 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(
             {target: descriptor["name"] for target, descriptor in module.ARCHIVE_ASSETS.items()},
             {
-                "aarch64-apple-darwin": "v8-runner-macos-aarch64.tar.gz",
                 "x86_64-pc-windows-msvc": "v8-runner-windows-x86_64.zip",
                 "x86_64-unknown-linux-musl": "v8-runner-linux-x86_64-musl.tar.gz",
             },
@@ -136,10 +129,6 @@ class ReleaseAssetsTest(unittest.TestCase):
         pe[128:132] = b"PE\x00\x00"
         struct.pack_into("<H", pe, 132, 0x8664)
         module.validate_binary_bytes(bytes(pe), "x86_64-pc-windows-msvc")
-
-        macho = bytearray(b"\xcf\xfa\xed\xfe" + b"\x00" * 28)
-        struct.pack_into("<I", macho, 4, 0x0100000C)
-        module.validate_binary_bytes(bytes(macho), "aarch64-apple-darwin")
 
     def test_verify_assets_rejects_manifest_mismatch_without_rewriting_it(self) -> None:
         module = load_module()
@@ -171,8 +160,7 @@ class ReleaseAssetsTest(unittest.TestCase):
             self.assertTrue(manifest_bytes.endswith(b"\n"))
             self.assertNotIn(b"\r\n", manifest_bytes)
             self.assertEqual(manifest["schemaVersion"], 2)
-            # 3 архива + манифест + 2 юридических файла, минус сам манифест.
-            self.assertEqual(len(manifest["assets"]), 5)
+            self.assertEqual(len(manifest["assets"]), 4)
             self.assertEqual(
                 {entry["name"] for entry in manifest["assets"]},
                 module.expected_release_files() - {"v8-runner-assets.json"},

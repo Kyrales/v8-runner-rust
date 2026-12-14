@@ -26,12 +26,6 @@ ARCHIVE_ASSETS = {
         "binaryPath": "v8-runner-linux-x86_64-musl/v8-runner",
         "format": "tar.gz",
     },
-    "aarch64-apple-darwin": {
-        "name": "v8-runner-macos-aarch64.tar.gz",
-        "root": "v8-runner-macos-aarch64",
-        "binaryPath": "v8-runner-macos-aarch64/v8-runner",
-        "format": "tar.gz",
-    },
     "x86_64-pc-windows-msvc": {
         "name": "v8-runner-windows-x86_64.zip",
         "root": "v8-runner-windows-x86_64",
@@ -87,17 +81,6 @@ def validate_binary_bytes(data: bytes, target: str) -> None:
             raise ValueError("expected PE x86-64")
         return
 
-    expected_cpu = {
-        "aarch64-apple-darwin": 0x0100000C,
-    }.get(target)
-    if expected_cpu is not None:
-        if (
-            data[:4] != b"\xcf\xfa\xed\xfe"
-            or struct.unpack_from("<I", data, 4)[0] != expected_cpu
-        ):
-            raise ValueError(f"expected Mach-O 64 for {target}")
-        return
-
     raise ValueError(f"unsupported release target: {target}")
 
 
@@ -121,7 +104,7 @@ def extract_binary(args: argparse.Namespace) -> None:
 
     Извлечением занимается тот же код, что проверяет архив, поэтому аудит
     запускает ровно тот файл, чью сумму несёт манифест, — и одинаково на всех
-    трёх системах, без `tar` на одной и `unzip` на другой.
+    обеих системах, без `tar` на одной и `unzip` на другой.
     """
     dist = Path(args.dist)
     descriptor = ARCHIVE_ASSETS.get(args.target)
