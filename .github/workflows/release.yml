@@ -111,7 +111,7 @@ jobs:
             archive_ext: zip
             linux_deps: ""
             macos_deployment_target: ""
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: v8-runner-macos-aarch64
             bin_suffix: ""
@@ -268,7 +268,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: v8-runner-windows-x86_64.zip
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: v8-runner-macos-aarch64.tar.gz
     steps:
