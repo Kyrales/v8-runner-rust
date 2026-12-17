@@ -1,18 +1,51 @@
 use crate::command_envelope::Envelope;
+use crate::domain::source_history::Analysis;
 use crate::domain::warning::Warning;
 use crate::output::text::{JsonPresenter, TextPresenter, TimelineItem, TimelineStatus};
 use serde::Serialize;
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Terminal<'a, T: Serialize> {
+    #[schemars(range(min = 1, max = 1))]
+    version: u32,
+    #[schemars(regex(pattern = "^terminal$"))]
+    phase: &'static str,
+    analyses: &'a [Analysis],
+    result: &'a Envelope<T>,
+}
 
 pub enum ColorMode {
     Enabled,
     Disabled,
 }
 
+#[derive(Serialize, schemars::JsonSchema)]
+#[schemars(rename = "{T}",transform=scope_schema)]
+pub(crate) struct Scoped<T> {
+    #[serde(flatten)]
+    pub data: T,
+    #[serde(flatten)]
+    pub scope: Option<crate::domain::build::ScopeOutcome>,
+}
+
+// A reason is present exactly for a pre-mutation outcome. Other commands
+// still send the original unadorned payload.
+fn scope_schema(schema: &mut schemars::Schema) {
+    use serde_json::json;
+    schema.insert("if".into(),json!({"required":["scope_outcome"],"properties":{"scope_outcome":{"const":"no_write"}},"additionalProperties":true}));
+    schema.insert("then".into(), json!({"required":["scope_reason"]}));
+    schema.insert("else".into(), json!({"not":{"required":["scope_reason"]}}));
+}
+
 pub struct Presenter {
+    scope: Option<Arc<Mutex<crate::domain::build::ScopeOutcome>>>,
     format: String,
     text: TextPresenter,
     json: JsonPresenter,
+    history: Option<Arc<Mutex<Vec<Analysis>>>>,
     /// Предупреждения до ответа команды — загрузки конфига, замка базы, — которые
     /// JSON-конверт понесёт вместе с ответом. В тексте они печатаются сразу, своим узлом,
     /// и здесь не копятся. Их отмечает и граница команды, у которой ведущий только по
@@ -28,8 +61,19 @@ impl Presenter {
             format,
             text: TextPresenter { no_color },
             json: JsonPresenter,
+            history: None,
+            scope: None,
             leading_warnings: RefCell::default(),
         }
+    }
+
+    pub(crate) fn with_source_history(mut self, enabled: bool) -> Self {
+        self.history = enabled.then(Arc::default);
+        self
+    }
+
+    pub(crate) fn source_history(&self) -> Option<Arc<Mutex<Vec<Analysis>>>> {
+        self.history.clone()
     }
 
     pub fn is_json(&self) -> bool {
@@ -99,7 +143,7 @@ impl Presenter {
         }
         let leading = self.leading_warnings.borrow();
         if leading.is_empty() {
-            self.json.print(envelope);
+            self.emit(envelope);
             return;
         }
         // Ведущие предупреждения идут после предупреждений команды: команда говорит о
@@ -116,6 +160,58 @@ impl Presenter {
             error: envelope.error.clone(),
         };
         merged.follow_with(leading.iter());
-        self.json.print(&merged);
+        self.emit(&merged);
+    }
+
+    pub(crate) fn start_scope(&mut self) -> Arc<Mutex<crate::domain::build::ScopeOutcome>> {
+        use crate::domain::build::{ScopeOutcome, ScopeReason};
+        let status = Arc::new(Mutex::new(ScopeOutcome::no_write(ScopeReason::Mode)));
+        self.scope = Some(status.clone());
+        status
+    }
+
+    pub(crate) fn has_leading_warnings(&self) -> bool {
+        !self.leading_warnings.borrow().is_empty()
+    }
+
+    fn emit<T: Serialize>(&self, envelope: &Envelope<T>) {
+        if let Some(status) = &self.scope {
+            let scope = *status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return self.write(&Envelope {
+                ok: envelope.ok,
+                command: envelope.command.clone(),
+                duration_ms: envelope.duration_ms,
+                data: Scoped {
+                    data: &envelope.data,
+                    scope: Some(scope),
+                },
+                warnings: envelope.warnings.clone(),
+                warning_details: envelope.warning_details.clone(),
+                steps: envelope.steps.clone(),
+                error: envelope.error.clone(),
+            });
+        }
+        self.write(envelope);
+    }
+
+    fn write<T: Serialize>(&self, envelope: &Envelope<T>) {
+        let Some(history) = &self.history else {
+            return self.json.print(envelope);
+        };
+        let analyses = history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if JsonPresenter::write_frame(&Terminal {
+            version: 1,
+            phase: "terminal",
+            analyses: &analyses,
+            result: envelope,
+        })
+        .is_err()
+        {
+            eprintln!("Cannot write source history result");
+        }
     }
 }

@@ -197,6 +197,7 @@ fn acquire(
             | BaseAccess::Creates
             | BaseAccess::CreatesNewFile
             | BaseAccess::ReadsWithMemory
+            | BaseAccess::ScopedPush
     ) {
         acquire_memory_lock(config, command.as_str()).map_err(|error| BoundaryRefusal {
             phase: InfobaseTransferPhase::WorkspaceLock,
@@ -210,21 +211,28 @@ fn acquire(
         _local: local_lock,
         _workspace: workspace_lock,
     };
-    let infobase_lock =
-        acquire_infobase_lock(config, command.as_str(), base).map_err(|error| BoundaryRefusal {
-            phase: InfobaseTransferPhase::InfobaseLock,
-            error: error.into(),
-        })?;
+    let lock_base = || {
+        #[cfg(target_os = "macos")]
+        if matches!(
+            command,
+            CommandName::StandaloneStart | CommandName::StandaloneRestart
+        ) {
+            return super::infobase_lock::lock_standalone_start(config, command.as_str());
+        }
+        acquire_infobase_lock(config, command.as_str(), base)
+    };
+    let infobase_lock = lock_base().map_err(|error| BoundaryRefusal {
+        phase: InfobaseTransferPhase::InfobaseLock,
+        error: error.into(),
+    })?;
     if !matches!(base, BaseAccess::Untouched | BaseAccess::CreatesNewFile) {
         // `infobase create` снимает простаивающих агентов сам, после своих проверок и перед
         // тем, как тронуть базу (`INV.USE-CASES.RECREATE-REFUSES-A-BUSY-BASE-BEFORE-REMOVING`);
         // здесь только отказ занятой базы.
-        // Команда, которая открывает базу клиентом 1С, отключает простаивающих живых агентов
-        // этой базы от неё; та, что выбирает исполнителя, решает это при выборе (#644).
         crate::use_cases::infobase_lock::settle_live_agents(
             config,
             command.as_str(),
-            live_agents_at_the_boundary(command),
+            live_agents_at_the_boundary(command, base),
         )
         .map(|_| ())
         .map_err(|error| BoundaryRefusal {
@@ -274,17 +282,17 @@ pub(crate) fn record_created_file_owner(config: &AppConfig) -> Result<Vec<Warnin
     )
 }
 
-/// Что команда на границе делает с простаивающими живыми агентами своей базы (#644):
-/// восстановление их снимает, клиент 1С (`test`, `launch`) — отключает, остальные решают это при
-/// выборе исполнителя.
+/// Запуск Предприятия сохраняет подключение. Только сценарий запуска знает,
+/// когда нужно освободить базу для Конфигуратора.
 fn live_agents_at_the_boundary(
     command: CommandName,
+    base: BaseAccess,
 ) -> crate::use_cases::infobase_lock::LiveAgents {
     use crate::use_cases::infobase_lock::LiveAgents;
-    if matches!(command, CommandName::InfobaseRestore) {
+    if base == BaseAccess::ScopedPush {
+        LiveAgents::RequireDetached
+    } else if command == CommandName::InfobaseRestore {
         LiveAgents::Remove
-    } else if command.opens_the_infobase_without_an_executor() {
-        LiveAgents::Disconnect
     } else {
         LiveAgents::Keep
     }
@@ -341,25 +349,26 @@ where
 
 #[cfg(test)]
 mod tests {
-    /// Граница команды: восстановление снимает простаивающих живых агентов базы, `test` и `launch`
-    /// отключают их, команды с выбором исполнителя оставляют, а остановка кластера и его СУБД
-    /// отключает агентов серверных баз (#644,
-    /// `INV.PLATFORM.A-LIVE-AGENT-STAYS-CONNECTED-BETWEEN-COMMANDS`).
+    /// `INV.PLATFORM.A-LIVE-AGENT-STAYS-CONNECTED-BETWEEN-COMMANDS`.
     #[test]
     fn the_boundary_decides_what_happens_to_the_connected_live_agents() {
         use crate::use_cases::context::CommandName;
         use crate::use_cases::infobase_lock::LiveAgents;
         assert_eq!(
-            super::live_agents_at_the_boundary(CommandName::InfobaseRestore),
+            super::live_agents_at_the_boundary(CommandName::InfobaseRestore, BaseAccess::Writes),
             LiveAgents::Remove
         );
-        for command in [CommandName::Test, CommandName::Launch] {
-            assert_eq!(
-                super::live_agents_at_the_boundary(command),
-                LiveAgents::Disconnect
-            );
-        }
+        assert_eq!(
+            super::live_agents_at_the_boundary(CommandName::Build, BaseAccess::ScopedPush),
+            LiveAgents::RequireDetached
+        );
+        assert_eq!(
+            super::live_agents_at_the_boundary(CommandName::Launch, BaseAccess::ReadsWithMemory),
+            LiveAgents::Keep
+        );
         for command in [
+            CommandName::Test,
+            CommandName::Launch,
             CommandName::Build,
             CommandName::Dump,
             CommandName::Apply,
@@ -367,7 +376,7 @@ mod tests {
             CommandName::InfobaseDump,
         ] {
             assert_eq!(
-                super::live_agents_at_the_boundary(command),
+                super::live_agents_at_the_boundary(command, BaseAccess::Writes),
                 LiveAgents::Keep
             );
         }

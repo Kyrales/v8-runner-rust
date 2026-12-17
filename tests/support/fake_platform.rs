@@ -45,6 +45,12 @@ fn main() {
         writeln!(calls, "{arguments:?}").expect("record fake platform call");
     }
 
+    if let Some(root) = std::env::var_os("V8_RUNNER_FAKE_F5") {
+        if f5(Path::new(&root), &arguments) {
+            return;
+        }
+    }
+
     if let Some(fixture) = std::env::var_os("V8_RUNNER_FAKE_PLATFORM_JUNIT") {
         if let Some(config) = arguments.iter().find_map(|argument| {
             argument
@@ -382,6 +388,10 @@ fn run_dump_fixture(
         if arguments.iter().any(|arg| {
             arg == flag || flag.ends_with('=') && arg.to_string_lossy().starts_with(flag)
         }) {
+            if flag == "--base=" && scenario.join("staged").is_file() {
+                // The retry must clear even a partially written export.
+                write_artifact(&target.join("unfinished.xml"), b"partial");
+            }
             std::process::exit(code.parse().expect("fake platform exit code"));
         }
     }
@@ -522,4 +532,140 @@ fn close_output_pipes() -> std::io::Result<()> {
         std::io::ErrorKind::Unsupported,
         "fixture standard pipe closure",
     ))
+}
+
+// The client has no access to the expected answer. It opens only the applied
+// copy selected by the actual /F argument. An old ready file cannot satisfy a new PID.
+fn f5(root: &Path, args: &[OsString]) -> bool {
+    let option = |key: &str| {
+        args.windows(2)
+            .find(|w| w[0] == key)
+            .map(|w| Path::new(&w[1]))
+    };
+    let client = args.iter().any(|arg| arg == "ENTERPRISE");
+    if args
+        .iter()
+        .any(|a| a.to_string_lossy().contains("RunUnitTests="))
+    {
+        return false;
+    }
+    let db = if client {
+        option("/IBConnectionString")
+            .and_then(|value| value.to_str()?.strip_prefix("File="))
+            .map(std::path::PathBuf::from)
+            .or_else(|| option("/F").map(Path::to_path_buf))
+            .or_else(|| {
+                args.iter().find_map(|s| {
+                    s.to_str()?
+                        .strip_prefix("/F")
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                })
+            })
+    } else {
+        option("--db-path").map(Path::to_path_buf)
+    };
+    let Some(db) = db else {
+        return false;
+    };
+    assert!(["dev", "qa"].iter().any(|n| root.join(n) == db));
+    let loaded = db.join("loaded.bsl");
+    let applied = db.join("applied.bsl");
+    let replace_database = || {
+        let file = db.join("1Cv8.1CD");
+        let original = db.join("original.1CD");
+        fs::rename(&file, &original).unwrap();
+        fs::copy(original, file).unwrap();
+    };
+    if client {
+        let bytes = fs::read(applied).expect("database has no applied module");
+        assert!(bytes.starts_with(b"Procedure Version") && bytes.ends_with(b"EndProcedure\n"));
+        let ready = db.join(format!("ready-{}", std::process::id()));
+        let temp = ready.with_extension("tmp");
+        fs::write(&temp, bytes).unwrap();
+        fs::rename(temp, &ready).unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        while ready.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else if ibcmd_config_args(args, "import").is_some() {
+        if std::env::var_os("V8_RUNNER_FAKE_SCOPE_PROBE").is_some() {
+            // Deterministic adversary at the provider boundary, before opening the database.
+            for entry in [db.clone(),root.join("main"),root.join("v8project.yaml"),root.join("v8project.local.yaml")] {
+                let replacement=entry.with_extension("moved");
+                if fs::rename(&entry,&replacement).is_ok(){
+                    fs::rename(&replacement,&entry).unwrap();
+                    panic!("protected object could be moved");
+                }
+            }
+        }
+        let dir = option("--base-dir").unwrap_or_else(|| Path::new(args.last().unwrap()));
+        if option("--base-dir").is_some() {
+            assert!(args.iter().any(|p| Path::new(p).ends_with("Module.bsl")));
+        }
+        fs::copy(dir.join("Module.bsl"), loaded).unwrap();
+        let version = fs::read_to_string(db.join("version"))
+            .ok()
+            .map_or(1, |s| s.parse::<u64>().unwrap());
+        fs::write(db.join("version"), (version + 1).to_string()).unwrap();
+        if std::env::var_os("V8_RUNNER_FAKE_MISS_IMPORTED_GENERATION").is_some() {
+            fs::write(db.join("miss-generation-once"), b"").unwrap();
+        }
+        if std::env::var_os("V8_RUNNER_FAKE_REPLACE_AFTER_IMPORT").is_some() {
+            replace_database();
+        }
+    } else if ibcmd_config_args(args, "apply").is_some() {
+        #[cfg(windows)]
+        if std::env::var_os("V8_RUNNER_FAKE_SCOPE_PROBE").is_some() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _exclusive = fs::OpenOptions::new().read(true).write(true).share_mode(0)
+                .open(db.join("1Cv8.1CD")).unwrap();
+            fs::write(root.join("scope-checked"),b"ok").unwrap();
+        }
+        fs::copy(loaded, applied).unwrap();
+        if std::env::var_os("V8_RUNNER_FAKE_NEW_GENERATION_ON_APPLY").is_some() {
+            fs::write(db.join("version"), "999").unwrap();
+        }
+        if std::env::var_os("V8_RUNNER_FAKE_SCOPE_LOST").is_some(){std::process::exit(1)}
+        if std::env::var_os("V8_RUNNER_FAKE_SCOPE_LATE").is_some(){
+            fs::remove_file(root.join(".dev.v8-runner.owners.json")).unwrap();
+        }
+    } else if ibcmd_config_args(args, "generation-id").is_some() {
+        if fs::remove_file(db.join("miss-generation-once")).is_ok() {
+            std::process::exit(1);
+        }
+        if std::env::var_os("V8_RUNNER_FAKE_REPLACE_ON_READ").is_some() && !db.join("original.1CD").exists() {
+            replace_database();
+        }
+        if let Ok(value) = fs::read_to_string(db.join("version")) {
+            println!("{:040x}", value.parse::<u64>().unwrap());
+        } else {
+            return false;
+        }
+    } else if let Some(save) = ibcmd_config_args(args, "save") {
+        if let Some(marker) = std::env::var_os("V8_RUNNER_FAKE_HOLD_SAVE") {
+            fs::write(marker, b"").unwrap();
+            std::thread::sleep(Duration::from_secs(45));
+        }
+        let source = if save.iter().any(|arg| arg == "--db") {
+            applied
+        } else {
+            loaded
+        };
+        fs::copy(source, Path::new(save.last().unwrap())).unwrap();
+    } else if ibcmd_config_args(args, "export")
+        .is_some_and(|a| a.first().is_some_and(|p| p == "info"))
+    {
+        let dir = args
+            .iter()
+            .find_map(|s| s.to_str()?.strip_prefix("--out=").filter(|p| !p.is_empty()))
+            .unwrap();
+        write_artifact(
+            &Path::new(dir).join("ConfigDumpInfo.xml"),
+            b"<ConfigDumpInfo version=\"2.20\"/>\n",
+        );
+    } else {
+        return false;
+    }
+    true
 }

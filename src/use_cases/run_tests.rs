@@ -85,10 +85,14 @@ struct YaXUnitLogging {
     level: &'static str,
 }
 
+use crate::support::path::{filesystem_object_identity, open_file_identity, single_link};
+
 #[derive(Debug)]
 struct RunArtifacts {
     run_dir: PathBuf,
     canonical_run_dir: PathBuf,
+    run_handle: fs::File,
+    parsed_report: Option<fs::File>,
     config_json: PathBuf,
     junit_xml: PathBuf,
     junit_dir: PathBuf,
@@ -167,6 +171,8 @@ fn create_run_artifacts(config: &AppConfig, runner_id: &str) -> std::io::Result<
     let artifacts = RunArtifacts {
         run_dir: run_dir.clone(),
         canonical_run_dir: run_dir.canonicalize()?,
+        run_handle: open_run_directory(&run_dir)?,
+        parsed_report: None,
         config_json: run_dir.join("config.json"),
         junit_xml: run_dir.join("report.xml"),
         junit_dir: run_dir.join("junit"),
@@ -357,8 +363,24 @@ fn checked_junit_path(artifacts: &RunArtifacts) -> std::io::Result<Option<PathBu
     }
 }
 
+// Keep the directory alive even if its name is removed. Otherwise a new run
+// can immediately reuse the same inode. Do not deny sharing with the runner.
+fn open_run_directory(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.read(true).open(path)
+}
+
 fn check_run_dir(artifacts: &RunArtifacts) -> std::io::Result<()> {
-    if artifacts.run_dir.canonicalize()? != artifacts.canonical_run_dir {
+    let original = open_file_identity(&artifacts.run_handle)?;
+    if !original.reliable()
+        || filesystem_object_identity(&artifacts.run_dir)? != original
+        || artifacts.run_dir.canonicalize()? != artifacts.canonical_run_dir
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "test run directory has changed",
@@ -378,31 +400,64 @@ fn require_path_in_run(path: &Path, canonical_run_dir: &Path) -> std::io::Result
     ))
 }
 
-fn parse_junit_report(artifacts: &RunArtifacts) -> crate::parsers::NormalizedParse<TestReport> {
-    if !artifacts.junit_xml.exists() {
-        return crate::parsers::NormalizedParse::default().with_errors(vec![test_execution_error(
-            TestErrorKind::JunitNotProduced,
-            "JUnit report was not produced",
-        )]);
+fn open_junit(artifacts: &RunArtifacts) -> std::io::Result<Option<(PathBuf, fs::File)>> {
+    let Some(path) = checked_junit_path(artifacts)? else {
+        return Ok(None);
+    };
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot confirm JUnit report ownership",
+        )
+    };
+    if !path.is_file() {
+        return Err(invalid());
     }
-    if fs::metadata(&artifacts.junit_xml)
-        .map(|meta| meta.len() == 0)
-        .unwrap_or(false)
+    let expected = filesystem_object_identity(&path)?;
+    let file = fs::File::open(&path)?;
+    let actual = open_file_identity(&file)?;
+    if !actual.reliable()
+        || actual != expected
+        || !single_link(&file)?
+        || artifacts
+            .parsed_report
+            .as_ref()
+            .map(open_file_identity)
+            .transpose()?
+            .is_some_and(|parsed| parsed != actual)
+        || checked_junit_path(artifacts)?.as_ref() != Some(&path)
+        || filesystem_object_identity(&path)? != actual
     {
+        return Err(invalid());
+    }
+    Ok(Some((path, file)))
+}
+
+fn parse_junit_report(artifacts: &mut RunArtifacts) -> crate::parsers::NormalizedParse<TestReport> {
+    let (path, file) = match open_junit(artifacts) {
+        Ok(Some(report)) => report,
+        Ok(None) => {
+            return crate::parsers::NormalizedParse::default().with_errors(vec![
+                test_execution_error(
+                    TestErrorKind::JunitNotProduced,
+                    "JUnit report was not produced",
+                ),
+            ])
+        }
+        Err(error) => {
+            return crate::parsers::NormalizedParse::default().with_errors(vec![
+                test_execution_error(TestErrorKind::JunitMalformed, error.to_string()),
+            ])
+        }
+    };
+    artifacts.junit_xml = path;
+    let file = artifacts.parsed_report.insert(file);
+    if file.metadata().is_ok_and(|meta| meta.len() == 0) {
         return crate::parsers::NormalizedParse::default().with_errors(vec![test_execution_error(
             TestErrorKind::JunitEmpty,
             "JUnit report is empty",
         )]);
     }
-    let file = fs::File::open(&artifacts.junit_xml).map_err(|error| error.to_string());
-    let file = match file {
-        Ok(file) => file,
-        Err(error) => {
-            return crate::parsers::NormalizedParse::default().with_errors(vec![
-                test_execution_error(TestErrorKind::JunitNotProduced, error),
-            ]);
-        }
-    };
     let reader = BufReader::new(file);
     let mut normalized = junit::parse_normalized(reader);
     if normalized.errors.is_empty() {
@@ -501,14 +556,16 @@ fn retain_run_artifacts(artifacts: &RunArtifacts) -> ArtifactSet {
     if check_run_dir(artifacts).is_err() {
         return ArtifactSet::default();
     }
-    let junit_xml = match checked_junit_path(artifacts) {
-        Ok(Some(path)) if path.is_file() => path
+    let junit_xml = match open_junit(artifacts) {
+        Ok(Some((path, _))) => path
             .strip_prefix(&artifacts.canonical_run_dir)
             .ok()
             .map(|relative| artifacts.run_dir.join(relative)),
-        Ok(None) => Some(artifacts.junit_xml.clone()),
         _ => None,
     };
+    if check_run_dir(artifacts).is_err() {
+        return ArtifactSet::default();
+    }
     crate::domain::test::RetainedPaths {
         run_dir: artifacts.run_dir.clone(),
         config_json: artifacts.config_json.clone(),
@@ -641,8 +698,8 @@ fn set_file_permissions(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::{
         build_yaxunit_config, compact_report, create_run_artifacts, materialize_vanessa_runner_log,
-        parse_junit_report, resolve_vanessa_junit_path, retain_run_artifacts, run_tests,
-        sanitize_text, sanitize_text_full, truncate_stack_trace, RunArtifacts,
+        open_run_directory, parse_junit_report, resolve_vanessa_junit_path, retain_run_artifacts,
+        run_tests, sanitize_text, sanitize_text_full, truncate_stack_trace, RunArtifacts,
     };
     use crate::config::model::{
         AppConfig, PlatformToolConfig, SourceFormat, SourceSetConfig, SourceSetPurpose,
@@ -1061,14 +1118,85 @@ mod tests {
     }
 
     #[test]
+    fn junit_rejects_a_different_run_at_the_original_path() {
+        let dir = tempdir().unwrap();
+        let mut artifacts = create_artifacts(dir.path());
+        std::fs::rename(&artifacts.run_dir, dir.path().join("original")).unwrap();
+        let previous = dir.path().join("previous");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("report.xml"), "<testsuite/>").unwrap();
+        std::fs::rename(previous, &artifacts.run_dir).unwrap();
+        std::fs::write(&artifacts.sentinel, "another run").unwrap();
+
+        assert!(resolve_vanessa_junit_path(&mut artifacts).is_err());
+        let parsed = parse_junit_report(&mut artifacts);
+        assert!(parsed.payload.is_none());
+        assert_eq!(parsed.errors[0].code, TestErrorKind::JunitMalformed.code());
+        assert!(retain_run_artifacts(&artifacts).items.is_empty());
+        super::cleanup_run_dir(&artifacts);
+        assert!(artifacts.sentinel.is_file());
+        assert!(artifacts.junit_xml.is_file());
+    }
+
+    #[test]
+    fn junit_rechecks_the_parsed_report_before_retention() {
+        use crate::domain::artifact::ARTIFACT_ROLE_REPORT;
+        let dir = tempdir().unwrap();
+        let mut artifacts = create_artifacts(dir.path());
+        let report = r#"<testsuite name="suite"><testcase name="pass"/></testsuite>"#;
+        std::fs::write(&artifacts.junit_xml, report).unwrap();
+        assert!(parse_junit_report(&mut artifacts).payload.is_some());
+        assert!(retain_run_artifacts(&artifacts)
+            .get_by_role(ARTIFACT_ROLE_REPORT)
+            .is_some());
+        std::fs::rename(&artifacts.junit_xml, dir.path().join("parsed.xml")).unwrap();
+        std::fs::write(&artifacts.junit_xml, report).unwrap();
+        assert!(retain_run_artifacts(&artifacts)
+            .get_by_role(ARTIFACT_ROLE_REPORT)
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn junit_does_not_accept_recreated_entries_after_unlink() {
+        let dir = tempdir().unwrap();
+        let mut artifacts = create_artifacts(dir.path());
+        let report = r#"<testsuite name="suite"><testcase name="pass"/></testsuite>"#;
+        std::fs::write(&artifacts.junit_xml, report).unwrap();
+        assert!(parse_junit_report(&mut artifacts).payload.is_some());
+        std::fs::remove_file(&artifacts.junit_xml).unwrap();
+        std::fs::write(&artifacts.junit_xml, report).unwrap();
+        assert!(super::open_junit(&artifacts).is_err());
+        std::fs::remove_dir_all(&artifacts.run_dir).unwrap();
+        std::fs::create_dir(&artifacts.run_dir).unwrap();
+        assert!(super::check_run_dir(&artifacts).is_err());
+    }
+
+    #[test]
+    fn junit_does_not_read_or_publish_a_hard_link_to_another_report() {
+        let dir = tempdir().unwrap();
+        let mut artifacts = create_artifacts(dir.path());
+        let previous = dir.path().join("previous.xml");
+        std::fs::write(&previous, "<testsuite/>").unwrap();
+        std::fs::hard_link(previous, &artifacts.junit_xml).unwrap();
+        let parsed = parse_junit_report(&mut artifacts);
+        assert_eq!(parsed.errors[0].code, TestErrorKind::JunitMalformed.code());
+        let paths = crate::domain::test::RetainedPaths::from_artifact_set(&retain_run_artifacts(
+            &artifacts,
+        ))
+        .unwrap();
+        assert!(paths.junit_xml.is_none());
+    }
+
+    #[test]
     fn vanessa_junit_parse_failure_retains_materialized_runner_log() {
         let dir = tempdir().expect("tempdir");
-        let artifacts = create_artifacts(dir.path());
+        let mut artifacts = create_artifacts(dir.path());
         std::fs::create_dir_all(&artifacts.run_dir).expect("run dir");
         std::fs::write(&artifacts.platform_log, b"enterprise /Out").expect("platform log");
 
         materialize_vanessa_runner_log(&artifacts).expect("materialize log");
-        let junit_parse = parse_junit_report(&artifacts);
+        let junit_parse = parse_junit_report(&mut artifacts);
         assert!(junit_parse.payload.is_none());
         assert_eq!(
             junit_parse.errors[0].code,
@@ -1078,6 +1206,7 @@ mod tests {
         let retained = retain_run_artifacts(&artifacts);
         let retained_paths = crate::domain::test::RetainedPaths::from_artifact_set(&retained)
             .expect("retained paths");
+        assert!(retained_paths.junit_xml.is_none());
         assert!(retained_paths.yaxunit_log.exists());
         assert_eq!(retained_paths.yaxunit_log, artifacts.runner_log);
     }
@@ -1179,6 +1308,8 @@ mod tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         RunArtifacts {
             canonical_run_dir: run_dir.canonicalize().unwrap(),
+            run_handle: open_run_directory(&run_dir).unwrap(),
+            parsed_report: None,
             run_dir,
             config_json: root.join("run/config.json"),
             junit_xml: root.join("run/report.xml"),

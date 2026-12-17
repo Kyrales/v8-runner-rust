@@ -655,6 +655,7 @@ fn run_infobase_restore(
         prepared.executable.as_deref(),
         &request.input,
         request.target_mode,
+        &mut result.warnings,
     ) {
         Ok(platform_result) => platform_result,
         Err(failure) => {
@@ -752,6 +753,7 @@ pub(crate) fn run_restore_provider(
     executable: Option<&Path>,
     source_file: &Path,
     target_mode: RestoreTargetMode,
+    warnings: &mut Vec<String>,
 ) -> Result<PlatformCommandResult, CommandFailure> {
     match provider {
         // Исполнитель без адаптера: отказ, а не паника — строка матрицы опередила код.
@@ -764,13 +766,8 @@ pub(crate) fn run_restore_provider(
         Provider::Agent => agent::restore_snapshot(context, config, executable, source_file),
         Provider::Designer => {
             let executable = executable_of(executable).map_err(CommandFailure::without_deferral)?;
-            let (connection, window) =
-                if context.command() == crate::use_cases::context::CommandName::InfobaseRestore {
-                    designer_transfer_connection(context, config)
-                        .map_err(CommandFailure::without_deferral)?
-                } else {
-                    (config.v8_connection(), None)
-                };
+            let (connection, window) = designer_transfer_connection(context, config)
+                .map_err(CommandFailure::without_deferral)?;
             if let Some(window) = &window {
                 window
                     .start_restore()
@@ -788,12 +785,7 @@ pub(crate) fn run_restore_provider(
                 .as_ref()
                 .is_ok_and(|result| result.process.outcome().is_ok());
             if let Some(window) = window.filter(|_| confirmed || !context.work().given()) {
-                if let Err(error) = window.confirm_restore_finished() {
-                    if result.is_ok() {
-                        return Err(CommandFailure::without_deferral(error));
-                    }
-                    tracing::warn!(%error, "could not clear the restore recovery record");
-                }
+                window.clear_restore_marker(warnings);
             }
             result
         }
@@ -1068,7 +1060,7 @@ fn select_provider(
     // `domain::capability`: второго мнения о ней здесь нет.
     let operation = intent.operation();
     let plan = config.provider_plan(operation);
-    let maintenance = maintenance_code(context).is_some();
+    let maintenance = super::sessions::maintenance_code(context).is_some();
     if maintenance
         && (config.target_kind() != crate::domain::capability::TargetKind::Cluster
             || matches!(
@@ -1729,12 +1721,7 @@ pub(crate) fn run_snapshot_provider(
             let executable = executable_of(executable)?;
             let runner = crate::platform::process::ProcessExecutor;
             let log = provider_log_path(config, "infobase-dump")?;
-            let (connection, _window) =
-                if context.command() == crate::use_cases::context::CommandName::InfobaseDump {
-                    designer_transfer_connection(context, config)?
-                } else {
-                    (config.v8_connection(), None)
-                };
+            let (connection, _window) = designer_transfer_connection(context, config)?;
             DesignerDsl::new(
                 executable.to_path_buf(),
                 connection,
@@ -1772,7 +1759,7 @@ fn designer_transfer_connection(
     AppError,
 > {
     let mut connection = config.v8_connection();
-    let Some(code) = maintenance_code(context) else {
+    let Some(code) = super::sessions::maintenance_code(context) else {
         return Ok((connection, None));
     };
     let code = code
@@ -1786,14 +1773,6 @@ fn designer_transfer_connection(
         ));
     }
     Ok((connection, Some(window)))
-}
-
-fn maintenance_code(context: &ExecutionContext) -> Option<std::ffi::OsString> {
-    if context.transport() == crate::use_cases::context::ExecutionTransport::Cli {
-        std::env::var_os(crate::platform::secrets::MAINTENANCE_CODE_ENV)
-    } else {
-        None
-    }
 }
 
 /// Утилита, без которой пакетному исполнителю не работать; её отсутствие после

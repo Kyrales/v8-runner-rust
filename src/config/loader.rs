@@ -407,12 +407,17 @@ fn load_config_with_mode(
     build_config(
         &path,
         root,
-        || {
-            if local_path.exists() {
-                Ok(Some(read_yaml_file(&local_path)?))
-            } else {
+        || match read_yaml_file(&local_path) {
+            Ok(overlay) => Ok(Some(overlay)),
+            Err(ConfigLoadError::ReadError(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
                 Ok(None)
             }
+            Err(ConfigLoadError::ReadError(error)) => Err(ConfigLoadError::ReadError(
+                std::io::Error::new(error.kind(), format!("{}: {error}", local_path.display())),
+            )),
+            Err(error) => Err(error),
         },
         workdir_override,
         selector,
@@ -1415,28 +1420,22 @@ impl Drop for ConfigDirectoryChanges {
     }
 }
 
-fn config_entry_is_alias(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
+fn open_config_entry(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
+    open_bound_entry(path, directory, false)
 }
 
-fn open_config_entry(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_bound_entry(
+    path: &Path,
+    directory: bool,
+    _writable: bool,
+) -> std::io::Result<std::fs::File> {
     let reject_alias = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "project ownership configuration uses an indirect filesystem route",
         )
     };
-    if config_entry_is_alias(&std::fs::symlink_metadata(path)?) {
+    if crate::support::path::is_indirect_entry(&std::fs::symlink_metadata(path)?) {
         return Err(reject_alias());
     }
     let mut options = std::fs::OpenOptions::new();
@@ -1456,8 +1455,12 @@ fn open_config_entry(path: &Path, directory: bool) -> std::io::Result<std::fs::F
             FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        if directory {
-            options.access_mode(FILE_READ_ATTRIBUTES);
+        if directory || _writable {
+            // Attribute-only access does not participate in Windows share checks.
+            // A protected push takes an actual read handle even on directories.
+            if !_writable {
+                options.access_mode(FILE_READ_ATTRIBUTES);
+            }
             options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         } else {
             options.share_mode(FILE_SHARE_READ);
@@ -1465,7 +1468,7 @@ fn open_config_entry(path: &Path, directory: bool) -> std::io::Result<std::fs::F
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if config_entry_is_alias(&metadata) {
+    if crate::support::path::is_indirect_entry(&metadata) {
         return Err(reject_alias());
     }
     if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
@@ -1557,6 +1560,25 @@ pub fn resolve_primary_config_path(config_path: Option<&str>) -> Result<PathBuf,
     Ok(normalize_windows_verbatim_path(&std::fs::canonicalize(
         &path,
     )?))
+}
+
+/// Parse exactly the two pinned buffers that passed the caller's scope check.
+pub(crate) fn load_bound_config(
+    path: &Path,
+    primary: &str,
+    local: &str,
+    workdir: Option<&str>,
+    selector: &InfobaseSelector,
+) -> Result<LoadedConfig, ConfigLoadError> {
+    reject_local_overlay_as_primary_config(path)?;
+    build_config(
+        path,
+        parse_yaml_text(primary)?,
+        || parse_yaml_text(local).map(Some),
+        workdir,
+        selector,
+        ConfigValidationMode::Preview,
+    )
 }
 
 fn read_yaml_file(path: &Path) -> Result<serde_yaml::Value, ConfigLoadError> {
@@ -1761,7 +1783,14 @@ fn project_managed_standalone(
         }
     }
     if let Some(running) = running {
-        config.infobase.connection = running.ports.connection(&managed.reference(&infobase_name));
+        let reference = managed.reference(&infobase_name);
+        #[cfg(target_os = "macos")]
+        if !managed.db_path.as_deref().is_some_and(|path| {
+            crate::platform::ibsrv::matches_file_server(running.pid, path, &reference)
+        }) {
+            return Err(ConfigValidationError::ManagedTargetMismatch(running.pid).into());
+        }
+        config.infobase.connection = running.ports.connection(&reference);
         if let Some(standalone) = config.infobase.standalone.as_mut() {
             standalone.gate = Some(running.ports.gate());
             standalone.host_fingerprint = running.host_fingerprint;
@@ -2235,6 +2264,44 @@ mod tests {
             vec!["/LOCAL".to_owned()]
         );
         assert_eq!(config.mcp.http.path, "/local-mcp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_config_reports_local_overlay_lookup_errors() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = write_minimal_project_config(
+            dir.path(),
+            "workPath: work\nformat: DESIGNER\ninfobase:\n  connection: 'File=build/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n",
+        );
+        std::os::unix::fs::symlink(
+            LOCAL_CONFIG_FILE_NAME,
+            dir.path().join(LOCAL_CONFIG_FILE_NAME),
+        )
+        .expect("create self-referential local overlay");
+
+        let result = load_config(config_path.to_str(), None, &InfobaseSelector::Default);
+        assert!(matches!(result, Err(ConfigLoadError::ReadError(_))));
+    }
+
+    #[test]
+    fn load_config_names_an_unreadable_local_overlay() {
+        let dir = tempdir().expect("tempdir");
+        let config_path = write_minimal_project_config(
+            dir.path(),
+            "workPath: work\nformat: DESIGNER\ninfobase:\n  connection: 'File=build/ib'\nsource-set:\n  - name: main\n    type: CONFIGURATION\n    path: src\n",
+        );
+        std::fs::create_dir(dir.path().join(LOCAL_CONFIG_FILE_NAME)).expect("create directory");
+
+        let Err(error @ ConfigLoadError::ReadError(_)) =
+            load_config(config_path.to_str(), None, &InfobaseSelector::Default)
+        else {
+            panic!("reading a directory as the local overlay must fail");
+        };
+        assert!(
+            error.to_string().contains(LOCAL_CONFIG_FILE_NAME),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3656,7 +3723,7 @@ source-set:
         assert!(standalone.exchange.is_some());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn infobase_create_is_refused_under_the_running_server() {
         use crate::platform::ibsrv::ServerPorts;
@@ -3691,6 +3758,16 @@ source-set:
             },
         )
         .unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let refused =
+                super::project_managed_standalone(&mut config, &super::ConfigValidationMode::Full)
+                    .unwrap_err();
+            assert!(matches!(refused, super::ConfigLoadError::ValidationError(
+                super::ConfigValidationError::ManagedTargetMismatch(id)) if id == pid));
+            assert!(config.infobase.connection.is_empty());
+            assert!(config.infobase.standalone.as_ref().unwrap().gate.is_none());
+        }
         let refused = super::project_managed_standalone(
             &mut config,
             &super::ConfigValidationMode::InfobaseCreate { preview: false },

@@ -31,6 +31,11 @@ fn a_file_base_refuses_sessions_with_the_apply_recipe() {
 
 #[cfg(unix)]
 mod rac {
+    #[cfg(target_os = "linux")]
+    mod containers {
+        include!("cli_sessions/containers.rs");
+    }
+
     use std::path::{Path, PathBuf};
     use std::process::Output;
 
@@ -61,6 +66,13 @@ mod rac {
 done >> '{}'
 printf '\n' >> '{}'
 case "$1 $2" in
+  'help infobase')
+    if [ -f "$0.versioned" ]; then
+      cat "$0.versioned"
+    else
+      cat "$0.legacy"
+    fi;;
+  '--version ') echo '8.5.4.2028';;
   'cluster list') printf 'cluster : aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\nhost : localhost\nport : 1541\n';;
   'infobase summary') printf 'infobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nname : fixture\n';;
   {}
@@ -70,6 +82,11 @@ esac"#,
                 actions,
             ),
         );
+        std::fs::write(
+            bin.join("rac.legacy"),
+            include_str!("fixtures/rac/legacy.txt"),
+        )
+        .unwrap();
         std::fs::write(
             &config,
             format!(
@@ -98,10 +115,6 @@ esac"#,
         code: Option<&str>,
     ) -> (Output, serde_json::Value) {
         let mut command = v8_runner_command();
-        command.env(
-            "V8_RUNNER_STATE_DIR",
-            config.with_file_name("account-state"),
-        );
         if let Some(code) = code {
             command.env("V8TR_MAINTENANCE_CODE", code);
         } else {
@@ -205,6 +218,20 @@ esac"#,
         assert!(result.to_string().contains("permission denied"), "{result}");
     }
 
+    fn assert_cluster_refusal(output: &Output, error: &serde_json::Value) {
+        assert!(!output.status.success());
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for secret in ["ib-secret", "private-code", "server-code"] {
+                assert!(!text.contains(secret));
+            }
+        }
+        let message = error.to_string();
+        assert!(message.contains("infobase.cluster.user"), "{error}");
+        assert!(message.contains("infobase.cluster.password"), "{error}");
+        assert!(message.contains("exited with code 77"), "{error}");
+    }
+
     #[test]
     fn lock_commands_name_the_missing_credential_level() {
         let project = project("*) exit 88;;", "");
@@ -213,10 +240,34 @@ esac"#,
             assert!(!output.status.success(), "{error}");
             assert!(error.to_string().contains("infobase.user"), "{error}");
         }
+        let protected = self::project(
+            r#"'infobase info')
+    echo 'permission-code : server-code'
+    echo 'ib-secret private-code' >&2
+    exit 77;;"#,
+            "    user: ib-admin\n    password: ib-secret\n",
+        );
+        for action in ["deny", "allow"] {
+            let (output, error) = run(&protected.config, &["sessions", action]);
+            assert_cluster_refusal(&output, &error);
+        }
+        let calls = std::fs::read_to_string(protected.calls).unwrap();
+        assert!(!calls.contains("infobase update"));
     }
 
-    const LOCK_SCRIPT: &str = r#"'help infobase') printf '%s\n' '--infobase-user= --infobase-pwd= --denied-parameter=';;
-  'infobase info')
+    fn maintenance_project() -> Project {
+        maintenance_with_credentials("    user: ib-admin\n    password: ib-secret\n")
+    }
+
+    fn maintenance_with_credentials(credentials: &str) -> Project {
+        let script = r#"'infobase info')
+    if [ -f "$0.versioned" ]; then
+      case " $* " in *" --get-data-version "*) ;; *) exit 89;; esac
+      if [ -f "$0.revision" ]; then read revision < "$0.revision"; else revision=12; fi
+      revision=$((revision + 1))
+      printf '%s\n' "$revision" > "$0.revision"
+      printf 'data-version : %064d\n' "$revision"
+    fi
     if [ -f "$0.countdown" ]; then
       read countdown < "$0.countdown"
       if [ "$countdown" -eq 1 ]; then
@@ -226,6 +277,10 @@ esac"#,
         printf '%s\n' "$((countdown - 1))" > "$0.countdown"
       fi
     fi
+    if [ -f "$0.prevent-spawn" ]; then
+      read step < "$0.prevent-spawn"
+      if [ "$step" -eq 1 ]; then chmod -x "$0"; else echo 1 > "$0.prevent-spawn"; fi
+    fi
     read denied < "$0.denied"
     read jobs < "$0.jobs"
     read marker < "$0.marker"
@@ -234,7 +289,19 @@ esac"#,
     start=$(cat "$0.start" 2>/dev/null || :)
     printf 'infobase : bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\nsessions-deny : %s\nscheduled-jobs-deny : %s\ndenied-parameter : %s\ndenied-message : %s\ndenied-from : %s\npermission-code : "%s"\n' "$denied" "$jobs" "$marker" "$message" "$start" "$code";;
   'infobase update')
-    [ ! -f "$0.fail-update" ] || exit 77
+    if [ -f "$0.versioned" ]; then
+      read revision < "$0.revision"
+      case " $* " in *" --data-version=$(printf '%064d' "$revision") "*) ;; *) exit 89;; esac
+    fi
+    if [ -f "$0.fail-update" ]; then
+      echo 'permission-code : server-code'
+      if [ -f "$0.versioned" ]; then
+        echo 'version conflict private-code' >&2
+      else
+        echo 'ib-secret private-code' >&2
+      fi
+      exit 77
+    fi
     old_code=$(cat "$0.code")
     for arg; do
       case "$arg" in
@@ -250,9 +317,150 @@ esac"#,
       exit 78
     fi;;"#;
 
+        let project = project(script, credentials);
+        let bin = project.config.parent().unwrap().join("bin");
+        write_shell_script(
+            &bin.join("1cv8"),
+            r#"echo invoked >> "$0.transfers"
+[ -z "$V8TR_MAINTENANCE_CODE" ] || exit 92
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    /UC) [ "$2" = private-code ] || exit 91; code=$2;;
+    /Out) exit 94;;
+    /DumpCfg|/DumpIB|/RestoreIB) operation=$1; target=$2;;
+    -Extension) extension=$2;;
+  esac
+  shift
+done
+[ -n "$code" ] || exit 93
+printf '%s\n' "$code" >&2
+case "$target" in *refused*) exit 95;; esac
+case "$operation" in
+  /DumpCfg) printf 'configuration %s' "$extension" > "$target";;
+  /DumpIB) printf 'snapshot' > "$target";;
+  /RestoreIB) [ -f "$target" ] && [ ! -f "$0.fail-restore" ] || exit 96;;
+  *) exit 97;;
+esac"#,
+        );
+        project
+    }
+
+    #[test]
+    fn versioned_rac_maintains_without_infobase_flags() {
+        let project = maintenance_with_credentials("");
+        let bin = project.config.parent().unwrap().join("bin");
+        std::fs::write(
+            bin.join("rac.versioned"),
+            include_str!("fixtures/rac/854.txt"),
+        )
+        .unwrap();
+        for (name, value) in [
+            ("denied", "off"),
+            ("jobs", "off"),
+            ("marker", ""),
+            ("code", ""),
+        ] {
+            std::fs::write(bin.join(format!("rac.{name}")), format!("{value}\n")).unwrap();
+        }
+        let invoke = |args: &[&str]| run_with_code(&project.config, args, Some("private-code"));
+        let (output, receipt) = invoke(&["sessions", "deny", "--jobs"]);
+        assert!(output.status.success(), "{receipt}");
+        let path = bin.join("window.dt");
+        let (output, receipt) = invoke(&["infobase", "dump", "--output", path.to_str().unwrap()]);
+        assert!(output.status.success(), "{receipt}");
+        let calls = std::fs::read_to_string(&project.calls).unwrap();
+        assert!(calls.contains("--get-data-version"));
+        assert!(!calls.contains("--infobase-user") && !calls.contains("--infobase-pwd"));
+        std::fs::write(bin.join("rac.fail-update"), "").unwrap();
+        let (output, receipt) = invoke(&["sessions", "allow"]);
+        assert_cluster_refusal(&output, &receipt);
+        let calls = std::fs::read_to_string(&project.calls).unwrap();
+        assert_eq!(calls.matches("infobase update ").count(), 2);
+        assert_eq!(calls.matches("--data-version=").count(), 2);
+        std::fs::remove_file(bin.join("rac.fail-update")).unwrap();
+        let (output, receipt) = invoke(&["sessions", "allow"]);
+        assert!(output.status.success(), "{receipt}");
+        assert_eq!(receipt["data"]["jobs_denied"], false);
+    }
+
+    #[test]
+    fn maintenance_checks_jobs_and_keeps_unconfirmed_restore_closed() {
+        let project = maintenance_project();
+        let bin = project.config.parent().unwrap().join("bin");
+        for (name, value) in [
+            ("denied", "off"),
+            ("jobs", "on"),
+            ("marker", ""),
+            ("code", ""),
+        ] {
+            std::fs::write(bin.join(format!("rac.{name}")), format!("{value}\n")).unwrap();
+        }
+        let invoke = |args: &[&str]| {
+            let (output, result) = run_with_code(&project.config, args, Some("private-code"));
+            for stream in [&output.stdout, &output.stderr] {
+                assert!(!String::from_utf8_lossy(stream).contains("private-code"));
+            }
+            (output.status.success(), result)
+        };
+        let cfe = bin.join("addon.cfe");
+        let snapshot = bin.join("backup.dt");
+        let dump = ["infobase", "dump", "--output", snapshot.to_str().unwrap()];
+        let restore = [
+            "infobase",
+            "restore",
+            "--input",
+            snapshot.to_str().unwrap(),
+            "--replace",
+        ];
+        let (ok, missing) = invoke(&dump);
+        assert!(!ok, "{missing}");
+        assert!(!bin.join("1cv8.transfers").exists());
+        let (ok, result) = invoke(&["sessions", "deny", "--jobs"]);
+        assert!(ok, "{result}");
+        let (ok, result) = invoke(&[
+            "download",
+            "--extension",
+            "Addon",
+            "--output",
+            cfe.to_str().unwrap(),
+        ]);
+        assert!(ok, "{result}");
+        assert_eq!(std::fs::read_to_string(cfe).unwrap(), "configuration Addon");
+        let (ok, result) = invoke(&dump);
+        assert!(ok, "{result}");
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), "snapshot");
+        let calls = bin.join("1cv8.transfers");
+        let before = std::fs::read(&calls).unwrap();
+        std::fs::write(bin.join("rac.jobs"), "off\n").unwrap();
+        let (ok, refused) = invoke(&restore);
+        assert!(!ok, "{refused}");
+        assert_eq!(
+            refused["error"]["code"], "environment_unavailable",
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&calls).unwrap(), before);
+        assert!(!invoke(&["sessions", "allow"]).0);
+        std::fs::write(bin.join("rac.jobs"), "on\n").unwrap();
+        let (ok, result) = invoke(&restore);
+        assert!(ok, "{result}");
+        std::fs::write(bin.join("1cv8.fail-restore"), "").unwrap();
+        let (ok, failed) = invoke(&restore);
+        assert!(!ok, "{failed}");
+        assert_eq!(failed["data"]["target_state"], "uncertain", "{failed}");
+        let before = std::fs::read(&calls).unwrap();
+        assert!(!invoke(&restore).0);
+        assert_eq!(std::fs::read(&calls).unwrap(), before);
+        let (ok, blocked) = invoke(&["sessions", "allow"]);
+        assert!(!ok, "{blocked}");
+        assert_eq!(
+            std::fs::read_to_string(bin.join("rac.denied")).unwrap(),
+            "on\n"
+        );
+    }
+
     #[test]
     fn a_maintenance_window_restores_only_its_own_jobs_change() {
-        let project = project(LOCK_SCRIPT, "    user: ib-admin\n    password: ib-secret\n");
+        let project = maintenance_project();
         let overlay = project.config.with_file_name("v8project.local.yaml");
         let bin = project.config.parent().unwrap().join("bin");
         std::fs::write(bin.join("rac.fail-update"), "").unwrap();
@@ -269,7 +477,7 @@ esac"#,
                     &["sessions", "deny", "--jobs"],
                     Some("private-code"),
                 );
-                assert!(!output.status.success(), "{failed}");
+                assert_cluster_refusal(&output, &failed);
                 let (output, failed) = run_with_code(
                     &project.config,
                     &["sessions", "allow"],
@@ -315,21 +523,6 @@ esac"#,
                 let (output, repeated) = run_with_code(&project.config, deny_args, owner_code);
                 assert!(output.status.success(), "{repeated}");
                 assert_eq!(repeated["data"]["changed"], false);
-                write_shell_script(
-                    &bin.join("1cv8"),
-                    r#"while [ "$#" -gt 1 ]; do
-  case "$1" in
-    /UC) [ -z "$V8TR_MAINTENANCE_CODE" ] || exit 92; [ "$2" = private-code ] || exit 91; code=$2;;
-    /Out) exit 94;;
-    /DumpCfg) target=$2;;
-  esac
-  shift
-done
-[ -n "$code" ] || exit 93
-printf '%s\n' "$code" >&2
-case "$target" in *refused*) exit 95;; esac
-printf 'test configuration' > "$target""#,
-                );
                 let target = bin.join("maintenance.cf");
                 for (code, live_code, accepted) in [
                     ("wrong-code", "private-code", false),
@@ -383,6 +576,21 @@ printf 'test configuration' > "$target""#,
                 assert_eq!(receipt["error"]["code"], "platform_failure", "{receipt}");
                 assert!(!String::from_utf8_lossy(&output.stdout).contains("private-code"));
                 assert!(!String::from_utf8_lossy(&output.stderr).contains("private-code"));
+                std::fs::write(bin.join("rac.fail-update"), "").unwrap();
+                let (output, failed) =
+                    run_with_code(&project.config, &["sessions", "allow"], owner_code);
+                assert_cluster_refusal(&output, &failed);
+                std::fs::remove_file(bin.join("rac.fail-update")).unwrap();
+            } else {
+                let (output, repeated) = run(&project.config, &["sessions", "deny"]);
+                assert!(output.status.success(), "{repeated}");
+                assert_eq!(repeated["data"]["changed"], false);
+                assert_eq!(
+                    std::fs::read_to_string(bin.join("rac.code"))
+                        .unwrap()
+                        .trim(),
+                    "private-code"
+                );
             }
             let (output, allowed) =
                 run_with_code(&project.config, &["sessions", "allow"], owner_code);
@@ -427,10 +635,71 @@ printf 'test configuration' > "$target""#,
         let after = std::fs::read(&project.calls).unwrap();
         assert!(!String::from_utf8_lossy(&after[before.len()..]).contains("infobase update"));
     }
+    #[test]
+    fn only_an_unsent_deny_can_discard_the_record_on_a_conflict() {
+        let project = maintenance_project();
+        let root = project.config.parent().unwrap();
+        let bin = root.join("bin");
+        let set = |key, value| std::fs::write(bin.join(format!("rac.{key}")), value).unwrap();
+        set("denied", "off\n");
+        set("jobs", "on\n");
+        set("marker", "\n");
+        set("code", "preset\n");
+        let deny = ["sessions", "deny", "--jobs"];
+        let intent = root.join(".local/maintenance/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.json");
+        set("countdown", "2\n");
+        assert!(!run(&project.config, &deny).0.status.success());
+        assert!(!intent.exists());
+        assert!(!std::fs::read_to_string(&project.calls)
+            .unwrap()
+            .contains("infobase update"));
+        set("jobs", "on\n");
+        set("prevent-spawn", "2\n");
+        assert!(!run(&project.config, &deny).0.status.success());
+        assert!(!intent.exists());
+        support::make_executable(&bin.join("rac"));
+        std::fs::remove_file(bin.join("rac.prevent-spawn")).unwrap();
+        set("fail-update", "");
+        assert!(!run(&project.config, &deny).0.status.success());
+        let sent = std::fs::read(&intent).unwrap();
+        std::fs::remove_file(bin.join("rac.fail-update")).unwrap();
+        set("countdown", "2\n");
+        assert!(!run(&project.config, &deny).0.status.success());
+        assert!(std::fs::read(&intent).unwrap() == sent);
+        set("jobs", "on\n");
+        assert!(run(&project.config, &deny).0.status.success());
+        let saved: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        let dir = support::test_state_dir()
+            .join("maintenance")
+            .join(saved["recovery_token"].as_str().unwrap());
+        let allow = ["sessions", "allow"];
+        let mut stale = saved.clone();
+        stale["recovery"]["Account"]["active"] = serde_json::json!(false);
+        std::fs::write(&intent, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(!run(&project.config, &allow).0.status.success());
+        assert!(intent.exists() && dir.join("codes").exists());
+        std::fs::write(&intent, sent).unwrap();
+        // Interrupt cleanup after the codes file has gone but before directory removal.
+        std::fs::write(dir.join("busy"), "").unwrap();
+        assert!(!run(&project.config, &allow).0.status.success());
+        assert!(intent.exists() && !dir.join("codes").exists());
+        assert!(std::fs::read_to_string(bin.join("rac.code")).unwrap() == "preset\n");
+        std::fs::remove_file(dir.join("busy")).unwrap();
+        let (output, receipt) = run(&project.config, &allow);
+        assert!(output.status.success() && receipt["data"]["changed"] == false);
+        assert!(!intent.exists() && !dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(&project.calls)
+                .unwrap()
+                .matches("infobase update")
+                .count(),
+            3
+        );
+    }
 
     #[test]
     fn a_preconfigured_code_and_denied_jobs_survive_maintenance() {
-        let project = project(LOCK_SCRIPT, "    user: ib-admin\n");
+        let project = maintenance_project();
         let root = project.config.parent().unwrap();
         let set = |key, value| std::fs::write(root.join(format!("bin/rac.{key}")), value).unwrap();
         let get = |key| std::fs::read_to_string(root.join(format!("bin/rac.{key}"))).unwrap();
@@ -511,7 +780,7 @@ printf 'test configuration' > "$target""#,
 
     #[test]
     fn maintenance_recovers_both_updates_when_the_rac_reply_is_lost() {
-        let project = project(LOCK_SCRIPT, "    user: ib-admin\n");
+        let project = maintenance_project();
         let root = project.config.parent().unwrap();
         let set = |key, value| std::fs::write(root.join(format!("bin/rac.{key}")), value).unwrap();
         let get = |key| std::fs::read_to_string(root.join(format!("bin/rac.{key}"))).unwrap();
@@ -538,11 +807,13 @@ printf 'test configuration' > "$target""#,
             assert!(!state.contains(original));
             assert!(!state.contains(temporary));
             let intent: serde_json::Value = serde_json::from_str(&state).unwrap();
-            let token = intent["token"].as_str().unwrap();
-            assert!(!root
-                .join("account-state")
-                .join(format!("maintenance-{token}"))
+            let token = intent["recovery_token"].as_str().unwrap();
+            assert!(!support::test_state_dir()
+                .join("maintenance")
+                .join(token)
                 .exists());
+            let (output, _) = run_with_code(&project.config, args, Some("wrong"));
+            assert!(!output.status.success());
             let (output, repeated) = run_with_code(&project.config, args, Some(temporary));
             assert!(output.status.success(), "{repeated}");
             assert_eq!(repeated["data"]["changed"], false);

@@ -58,7 +58,7 @@ fn run_all(
         duration_ms: 0,
         message: None,
     };
-    if super::maintenance_code(context).is_some() {
+    if crate::use_cases::sessions::maintenance_code(context).is_some() {
         return Err(set_walk::fail(
             AppError::Validation(
                 "maintenance downloads must name a source-set or extension".to_owned(),

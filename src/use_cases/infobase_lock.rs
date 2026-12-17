@@ -30,6 +30,8 @@ pub enum BaseAccess {
     ReadsWithLock,
     /// Read while also locking the selected infobase's local exchange memory.
     ReadsWithMemory,
+    /// A linked push that must also reject uncertain live-agent status.
+    ScopedPush,
     /// Создаёт, меняет или заменяет базу либо работает в ней: без замка отказывает.
     Writes,
     /// Takes writer locks, but records ownership only after a new file base is created.
@@ -41,6 +43,8 @@ pub enum BaseAccess {
 /// Замок базы, взятый командой, или предупреждение, что команда чтения идёт без него.
 #[derive(Debug, Default)]
 pub(crate) struct InfobaseLock {
+    #[cfg(target_os = "macos")]
+    _standalone_file: Option<std::fs::File>,
     _guard: Option<CommandLockGuard>,
     warning: Option<String>,
 }
@@ -50,6 +54,67 @@ impl InfobaseLock {
     pub(crate) fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
     }
+}
+
+/// A managed file target does not have a File= connection. Take the same sibling
+/// lock as direct commands, even when two projects spell the directory differently.
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_standalone_start(
+    config: &AppConfig,
+    command: &str,
+) -> Result<InfobaseLock, AppError> {
+    let Some(base) = config
+        .infobase
+        .standalone
+        .as_ref()
+        .and_then(|server| server.managed.as_ref())
+        .and_then(|managed| managed.db_path.as_ref())
+    else {
+        return Ok(InfobaseLock::default());
+    };
+    let base = match std::fs::canonicalize(base) {
+        Ok(base) => base,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(InfobaseLock::default()),
+        Err(error) => {
+            return Err(AppError::Runtime(format!(
+                "cannot identify the standalone infobase: {error}"
+            )))
+        }
+    };
+    let data = base.join(crate::platform::file_base_hold::DATABASE_FILE);
+    let mut lock = lock_directory(config, command, BaseAccess::ReadsWithLock, false, base)?;
+    // Two different directories can share a hard-linked data file. This advisory
+    // lock serializes runner launches by inode without writing to that file.
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&data)
+        .and_then(|file| Ok((file.metadata()?, file)))
+    {
+        Ok((metadata, file)) if metadata.is_file() => file,
+        Ok(_) => {
+            return Err(AppError::Validation(
+                "1Cv8.1CD must be a regular file".into(),
+            ))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(lock),
+        Err(error) => {
+            return Err(AppError::Runtime(format!(
+                "cannot inspect the standalone file: {error}"
+            )))
+        }
+    };
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => AppError::InfobaseBusy(format!(
+            "cannot run {command}: another command holds the standalone file"
+        )),
+        std::fs::TryLockError::Error(error) => {
+            AppError::Runtime(format!("cannot lock the standalone file: {error}"))
+        }
+    })?;
+    lock._standalone_file = Some(file);
+    Ok(lock)
 }
 
 /// Берёт замок файловой базы команды, если команда её открывает.
@@ -65,7 +130,10 @@ pub(crate) fn acquire_infobase_lock(
 ) -> Result<InfobaseLock, AppError> {
     let writes = match access {
         BaseAccess::Untouched => return Ok(InfobaseLock::default()),
-        BaseAccess::Reads | BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory => false,
+        BaseAccess::Reads
+        | BaseAccess::ReadsWithLock
+        | BaseAccess::ReadsWithMemory
+        | BaseAccess::ScopedPush => false,
         BaseAccess::Writes | BaseAccess::Creates | BaseAccess::CreatesNewFile => true,
     };
     let connection = config.v8_connection();
@@ -79,7 +147,7 @@ pub(crate) fn acquire_infobase_lock(
     let Some(base_dir) = base_dir else {
         if matches!(
             access,
-            BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory
+            BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory | BaseAccess::ScopedPush
         ) {
             return Err(AppError::Validation(format!(
                 "{command_name} requires a file infobase lock"
@@ -87,13 +155,23 @@ pub(crate) fn acquire_infobase_lock(
         }
         return Ok(InfobaseLock::default());
     };
+    lock_directory(config, command_name, access, writes, base_dir)
+}
+
+fn lock_directory(
+    config: &AppConfig,
+    command_name: &str,
+    access: BaseAccess,
+    writes: bool,
+    base_dir: PathBuf,
+) -> Result<InfobaseLock, AppError> {
     // Чтение каталогов не создаёт: нет родителя — нет и базы, беречь нечего, и отказ о
     // несуществующей базе остаётся за сценарием и платформой. Команда записи родителя
     // создаёт: `infobase create` заводит базу там, где её ещё нет.
     if !writes && base_dir.parent().is_some_and(|parent| !parent.exists()) {
         if matches!(
             access,
-            BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory
+            BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory | BaseAccess::ScopedPush
         ) {
             return Err(AppError::Runtime(format!(
                 "cannot start {command_name}: the parent directory of '{}' is missing and cannot hold the required infobase lock",
@@ -119,7 +197,7 @@ pub(crate) fn acquire_infobase_lock(
             Ok(guard) => {
                 return Ok(InfobaseLock {
                     _guard: Some(guard),
-                    warning: None,
+                    ..InfobaseLock::default()
                 })
             }
             Err(error)
@@ -144,7 +222,7 @@ pub(crate) fn acquire_infobase_lock(
     let beside = base_dir.parent().unwrap_or(&base_dir).display().to_string();
     if matches!(
         access,
-        BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory
+        BaseAccess::ReadsWithLock | BaseAccess::ReadsWithMemory | BaseAccess::ScopedPush
     ) {
         return Err(AppError::Runtime(format!(
             "cannot start {command_name}: the required infobase lock cannot be taken next to '{beside}': {error}"
@@ -157,19 +235,18 @@ pub(crate) fn acquire_infobase_lock(
         )));
     }
     Ok(InfobaseLock {
-        _guard: None,
         warning: Some(format!(
             "infobase lock was not taken next to '{beside}': {error}; {command_name} reads the infobase '{}' without it, and another command may change the infobase meanwhile",
             base_dir.display()
         )),
+        ..InfobaseLock::default()
     })
 }
 
 /// Живые агенты той же базы перед командой, которая её открывает
 /// (`INV.PLATFORM.ANOTHER-LAUNCH-MODE-WAITS-ONLY-FOR-A-BUSY-AGENT`). Агент, занятый командой или
 /// сессией другой команды, — отказ `infobase_busy`, называющий его команду и держателей.
-/// Простаивающий агент может оставаться подключённым к базе (#644): команда, которая открывает
-/// базу без выбора исполнителя ([`LiveAgents::Disconnect`]), отключает его. Команда, которая
+/// Простаивающий агент может оставаться подключённым к базе (#644). Команда, которая
 /// пересоздаёт базу ([`LiveAgents::Remove`]), снимает простаивающих агентов этой базы: их ключ
 /// больше ничему не отвечает. Ответ — pid снятых агентов (у агента без процесса — `None`).
 pub(crate) fn settle_live_agents(
@@ -180,10 +257,20 @@ pub(crate) fn settle_live_agents(
     let mut removed = Vec::new();
     // Реестр учётной записи не назван — живых агентов не найти.
     let Some(registry) = crate::platform::live_registry::Registry::of_account().ok() else {
+        if agents == LiveAgents::RequireDetached {
+            return Err(AppError::Validation(
+                "Cannot verify live agent status".into(),
+            ));
+        }
         return Ok(removed);
     };
     let infobase = crate::use_cases::agent_session::canonical_infobase(config);
-    let found = crate::platform::agent_keeper::client::keepers_of(&registry, &infobase);
+    let found = if agents == LiveAgents::RequireDetached {
+        crate::platform::agent_keeper::client::query_keepers(&registry, &infobase, true)
+            .map_err(|_| AppError::Validation("Cannot verify live agent status".into()))?
+    } else {
+        crate::platform::agent_keeper::client::keepers_of(&registry, &infobase)
+    };
     use crate::platform::agent_keeper::client::Stopped;
     let busy = |agent_pid: Option<u32>, command: Option<&str>, holders: &[Holder]| {
         AppError::InfobaseBusy(format!(
@@ -196,6 +283,14 @@ pub(crate) fn settle_live_agents(
             Ok(status) if status.holds_the_infobase() => {
                 return Err(busy(status.agent_pid, status.command(), &status.holders));
             }
+            Ok(status) if agents == LiveAgents::RequireDetached && status.attached => {
+                return Err(busy(status.agent_pid, status.command(), &status.holders))
+            }
+            Err(_) if agents == LiveAgents::RequireDetached => {
+                return Err(AppError::Validation(
+                    "Cannot verify live agent status".into(),
+                ))
+            }
             Ok(_) => {}
             Err(error) => {
                 tracing::warn!(key = %keeper.key, %error, "a live agent of this infobase did not answer its status");
@@ -203,11 +298,7 @@ pub(crate) fn settle_live_agents(
         }
     }
     match agents {
-        LiveAgents::Keep => return Ok(removed),
-        LiveAgents::Disconnect => {
-            disconnect_attached(found, None, Some(&busy))?;
-            return Ok(removed);
-        }
+        LiveAgents::Keep | LiveAgents::RequireDetached => return Ok(removed),
         LiveAgents::Remove => {}
     }
     // Снимается только агент, который и сейчас не подключён к базе: сторож проверяет это
@@ -240,10 +331,10 @@ pub(crate) fn settle_live_agents(
 /// всех случаях отказ `infobase_busy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LiveAgents {
-    /// Оставляет: исполнителя выберет сценарий и отключит их сам, если это не агент.
+    /// Сохраняет подключение. Сценарий освободит базу, если потребуется.
     Keep,
-    /// Отключает от базы: команда открывает её клиентом 1С, не выбирая исполнителя.
-    Disconnect,
+    /// Direct scoped push cannot proceed through an uncertain connection.
+    RequireDetached,
     /// Снимает: база пересоздаётся или восстанавливается.
     Remove,
 }

@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 /out/
+/build/
 **/*.rs.bk
 
 # Coverage and profiling outputs
@@ -18,6 +19,9 @@
 .direnv/
 claude-set-api.sh
 
+# Spec Kit task files stay local under Constitution-only.
+/specs/
+
 # IDE and local tooling
 .claude/
 .codex/
@@ -32,6 +36,13 @@ claude-set-api.sh
 kotlin-example/
 *.pyc
 .agents
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/speckit-*/
+/.agents/skills/speckit-*/*
+!/.agents/skills/speckit-*/SKILL.md
 1cv8/
 ai-artefacts/
 # Корпус 1С отслеживается целиком: правило пряталось за тем, что уже добавленные файлы

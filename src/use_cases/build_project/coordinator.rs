@@ -15,6 +15,7 @@ fn generation_gate<'a>(
 ) -> GenerationGate<'a> {
     let gate = GenerationGate::new(context, config, mode);
     match purpose {
+        BuildPurpose::Push if context.prepare_launch => gate.require_confirmed_match(),
         BuildPurpose::Push => gate,
         BuildPurpose::TestPreparation => gate.require_confirmed_match(),
     }
@@ -73,9 +74,6 @@ pub(super) trait SourceSetLoader {
         step_index: usize,
         deferrals: &mut crate::use_cases::interruption::Deferrals,
     ) -> Result<(), AppError>;
-
-    /// Вызывается после последнего набора, и при отказе тоже.
-    fn finish(&mut self, _context: &ExecutionContext) {}
 }
 
 /// Пакетный Конфигуратор: процесс на каждую команду, утилита — `1cv8`.
@@ -229,11 +227,20 @@ pub(super) fn run_build_agent(
     analysis: Option<AnalysisByName>,
     early: Option<crate::use_cases::agent_session::EarlyAgent>,
     purpose: BuildPurpose,
+    reserved: Option<&mut Option<Box<AppliedSession>>>,
 ) -> Result<BuildResult, BuildExecutionFailure> {
     let mut loader = super::agent::AgentLoader::new(config, early);
     let outcome = run_build_with(context, config, args, analysis, &mut loader, purpose);
-    loader.finish(context);
-    outcome
+    if let (Some(slot), Ok(result)) = (reserved, &outcome) {
+        // A tool extension needs its own executor and adds another step.
+        // Such a result cannot be linked to a single configuration.
+        if tool_extension::client_mcp_extension(config).is_none()
+            && matches!(result.steps.as_slice(), [step] if result.ok && step.ok && step.applied)
+        {
+            *slot = loader.reserve_application(context);
+        }
+    }
+    loader.finish(context, outcome)
 }
 
 /// Разбор изменений исполнителя: сделанный до выбора исполнителя (`build_project::push_size`)
@@ -634,7 +641,12 @@ pub(super) fn run_build_ibcmd(
     )?;
 
     let mut utilities = PlatformUtilities::from_config(config);
-    let mut ibcmd_binary: Option<PathBuf> = None;
+    let mut ibcmd_binary = context
+        .push_scope
+        .as_ref()
+        .map(|s| s.binary())
+        .transpose()
+        .map_err(refused_before_work)?;
     let mut steps = Vec::new();
     let gate = generation_gate(context, config, args.load, purpose);
     let loading = sets_to_load(&inventory, &ordered_source_sets, args, |set| {
@@ -2007,6 +2019,11 @@ pub(super) fn settle_loaded(
     mut warnings: Vec<String>,
     apply: AfterLoad,
 ) -> Result<(Vec<String>, bool), AppError> {
+    if !warnings.is_empty() {
+        if let Some(scope) = &context.push_scope {
+            scope.warn()
+        }
+    }
     match apply {
         AfterLoad::Applied => Ok((warnings, true)),
         AfterLoad::Deferred => {
@@ -2183,7 +2200,7 @@ fn skip_or_apply_unapplied(
             })?;
         if record.applied {
             let started = Instant::now();
-            if confirm_current_test_sources(context, config, set, &record)? {
+            if confirm_current_sources(context, config, set, &record)? {
                 push_build_step(
                     steps,
                     name,
@@ -2214,6 +2231,14 @@ fn skip_or_apply_unapplied(
     } else {
         None
     };
+    if let Some(scope) = &context.push_scope {
+        let pending = match &unapplied {
+            Some(Unapplied::Ours(record)) => Some(record),
+            None if ok => None,
+            _ => return Err(super::super::linked_launch::refuse()),
+        };
+        scope.before_skip(config, pending)?;
+    }
     let record = match unapplied {
         Some(Unapplied::Ours(record)) if args.dry_run => {
             push_build_step(
@@ -2260,6 +2285,14 @@ fn skip_or_apply_unapplied(
     };
     let started = Instant::now();
     let outcome = apply(&record);
+    if let Some(scope) = &context.push_scope {
+        match &outcome {
+            Ok(UnappliedStep::Applied(warnings)) if warnings.is_empty() => {}
+            Ok(UnappliedStep::Applied(_)) => scope.warn(),
+            Ok(UnappliedStep::NotTrusted(_)) => return Err(super::super::linked_launch::refuse()),
+            Err(_) => {}
+        }
+    }
     if let (true, Ok(UnappliedStep::NotTrusted(reason))) = (requires_confirmation, &outcome) {
         return Err(test_preparation_refused(name, reason));
     }
@@ -2269,7 +2302,7 @@ fn skip_or_apply_unapplied(
 /// Check the tracked generation around the platform saves. Equal saves
 /// confirm the current applied target, while differing saves require proof
 /// from an explicit apply before launching tests.
-fn confirm_current_test_sources(
+pub(crate) fn confirm_current_sources(
     context: &ExecutionContext,
     config: &AppConfig,
     set: &SourceSetContext,
@@ -2313,12 +2346,17 @@ fn confirm_current_test_sources(
             ));
         }
     };
-    let binary = utilities.locate(utility)?.path;
-    crate::use_cases::agent_session::release_live_connections(
-        config,
-        context.command().as_str(),
-        None,
-    );
+    let binary = if let Some(scope) = &context.push_scope {
+        scope.binary()?
+    } else {
+        let binary = utilities.locate(utility)?.path;
+        crate::use_cases::agent_session::release_live_connections(
+            config,
+            context.command().as_str(),
+            None,
+        );
+        binary
+    };
     if let Some(extension) = extension.filter(|_| utility == UtilityType::Ibcmd) {
         let dsl = crate::use_cases::dump_config::helpers::build_ibcmd_dsl(
             context,
@@ -2413,14 +2451,24 @@ fn ibcmd_unapplied_op(
 ) -> Result<Option<String>, AppError> {
     match op {
         UnappliedOp::Read => read_ibcmd_generation(context, config, binary, runner, source_set),
-        UnappliedOp::Apply(deferrals) => crate::use_cases::apply::act::apply(
-            context,
-            config,
-            crate::use_cases::apply::act::Applier::Ibcmd { binary, runner },
-            &apply_subject(source_set),
-            deferrals,
-        )
-        .map(|()| None),
+        UnappliedOp::Apply(deferrals) => {
+            if let Some(scope) = &context.push_scope {
+                scope.recheck_pending(config)?;
+            }
+            crate::use_cases::apply::act::apply(
+                context,
+                config,
+                crate::use_cases::apply::act::Applier::Ibcmd { binary, runner },
+                &apply_subject(source_set),
+                deferrals,
+            )
+            .map(|()| {
+                if let Some(scope) = &context.push_scope {
+                    scope.applied()
+                }
+                None
+            })
+        }
     }
 }
 

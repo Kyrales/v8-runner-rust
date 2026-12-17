@@ -153,6 +153,19 @@ fn mask(args: &[String], hidden: Hidden, secrets: &[&str], input: Input) -> Vec<
             masked.push(render_masked(arg, Vec::new(), secrets));
             continue;
         }
+        // An attached RAC option occupies one argv even if its value contains spaces.
+        if matches!(input, Input::Argument) && arg.starts_with("--") {
+            if let Some(start) =
+                flag_value_start(arg, hidden).filter(|&start| arg[..start].ends_with('='))
+            {
+                masked.push(render_masked(
+                    arg,
+                    std::iter::once(start..arg.len()).collect(),
+                    secrets,
+                ));
+                continue;
+            }
+        }
         // Connection values are opaque before flag tokenization: spaces or /P
         // inside a password must not change the detached-argument state.
         let mut ranges = connection_ranges(arg, hidden, input);
@@ -756,6 +769,18 @@ mod tests {
     fn rendered(args: &[&str]) -> String {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         render_masked_command(Path::new("1cv8c"), &owned)
+    }
+
+    #[test]
+    fn maintenance_code_is_masked_as_one_argument() {
+        assert_eq!(
+            rendered(&["--permission-code=alpha beta", "next"]),
+            "1cv8c --permission-code=*** next"
+        );
+        assert_eq!(
+            rendered(&["/UC", "alpha beta", "next"]),
+            "1cv8c /UC *** next"
+        );
     }
 
     #[test]

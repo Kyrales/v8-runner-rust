@@ -38,6 +38,7 @@ use tracing::debug;
 
 mod agent;
 mod coordinator;
+pub(crate) use coordinator::confirm_current_sources;
 mod helpers;
 
 pub(crate) use self::helpers::ensure_platform_success;
@@ -66,11 +67,48 @@ pub fn execute(
 ) -> UseCaseResult<BuildResult> {
     stamp_dispatch(
         stamp_session(
-            execute_build(context, config, args, BuildPurpose::Push),
+            execute_build(context, config, args, BuildPurpose::Push, None),
             context,
         ),
         context.work(),
     )
+}
+
+use super::agent_session::AppliedSession;
+
+/// Only the linked CLI push has a place to retain the session. It cannot
+/// escape into a context clone or outlive the locks owned by the caller.
+pub(crate) fn execute_for_launch(
+    context: &ExecutionContext,
+    config: &AppConfig,
+    args: &BuildArgs,
+    target: super::linked_launch::Target,
+    ticket: &mut Option<String>,
+) -> UseCaseResult<BuildResult> {
+    let mut reserved = None;
+    let outcome = execute_build(
+        context,
+        config,
+        args,
+        BuildPurpose::Push,
+        Some(&mut reserved),
+    );
+    // The closure owns the reservation even when the build fails. Its drop
+    // ends the session before the endpoint is stamped into the receipt.
+    let outcome =
+        outcome.and_then(
+            |result| match target.issue(context, config, &result, reserved) {
+                Ok(id) => {
+                    if let Some(scope) = &context.push_scope {
+                        scope.reason(crate::domain::build::ScopeReason::CleanSkip);
+                    }
+                    *ticket = Some(id);
+                    Ok(result)
+                }
+                Err(error) => Err(BuildExecutionFailure::with_payload(error, result)),
+            },
+        );
+    stamp_dispatch(stamp_session(outcome, context), context.work())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,7 +154,7 @@ fn run_test_preparation(
     let ordered = inventory
         .test_preparation_source_sets(selected)
         .map_err(refused_before_work)?;
-    let mut result = execute_build(context, config, args, BuildPurpose::TestPreparation)?;
+    let mut result = execute_build(context, config, args, BuildPurpose::TestPreparation, None)?;
     if !args.dry_run {
         for set in ordered {
             let confirmed = result
@@ -149,6 +187,7 @@ fn execute_build(
     config: &AppConfig,
     args: &BuildArgs,
     purpose: BuildPurpose,
+    reserved: Option<&mut Option<Box<AppliedSession>>>,
 ) -> UseCaseResult<BuildResult> {
     debug!(
         command = context.command().as_str(),
@@ -156,7 +195,7 @@ fn execute_build(
         "executing build use case"
     );
     crate::use_cases::apply::sessions::stamp_sessions(
-        run_build_branch(context, config, args, purpose),
+        run_build_branch(context, config, args, purpose, reserved),
         context,
     )
 }
@@ -191,6 +230,7 @@ fn run_build_branch(
     config: &AppConfig,
     args: &BuildArgs,
     purpose: BuildPurpose,
+    reserved: Option<&mut Option<Box<AppliedSession>>>,
 ) -> UseCaseResult<BuildResult> {
     // Provider selection can release a managed agent. Refuse an invalid graph
     // before even picking a provider for this infobase.
@@ -254,15 +294,33 @@ fn run_build_branch(
     let fallback = plan
         .first()
         .unwrap_or_else(|| config.selected_provider(Operation::Build));
-    let select = if purpose == BuildPurpose::TestPreparation && args.dry_run {
+    let select = if context.push_scope.is_some()
+        || (purpose == BuildPurpose::TestPreparation && args.dry_run)
+    {
         crate::use_cases::provider_selection::locate_from
     } else {
         crate::use_cases::provider_selection::select_from
     };
     let (provider, receipt) = match select(config, &mut utilities, Operation::Build, plan) {
-        Ok(selected) => (selected.provider, selected.receipt),
-        Err((_error, receipt)) => (fallback, receipt),
+        Ok(selected) => {
+            if let Some(scope) = &context.push_scope {
+                scope
+                    .select(&utilities, &selected)
+                    .map_err(refused_before_work)?;
+            }
+            (selected.provider, selected.receipt)
+        }
+        Err((error, receipt)) => {
+            if let Some(scope) = &context.push_scope {
+                scope.reason(crate::domain::build::ScopeReason::Provider);
+                return Err(refused_before_work(error));
+            }
+            (fallback, receipt)
+        }
     };
+    if context.prepare_launch && provider != config.selected_provider(Operation::Build) {
+        return Err(refused_before_work(super::linked_launch::refuse()));
+    }
     let receipt = receipt.with_reason(reason);
     // Выбран не агент: поднятый заранее агент отпускается до работы другого исполнителя.
     if provider != Provider::Agent {
@@ -272,7 +330,7 @@ fn run_build_branch(
     }
     let outcome = match memory {
         Ok(()) => run_build_selected(
-            context, config, args, provider, analysis, &mut early, purpose,
+            context, config, args, provider, analysis, &mut early, purpose, reserved,
         ),
         Err(error) => Err(BuildExecutionFailure::with_payload(
             error,
@@ -287,9 +345,9 @@ fn run_build_branch(
             },
         )),
     };
-    // Агент, которого отправка не взяла, снимается здесь, до возврата из сценария.
+    // До передачи загрузчику ранним агентом владеет этот сценарий, затем AgentLoader.
     drop(early);
-    let outcome = forget_new_owner_after_a_push(config, args, outcome);
+    let outcome = forget_new_owner_after_a_push(config, args, outcome, context);
     stamp_detection(
         crate::use_cases::provider_selection::attach(outcome, &receipt),
         context,
@@ -451,6 +509,7 @@ fn forget_new_owner_after_a_push(
     config: &AppConfig,
     args: &BuildArgs,
     outcome: UseCaseResult<BuildResult>,
+    context: &ExecutionContext,
 ) -> UseCaseResult<BuildResult> {
     let Ok(result) = &outcome else {
         return outcome;
@@ -467,12 +526,16 @@ fn forget_new_owner_after_a_push(
         .into_iter()
         .flatten()
         {
+            if let Some(scope) = &context.push_scope {
+                scope.warn()
+            }
             tracing::warn!("{warning}");
         }
     }
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_build_selected(
     context: &ExecutionContext,
     config: &AppConfig,
@@ -481,6 +544,7 @@ fn run_build_selected(
     analysis: Option<AnalysisByName>,
     early: &mut Option<EarlyAgent>,
     purpose: BuildPurpose,
+    reserved: Option<&mut Option<Box<AppliedSession>>>,
 ) -> UseCaseResult<BuildResult> {
     let started = Instant::now();
     let mut result = if config.format == SourceFormat::Edt {
@@ -503,6 +567,7 @@ fn run_build_selected(
                 analysis,
                 early.take(),
                 purpose,
+                reserved,
             )?,
             other => {
                 return Err(refused_before_work(
@@ -671,6 +736,43 @@ impl<'a> From<&'a SourceSetContext> for EdtExportSource<'a> {
     }
 }
 
+pub(super) fn verify_push_registration(
+    context: &ExecutionContext,
+    dsl: &EdtDsl<'_>,
+    name: &str,
+    source: &Path,
+) -> Result<(), AppError> {
+    use crate::support::path::filesystem_object_identity;
+    if context.command() != crate::use_cases::context::CommandName::Build {
+        return Ok(());
+    }
+    let location = dsl.registered_project_location(name)?;
+    if let Some(error) = interruption_before_safe_point(context, "EDT project-info".to_owned()) {
+        return Err(error);
+    }
+    let unknown = || {
+        AppError::Runtime(format!(
+            "EDT project-info could not confirm the directory of project '{name}' for '{}'",
+            source.display()
+        ))
+    };
+    let registered = location.ok_or_else(unknown)?;
+    let identity = |path: &Path| {
+        filesystem_object_identity(path)
+            .ok()
+            .filter(|id| id.reliable())
+            .ok_or_else(unknown)
+    };
+    if identity(&registered)? != identity(source)? {
+        return Err(AppError::Runtime(format!(
+            "EDT project '{name}' is registered at a different directory '{}'; expected '{}'",
+            registered.display(),
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_edt_export_step<'a>(
     context: &ExecutionContext,
     config: &AppConfig,
@@ -691,23 +793,7 @@ pub(crate) fn execute_edt_export_step<'a>(
         let project_name = match source {
             EdtExportSource::Registered(edt_context) => {
                 let name = resolve_edt_project_name(source_set, edt_context)?;
-                if let Some(registered) = dsl.registered_project_location(&name)? {
-                    use crate::support::path::filesystem_object_identity;
-                    let same_directory = filesystem_object_identity(&registered)
-                        .and_then(|actual| {
-                            filesystem_object_identity(edt_context.path())
-                                .map(|expected| actual == expected)
-                        })
-                        .unwrap_or(false);
-                    if !same_directory {
-                        return Err(AppError::Runtime(format!(
-                            "EDT project '{name}' is registered at a different directory '{}'; source-set '{}' points to '{}'",
-                            registered.display(),
-                            source_set.name,
-                            edt_context.path().display()
-                        )));
-                    }
-                }
+                verify_push_registration(context, dsl, &name, edt_context.path())?;
                 name
             }
             EdtExportSource::ProjectPath(edt_context) => edt_context.path().display().to_string(),
@@ -1061,6 +1147,9 @@ fn execute_source_set_step_ibcmd(
         load_context,
         crate::platform::locator::platform_version_of(UtilityType::Ibcmd, binary).as_ref(),
     )?;
+    if let Some(scope) = &context.push_scope {
+        scope.before_import(config, partial_paths, format_notice.is_some())?;
+    }
     collecting_deferrals(|deferrals| {
         if let Some(error) = interruption_before_safe_point(
             context,
@@ -1099,9 +1188,16 @@ fn execute_source_set_step_ibcmd(
                 "[ibcmd] Загрузка изменений в базу",
                 TimelineStageStatus::Running,
             );
-            import_dsl
+            if let Some(scope) = &context.push_scope {
+                scope.check_database()?;
+            }
+            let result = import_dsl
                 .config_import_partial(load_context.path(), &rel_paths, extension)
-                .map_err(map_ibcmd_error)?
+                .map_err(map_ibcmd_error);
+            if let Some(scope) = &context.push_scope {
+                scope.note_mutation(result.as_ref().err());
+            }
+            result?
         } else {
             log_timeline_stage(
                 &source_set.name,
@@ -1119,6 +1215,16 @@ fn execute_source_set_step_ibcmd(
         })?;
 
         let apply = if apply == ApplyPolicy::Apply {
+            if let Some(scope) = &context.push_scope {
+                scope.check_database()?;
+                let imported = read_ibcmd_generation(context, config, binary, runner, source_set);
+                if let Err(error) = scope.prepare_imported(context, imported) {
+                    // A successful import still belongs to this database. Let the
+                    // normal unapplied-load path confirm and remember it.
+                    scope.check_database()?;
+                    return Ok(AfterLoad::Failed(error));
+                }
+            }
             settle_apply(crate::use_cases::apply::act::apply(
                 context,
                 config,
@@ -1133,6 +1239,10 @@ fn execute_source_set_step_ibcmd(
         // Без применения память исходников фиксирует координатор — только вместе с записью
         // поколения `applied: false` (`remember_unapplied`).
         if apply.applied() {
+            if let Some(scope) = &context.push_scope {
+                scope.applied();
+                scope.check_database()?;
+            }
             commit_step_state(source_set, commit_context, &config.work_path, commit)?;
         }
         Ok(apply)
@@ -1384,6 +1494,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_edt_fixture(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let script = r#"#!/bin/sh
+if [ "$4" = project-info ]; then
+  case "$5" in
+    client_mcp) dir=exts/client-mcp ;;
+    client-mcp-project) dir=tool-client-mcp ;;
+    'Processor One') dir=processors/ProcessorOne ;;
+    *) dir="$5" ;;
+  esac
+  printf 'Name %s\nLocation %s\n' "$5" "$(dirname "$0")/../base/$dir"
+  exit 0
+fi
+"#;
+        fs::write(path, format!("{script}{body}\n")).unwrap();
+        make_executable(path);
+    }
+
+    #[cfg(unix)]
     fn write_edt_script(path: &Path, calls_log: &Path, fail_pattern: Option<&str>) {
         let pattern_branch = fail_pattern
             .map(|pattern| {
@@ -1399,11 +1528,7 @@ mod tests {
             pattern_branch
         );
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create dirs");
-        }
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        make_executable(path);
+        write_edt_fixture(path, &body);
     }
 
     #[cfg(unix)]
@@ -1413,11 +1538,7 @@ mod tests {
             calls_log.display()
         );
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create dirs");
-        }
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        make_executable(path);
+        write_edt_fixture(path, &body);
     }
 
     #[cfg(unix)]
@@ -1427,11 +1548,7 @@ mod tests {
             calls_log.display()
         );
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create dirs");
-        }
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        make_executable(path);
+        write_edt_fixture(path, &body);
     }
 
     #[cfg(unix)]
@@ -1460,6 +1577,10 @@ mod tests {
                    else\n\
                      current_dir=\"$1\"\n\
                    fi\n\
+                   prompt\n\
+                   ;;\n\
+                 project-info)\n\
+                   printf 'Name %s\\nLocation %s\\n' \"$1\" \"$(dirname \"$0\")/../base/$1\"\n\
                    prompt\n\
                    ;;\n\
                  export)\n\
@@ -3523,39 +3644,56 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn edt_push_rejects_a_registration_for_a_different_source_directory() {
+        assert_registration_refused(
+            r#"printf 'Name main\nLocation %s\n' "$(dirname "$0")/stale""#,
+            "registered at a different directory",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edt_push_requires_positive_project_info() {
+        for response in [
+            "exit 19",
+            "echo 'Name main'",
+            r#"printf 'Name other\nLocation %s\n' "$(dirname "$0")/base/main""#,
+            r#"printf 'Name main\nLocation /a\nLocation /b\n'"#,
+        ] {
+            assert_registration_refused(response, "could not confirm the directory");
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_registration_refused(response: &str, expected: &str) {
         let dir = tempdir().unwrap();
         let base = dir.path().join("base");
         let work = dir.path().join("work");
-        let stale = dir.path().join("stale");
         let platform = dir.path().join("platform");
         let edt = dir.path().join("1cedtcli");
-        let edt_calls = dir.path().join("edt.log");
         let designer_calls = dir.path().join("designer.log");
         create_source_tree(&base);
-        fs::create_dir(&stale).unwrap();
+        fs::create_dir(dir.path().join("stale")).unwrap();
         write_designer_script(&platform.join("bin/1cv8"), &designer_calls, None);
-        write_edt_script(&edt, &edt_calls, None);
-        let script = fs::read_to_string(&edt).unwrap().replacen(
-            "#!/bin/sh\n",
-            &format!(
-                "#!/bin/sh\ncase \"$*\" in *'project-info main'*) printf 'Name main\\nLocation %s\\n' '{}'; exit 0;; esac\n",
-                stale.display()
+        fs::write(
+            &edt,
+            format!(
+                r#"#!/bin/sh
+if [ "$4" = project-info ]; then
+    {response}
+    exit 0
+fi
+touch "$0.unexpected"
+exit 22
+"#
             ),
-            1,
-        );
-        fs::write(&edt, script).unwrap();
+        )
+        .unwrap();
+        make_executable(&edt);
         let config = build_edt_config(&base, &work, &platform, &edt);
         prime_edt_snapshots(&config);
-
         let outcome = run_build(&config, &forced_build_args());
-
-        assert!(
-            format!("{outcome:?}").contains("registered at a different directory"),
-            "{outcome:?}"
-        );
-        assert!(!fs::read_to_string(edt_calls)
-            .unwrap_or_default()
-            .contains("export --project-name"));
+        assert!(format!("{outcome:?}").contains(expected), "{outcome:?}");
+        assert!(!dir.path().join("1cedtcli.unexpected").exists());
         assert!(!designer_calls.exists());
     }
 

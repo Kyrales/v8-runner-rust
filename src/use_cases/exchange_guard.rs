@@ -679,7 +679,9 @@ impl<'a> GenerationGate<'a> {
         tool: Provider,
         mut read: impl FnMut(&SourceSetContext) -> Result<Option<String>, AppError>,
     ) -> Result<(), (String, AppError)> {
-        if sets.len() < 2 && !self.require_match {
+        // A bounded push has only one main set. Compare its live generation in
+        // before_load, after planning, instead of caching an earlier answer.
+        if sets.len() < 2 && (!self.require_match || self.context.push_scope.is_some()) {
             return Ok(());
         }
         for set in sets {
@@ -1170,13 +1172,15 @@ pub(crate) fn unchanged_since_the_record(
         return None;
     };
     (!record.merge_pending()
-        && record.compare(tool, token, token_scope(config, set)) == GenerationComparison::Unchanged)
-        .then(|| {
-            format!(
+        && record.compare(tool, token, token_scope(config, set)) == GenerationComparison::Unchanged
+        && !crate::use_cases::version_file::RunnerVersionFile::of(set)
+            .is_some_and(|copy| copy.removals_unknown()))
+    .then(|| {
+        format!(
             "configuration generation {token} is unchanged since the last {} ({}); nothing to dump",
             record.after, record.recorded_at
         )
-        })
+    })
 }
 
 /// Решает ли что-нибудь поколение после выгрузки набора `set`: его ответ нужен только записи
@@ -1453,6 +1457,29 @@ mod tests {
             &SourceSetsService::new(config).designer_contexts(),
             None,
         )
+    }
+
+    #[test]
+    fn an_unchanged_generation_cannot_hide_unresolved_removals() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = project(root.path());
+        let main = &SourceSetsService::new(&config).designer_contexts()[0];
+        let ledger = GenerationLedger::of(main).expect("ledger");
+        let version = crate::use_cases::version_file::RunnerVersionFile::of(main).expect("copy");
+        let token = "1".repeat(40);
+        for tool in [Provider::Designer, Provider::Ibcmd, Provider::Agent] {
+            ledger
+                .record(tool, &token, GenerationAfter::Dump)
+                .expect("generation");
+            let skip = || unchanged_since_the_record(&config, main, tool, &token).is_some();
+            assert!(skip());
+            assert_eq!(version.mark_removals_unknown(), None);
+            assert!(!skip(), "retry with the previous description for {tool:?}");
+            let staged = root.path().join("ConfigDumpInfo.xml");
+            std::fs::write(&staged, "<ConfigDumpInfo/>").expect("new description");
+            assert_eq!(version.record_from(&staged), None);
+            assert!(skip(), "a successful retry cleared the marker");
+        }
     }
 
     /// Второй запрос поколения после выгрузки уходит, только когда ответ что-то решает

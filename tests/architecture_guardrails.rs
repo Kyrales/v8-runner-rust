@@ -439,9 +439,10 @@ fn every_scenario_is_dispatched_under_the_workspace_lock() {
         unused.is_empty(),
         "an exemption names a scenario no adapter reaches any more: {unused:?}"
     );
-    // Проверка и принятие baseline делят один новый вызов под замком.
+    // Проверка и принятие baseline делят один вызов. Для связанной пары под
+    // замком есть два отдельных входа, execute_for_launch и execute_linked.
     assert_eq!(
-        report.accepted, 41,
+        report.accepted, 43,
         "the number of locked dispatches changed: update it when a command is added or removed, \
          or find the dispatch that moved out of the guard's sight"
     );
@@ -3822,7 +3823,8 @@ fn change_detection_has_no_background_watcher() {
     const BACKGROUND_WORK: &[&str] = &["spawn", "thread::"];
     const SCOPED_WORK: &[&str] = &[
         "std::thread::scope(",
-        "scope.spawn(",
+        "std::thread::Scope<",
+        "std::thread::Builder::new().spawn_scoped(",
         "std::thread::available_parallelism(",
         "std::thread::panicking(",
     ];
@@ -3915,7 +3917,7 @@ fn every_top_level_module_is_a_block_of_the_module_map() {
         !modules.is_empty(),
         "src/main.rs declares no modules: the module list was not read"
     );
-    let map = read("spec/arc42/05-building-block-view.md");
+    let map = read(".specify/memory/arc42/05-building-block-view.md");
     // Строку модуля называет её первая ячейка: ссылка в чужой строке таблицы или в прозе
     // строку не заменяет.
     let first_cells: Vec<&str> = extract_between(&map, "### 5.1", "### 5.2")
@@ -3927,8 +3929,8 @@ fn every_top_level_module_is_a_block_of_the_module_map() {
         .iter()
         .map(String::as_str)
         .filter(|name| {
-            let as_dir = format!("](../../src/{name}/)");
-            let as_file = format!("](../../src/{name}.rs)");
+            let as_dir = format!("](../../../src/{name}/)");
+            let as_file = format!("](../../../src/{name}.rs)");
             !first_cells
                 .iter()
                 .any(|cell| cell.contains(&as_dir) || cell.contains(&as_file))
@@ -3936,16 +3938,17 @@ fn every_top_level_module_is_a_block_of_the_module_map() {
         .collect();
     assert!(
         missing.is_empty(),
-        "table 5.1 of spec/arc42/05-building-block-view.md has no row linking {missing:?}: the \
+        "table 5.1 of .specify/memory/arc42/05-building-block-view.md has no row linking {missing:?}: the \
          module map names every top-level module of src/main.rs"
     );
 }
 
 /// Документы маршрута агента, чьи ссылки сторожит `every_link_on_the_agent_route_resolves`;
-/// к ним — каждый файл `spec/arc42/`.
+/// к ним — каждый файл `.specify/memory/arc42/`.
 const AGENT_ROUTE_DOCUMENTS: &[&str] = &[
     "AGENTS.md",
-    "AI_DEV.md",
+    ".specify/memory/constitution.md",
+    ".specify/memory/development.md",
     "README.md",
     "docs/README.md",
     "spec/README.md",
@@ -3959,7 +3962,7 @@ fn every_link_on_the_agent_route_resolves() {
     // без ответа. Страж привязывает эти тексты к изменениям дерева. Регистр сверяется точно:
     // macOS и Windows его прощают, Linux и GitHub — нет.
     let root = repo_path("");
-    let arc42 = repo_path("spec/arc42");
+    let arc42 = repo_path(".specify/memory/arc42");
     let mut documents: Vec<PathBuf> = AGENT_ROUTE_DOCUMENTS
         .iter()
         .map(|relative| repo_path(relative))
@@ -6889,9 +6892,12 @@ fn the_session_stamp_guard_rejects_each_real_entry_without_its_stamp() {
             checked.push(entry);
         }
     }
+    assert!(checked
+        .iter()
+        .any(|entry| entry == "crate::use_cases::build_project::execute_for_launch"));
     assert_eq!(
         checked.len(),
-        15,
+        16,
         "the stamped entry surface changed: {checked:?}"
     );
 }

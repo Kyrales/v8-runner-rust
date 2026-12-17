@@ -17,6 +17,8 @@ check:
   - src/change_detection/scanner.rs::an_interrupted_scan_returns_no_partial_snapshot
   - src/change_detection/scanner.rs::hashing_streams_files_larger_than_its_working_buffer
   - src/change_detection/scanner.rs::a_parallel_read_gives_the_snapshot_of_a_sequential_one
+  - src/change_detection/scanner.rs::listing_stays_complete_when_worker_start_fails
+  - src/change_detection/scanner.rs::hashing_stays_complete_when_worker_start_fails
   - src/change_detection/scanner.rs::a_failed_read_stops_the_other_workers_without_a_snapshot
   - src/change_detection/scanner.rs::a_cancellation_stops_the_workers_without_a_snapshot
   - src/change_detection/scanner.rs::the_earliest_failing_file_is_reported_whichever_fails_first
@@ -47,7 +49,9 @@ check:
 
 # Изменения ищет та команда, которой нужен ответ
 
-Фонового наблюдателя нет: анализ изменений запускает та команда, которой нужно решение о
+Для [подтверждённой истории Unica](source-analysis-uses-confirmed-history.md)
+согласован приоритет перед самостоятельным обходом файлов DESIGNER. Пригодный Git сохраняет собственные проверки. Далее описан
+самостоятельный путь. Фонового наблюдателя нет: анализ изменений запускает та команда, которой нужно решение о
 сборке, экспорте или загрузке. Состояние анализа лежит под `workPath` по логическому
 контексту набора.
 
@@ -88,12 +92,17 @@ check:
 хешируется при анализе, как `git hash-object --no-filters`, включая файл с прежним размером и
 точно запомненным старым временем изменения. Перенос, восстановление или новая отметка
 времени сами по себе не означают изменения: одинаковые байты не вызывают загрузку.
-Метаданные не заменяют чтение содержимого. Хеширование идёт потоком с ограниченным рабочим
+Для status и push при работе с индексом проекта действует исключение
+[повторного использования хеша](a-file-hash-can-be-reused-with-trusted-metadata.md). Хеширование идёт потоком с ограниченным рабочим
 буфером без ограничения размера файла. Набор с достаточным числом файлов читается в несколько
 потоков; снимок и решение от числа потоков и порядка их завершения не зависят, записи снимка
 идут в порядке обхода. Отказ git не отказывает команде: набор читается сам, а память,
 записанная под git, при этом даёт полную загрузку. Исходники формата
 EDT читаются всегда: в базу идёт их копия под `workPath`.
+
+Отказ ОС создать поток не прерывает сканирование. `scanner` завершает обход и хеширование
+уже запущенными потоками или последовательно, если ни один не запустился. Проверки
+с отказом старта сравнивают полный результат с ожидаемым.
 
 Ответ `status` и `push` называет путь каждого разобранного набора
 (`CTR.WIRE.STATUS-DATA`, `CTR.WIRE.PUSH-DATA`).
